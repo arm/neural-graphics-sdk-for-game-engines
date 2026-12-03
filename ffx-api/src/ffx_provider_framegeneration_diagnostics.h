@@ -77,13 +77,14 @@ public:
 
     ffxReturnCode_t LogOpticalFlowError(uint64_t frameId, FfxNfruOfStage stage, FfxErrorCode errorCode, bool verbose) noexcept;
     ffxReturnCode_t LogFrameInterpolationError(uint64_t frameId, FfxNfruFiStage stage, FfxErrorCode errorCode, bool verbose) noexcept;
+    void            LogDebugViewIgnored(uint64_t frameId) noexcept;
 
     void LogContextCreated(const ffxApiCreateContextDescFrameGeneration& desc,
                            const NfruLogContextInfo&                     info,
                            FfxOpticalFlowGridSize                        opticalFlowGrid) const noexcept;
     void LogContextDestroyed(FfxErrorCode errorCode, const char* source) const noexcept;
     void LogFrameGenerationDisabledOnDestroy() const noexcept;
-    void LogFrameGenerationState(const ffxApiConfigureDescFrameGeneration& desc, bool enabled) const noexcept;
+    void LogFrameGenerationState(const ffxApiConfigureDescFrameGeneration& desc, bool enabled, uint32_t effectiveFlags) const noexcept;
     void LogPrepareBegin(const ffxApiDispatchDescFrameGenerationPrepare& desc,
                          const NfruLogContextInfo&                       info,
                          FfxSurfaceFormat                                colorHistoryFormat) const noexcept;
@@ -110,4 +111,5 @@ private:
     uint64_t       contextId_;
     ffxApiMessage  callback_;
     ErrorSignature lastError_;
+    bool           debugViewWarningLogged_;
 };

@@ -5,6 +5,8 @@
 
 #include "exr_image.h"
 
+#include "common/dataset_metadata.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -500,9 +502,9 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
         float alpha_value = 1.0f;
         if (depth_format)
         {
-            red_value = read_channel_value(source.header, channel_planes, single_channel ? 0 : red, source_pixel);
-            if (options.flip_depth)
-                red_value = 1.0f - red_value;
+            red_value = vkb::sample::dataset::transform_depth_pixel(
+                read_channel_value(source.header, channel_planes, single_channel ? 0 : red, source_pixel),
+                options.flip_depth);
         }
         else
         {

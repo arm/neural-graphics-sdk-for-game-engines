@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "utils.h"
 
 #include <queue>
@@ -51,6 +56,8 @@ void screenshot(RenderContext &render_context, const std::string &filename)
 	auto &frame = render_context.get_last_rendered_frame();
 	assert(!frame.get_render_target().get_views().empty());
 	auto &src_image_view = frame.get_render_target().get_views()[0];
+	const bool source_is_swapchain = render_context.has_swapchain();
+	const auto source_layout = source_is_swapchain ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	auto width    = render_context.get_surface_extent().width;
 	auto height   = render_context.get_surface_extent().height;
@@ -82,9 +89,13 @@ void screenshot(RenderContext &render_context, const std::string &filename)
 	// Enable framebuffer image view to be read from
 	{
 		ImageMemoryBarrier memory_barrier{};
-		memory_barrier.old_layout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-		memory_barrier.new_layout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		memory_barrier.src_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		memory_barrier.old_layout      = source_layout;
+		memory_barrier.new_layout      = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		memory_barrier.src_access_mask = source_is_swapchain ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		memory_barrier.dst_access_mask = VK_ACCESS_TRANSFER_READ_BIT;
+		memory_barrier.src_stage_mask  = source_is_swapchain ?
+		                                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT :
+		                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		memory_barrier.dst_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
 
 		cmd_buf->image_memory_barrier(src_image_view, memory_barrier);
@@ -117,13 +128,17 @@ void screenshot(RenderContext &render_context, const std::string &filename)
 		cmd_buf->buffer_memory_barrier(dst_buffer, 0, dst_size, memory_barrier);
 	}
 
-	// Revert back the framebuffer image view from transfer to present
+	// Restore the framebuffer image view to its render-target layout
 	{
 		ImageMemoryBarrier memory_barrier{};
-		memory_barrier.old_layout     = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		memory_barrier.new_layout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-		memory_barrier.src_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-		memory_barrier.dst_stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		memory_barrier.old_layout      = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		memory_barrier.new_layout      = source_layout;
+		memory_barrier.src_access_mask = VK_ACCESS_TRANSFER_READ_BIT;
+		memory_barrier.dst_access_mask = source_is_swapchain ? 0 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		memory_barrier.src_stage_mask  = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		memory_barrier.dst_stage_mask  = source_is_swapchain ?
+		                                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT :
+		                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 
 		cmd_buf->image_memory_barrier(src_image_view, memory_barrier);
 	}

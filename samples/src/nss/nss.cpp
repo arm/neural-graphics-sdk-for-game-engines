@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include <glm/gtc/packing.hpp>
@@ -74,10 +75,27 @@ constexpr const char *kNssDebugViewModeLabels[] = {
  *******************************/
 NSSSample::~NSSSample()
 {
-	if (get_device().get_handle() != VK_NULL_HANDLE)
+	if (has_device() && get_device().get_handle() != VK_NULL_HANDLE)
 	{
-		vkDeviceWaitIdle(get_device().get_handle());
-		LOGI("GPU work completed, safe to destroy resources");
+		const VkResult idle_result = vkDeviceWaitIdle(get_device().get_handle());
+		if (idle_result != VK_SUCCESS)
+		{
+			LOGE("vkDeviceWaitIdle failed with {}; pending NSS EXR readbacks will not be saved", static_cast<int>(idle_result));
+		}
+		else
+		{
+			LOGI("GPU work completed, safe to destroy resources");
+			if (mode == Mode::Dataset && save_exr_enabled)
+			{
+				for (ReadbackSlot &slot : readback_slots)
+				{
+					if (!save_completed_readback(slot, resolution_config.display_extent))
+					{
+						LOGE("Failed to flush pending NSS EXR readback for frame {}", slot.frame_number);
+					}
+				}
+			}
+		}
 	}
 
 	if (has_nss_context())
@@ -108,6 +126,7 @@ NSSSample::NSSSample()
 	// ARM ML extensions
 	add_device_extension("VK_ARM_data_graph", true);
 	add_device_extension("VK_ARM_tensors", true);
+	add_device_extension("VK_EXT_shader_replicated_composites", true);
 }
 
 void NSSSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
@@ -116,6 +135,12 @@ void NSSSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
 
 	// Quantized NSS shaders use 8-bit integer types for model operations.
 	REQUEST_REQUIRED_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, shaderInt8);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, vulkanMemoryModel);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, vulkanMemoryModelDeviceScope);
+	if (gpu.get_features().shaderInt16)
+	{
+		gpu.get_mutable_requested_features().shaderInt16 = true;
+	}
 	// FP16 support is enabled by default unless FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT is set.
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, shaderFloat16);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDevice16BitStorageFeatures, storageBuffer16BitAccess);
@@ -130,6 +155,8 @@ void NSSSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceTensorFeaturesARM, shaderTensorAccess);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceTensorFeaturesARM, tensors);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceDataGraphFeaturesARM, dataGraph);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceDataGraphFeaturesARM, dataGraphShaderModule);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT, shaderReplicatedComposites);
 }
 
 /*******************************
@@ -150,7 +177,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	//
 	// Supported keys:
 	//   NSS_ENABLE       : 0 or 1 (default 1)
-	//   NSS_SCALE_FACTOR : float in [1.0, 3.0] (default 2.0)
+	//   NSS_SCALE_FACTOR : float in [1.0, 3.0] (default 2.0, or first dataset ratio in Dataset mode)
 	//   NSS_FLAGS        : raw context flags; PRE/POST compute selectors must be paired in this sample
 	//   NSS_DEBUG_CHECKING : 0 or 1 (default 0), enable runtime jitter diagnostics
 	//   NSS_QUALITY      : 0 (Quality), 1 (Balanced), 2 (Performance), default 1
@@ -163,6 +190,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	//   NSS_MANAGE_HISTORY : 0 (application provides outputTm1) or 1 (SDK manages history), default 0
 	//   NSS_DATASET_DIR : dataset root; enables dataset replay when non-empty
 	//   NSS_DATASET_SEQUENCE : dataset sequence ID, default 0000
+	//   NSS_CONFIG_PATH : optional config.json path override; defaults to <dataset_dir>/config.json
 	//   NSS_SAVE_EXR : save dataset NSS output as EXR, default 0
 	//   NSS_OUTPUT_DIR : output root; defaults to result under the dataset directory
 	vkb::AppArgumentReader args{options.app_arguments};
@@ -211,12 +239,13 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	LOGI("NSS output/history color format: {}", vkb::to_string(nss_color_format));
 
 	// dataset arguments
-	const bool save_exr_requested = args.get_bool("NSS_SAVE_EXR", false);
-	const std::string output_dir  = args.get_string("NSS_OUTPUT_DIR");
-	dataset_dir                   = args.get_string("NSS_DATASET_DIR");
-	dataset_sequence              = args.get_string("NSS_DATASET_SEQUENCE", dataset_sequence);
-	mode             = dataset_dir.empty() ? Mode::Realtime : Mode::Dataset;
-	save_exr_enabled = mode == Mode::Dataset && save_exr_requested;
+	const bool        save_exr_requested = args.get_bool("NSS_SAVE_EXR", false);
+	const std::string output_dir         = args.get_string("NSS_OUTPUT_DIR");
+	const std::string config_path        = args.get_string("NSS_CONFIG_PATH");
+	dataset_dir                          = args.get_string("NSS_DATASET_DIR");
+	dataset_sequence                     = args.get_string("NSS_DATASET_SEQUENCE", dataset_sequence);
+	mode                                 = dataset_dir.empty() ? Mode::Realtime : Mode::Dataset;
+	save_exr_enabled                     = mode == Mode::Dataset && save_exr_requested;
 
 	// flag arguments
 	use_compute_path             = args.get_bool("NSS_USE_COMPUTE", use_compute_path);
@@ -261,8 +290,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	                                                          FFX_API_RESOURCE_STATE_RENDER_TARGET};
 
 	// ------------------Initial resolution------------------------------
-	auto  &swapchain       = get_render_context().get_swapchain();
-	size_t swapchain_count = swapchain.get_images().size();
+	size_t swapchain_count = get_render_context().has_swapchain() ? get_render_context().get_swapchain().get_images().size() : 1;
 	resource_count         = std::max<size_t>(2, swapchain_count);
 
 	if (mode == Mode::Realtime)
@@ -278,9 +306,10 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 		if (!dataset_loader->init(get_device(),
 		                          dataset_dir,
 		                          dataset_sequence,
-		                          nss_scale_factor,
+		                          args.has("NSS_SCALE_FACTOR") ? std::optional<float>(nss_scale_factor) : std::nullopt,
 		                          nss_input_color_format,
-		                          static_cast<uint32_t>(swapchain_count)))
+		                          static_cast<uint32_t>(swapchain_count),
+		                          config_path))
 		{
 			close();
 			return false;
@@ -293,7 +322,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 		resolution_config.mipmap_lod_bias = 0.0f;
 		use_nss_jitter_sequence           = false;
 
-		const std::string     ratio_dir  = dataset_loader->get_ratio_dir();
+		const std::string     ratio_dir   = dataset_loader->get_ratio_dir();
 		std::filesystem::path output_root = output_dir.empty() ? std::filesystem::path(dataset_dir) / "result" : std::filesystem::path(output_dir);
 		if (!output_dir.empty() && output_root.is_relative())
 		{
@@ -322,6 +351,11 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 
 	// ------------------NSS Context Creation------------------------------
 	create_nss_context(resolution_config.display_extent, resolution_config.render_extent);
+	if (mode == Mode::Dataset && !nss_force_disabled && !has_nss_context())
+	{
+		LOGE("NSS dataset replay cannot continue without an NSS context");
+		return false;
+	}
 
 	// Adjust scale factor if NSS failed to initialize
 	if (!has_nss_context() && mode == Mode::Realtime)
@@ -512,8 +546,6 @@ void NSSSample::create_nss_output_images()
 		nss_output_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	if (save_exr_enabled)
 		nss_output_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-	const VkImageUsageFlags debug_output_usage = VK_IMAGE_USAGE_SAMPLED_BIT |
-	                                             frag_or_comp_config.output_usage_bit;
 
 	VkExtent3D display_extent_3d = {
 	    resolution_config.display_extent.width,
@@ -534,6 +566,7 @@ void NSSSample::create_nss_output_images()
 		output.view = std::make_unique<vkb::core::ImageView>(*output.image, VK_IMAGE_VIEW_TYPE_2D);
 	}
 
+	const VkImageUsageFlags debug_output_usage = VK_IMAGE_USAGE_SAMPLED_BIT | frag_or_comp_config.output_usage_bit;
 	nss_debug_output.image = std::make_unique<vkb::core::Image>(
 	    get_device(), display_extent_3d, nss_color_format, debug_output_usage, VMA_MEMORY_USAGE_GPU_ONLY);
 	nss_debug_output.image->set_debug_name("NSS Debug Output");
@@ -712,8 +745,9 @@ void NSSSample::draw(vkb::core::CommandBufferC &command_buffer, vkb::RenderTarge
 		return;
 	}
 
-	auto  swapchain_extent = swapchain_render_target.get_extent();
-	auto &swapchain_views  = swapchain_render_target.get_views();
+	auto  swapchain_extent  = swapchain_render_target.get_extent();
+	auto &swapchain_views   = swapchain_render_target.get_views();
+	const bool has_swapchain = get_render_context().has_swapchain();
 
 	// Produce the image for presentation from realtime rendering or dataset replay.
 	const vkb::core::ImageView *display_source = mode == Mode::Realtime ?
@@ -722,16 +756,22 @@ void NSSSample::draw(vkb::core::CommandBufferC &command_buffer, vkb::RenderTarge
 	if (!display_source)
 		return;
 
-	// Acquire the swapchain image for postprocess and GUI color writes.
+	// Prepare the render target for postprocess and GUI color writes.
 	{
-		vkb::ImageMemoryBarrier barrier{};
-		barrier.old_layout      = VK_IMAGE_LAYOUT_UNDEFINED;
-		barrier.new_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		barrier.dst_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		barrier.src_stage_mask  = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-		barrier.dst_stage_mask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		command_buffer.image_memory_barrier(swapchain_views[0], barrier);
-		swapchain_render_target.set_layout(0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		const auto current_layout = swapchain_render_target.get_layout(0);
+		if (current_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+		{
+			vkb::ImageMemoryBarrier barrier{};
+			barrier.old_layout      = current_layout;
+			barrier.new_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barrier.dst_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barrier.src_stage_mask  = current_layout == VK_IMAGE_LAYOUT_UNDEFINED ?
+			                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
+			                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			barrier.dst_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			command_buffer.image_memory_barrier(swapchain_views[0], barrier);
+			swapchain_render_target.set_layout(0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		}
 	}
 
 	// Display
@@ -756,9 +796,10 @@ void NSSSample::draw(vkb::core::CommandBufferC &command_buffer, vkb::RenderTarge
 
 	command_buffer.end_render_pass();
 
-	// Postprocess/GUI color writes must finish before the presentation engine reads
-	// the completed swapchain image.
+	if (has_swapchain)
 	{
+		// Postprocess/GUI color writes must finish before the presentation engine reads
+		// the completed render target image.
 		vkb::ImageMemoryBarrier barrier{};
 		barrier.old_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		barrier.new_layout      = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -816,7 +857,7 @@ void NSSSample::create_nss_context(VkExtent2D display_size, VkExtent2D render_si
 	{
 		nss_context_flags =
 		    FFX_API_NSS_CONTEXT_FLAG_QUANTIZED |        // Use quantized model (required)
-		    frag_or_comp_config.context_flags;        // PRE/POST process compute flags (0 for fragment)
+		    frag_or_comp_config.context_flags;          // PRE/POST process compute flags (0 for fragment)
 		if (nss_ldr_mode)
 			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE;
 
@@ -827,6 +868,8 @@ void NSSSample::create_nss_context(VkExtent2D display_size, VkExtent2D render_si
 			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_DEPTH_INVERTED;
 		if (dataset_loader && dataset_loader->uses_infinite_far())
 			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_DEPTH_INFINITE;
+		if (dataset_loader && dataset_loader->uses_motion_vectors_jitter_cancellation())
+			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
 	}
 
 	// Create Vulkan backend + NSS context descriptor
@@ -845,6 +888,9 @@ void NSSSample::create_nss_context(VkExtent2D display_size, VkExtent2D render_si
 	context_description.maxUpscaleSize.width  = display_size.width;
 	context_description.maxUpscaleSize.height = display_size.height;
 	context_description.flags                 = nss_context_flags;
+	LOGI("NSS context: motionVectorsJitterCancellation={}, depthInverted={}",
+	     (nss_context_flags & FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0,
+	     (nss_context_flags & FFX_API_NSS_CONTEXT_FLAG_DEPTH_INVERTED) != 0);
 	context_description.fpMessage             = nss_message_callback;
 	context_description.qualityMode           = nss_quality_mode;
 
@@ -1048,7 +1094,7 @@ void NSSSample::draw_gui()
 			    ImGui::TextWrapped("Output Dir: %s", save_exr_output_dir.c_str());
 		    }
 		    ImGui::Text("Scale: %.3fx  Quality: %d  Flags: 0x%08X",
-		                nss_scale_factor, nss_quality_mode, nss_context_flags);
+		                resolution_config.scale_factor, nss_quality_mode, nss_context_flags);
 		    if (mode == Mode::Realtime)
 		    {
 			    ImGui::Text("Render: %ux%u  Display: %ux%u  LOD: %.2f",

@@ -15,13 +15,20 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "common/dataset_metadata.h"
 #include "core/buffer.h"
 #include "core/device.h"
 
@@ -47,7 +54,8 @@ class NFRUDatasetLoader
   public:
 	bool init(vkb::core::DeviceC &device,
 	          const std::string &dataset_dir, const std::string &dataset_sequence,
-	          uint32_t swapchain_count);
+	          uint32_t swapchain_count, const std::string &config_path = "",
+	          std::optional<float> scale_factor = std::nullopt);
 
 	uint64_t total_frames() const;
 	int      interpolated_source_frame(int frame_index) const;
@@ -60,34 +68,33 @@ class NFRUDatasetLoader
 	VkBuffer get_depth_staging_buffer(uint32_t swapchain_index) const;
 	VkBuffer get_motion_vector_staging_buffer(uint32_t swapchain_index) const;
 
-	VkExtent2D get_display_size() const;
-	VkExtent2D get_render_size() const;
-	bool       uses_inverted_depth() const;
-	bool       uses_infinite_far() const;
+	VkExtent2D         get_display_size() const;
+	VkExtent2D         get_render_size() const;
+	const std::string &get_ratio_dir() const;
+	bool               uses_inverted_depth() const;
+	bool               uses_infinite_far() const;
+	bool               uses_motion_vectors_jitter_cancellation() const;
 
   private:
-	struct Config
+	struct Config : vkb::sample::dataset::Config
 	{
-		bool  apply_tonemap             = true;
-		bool  flip_depth                = false;
-		bool  transpose_view_projection = true;
-		bool  override_exposure         = false;
-		float exposure                  = 1.0f;
+		bool apply_tonemap             = true;
+		bool transpose_view_projection = true;
 	};
 
 	struct FrameMetadata
 	{
 		bool  reset{false};
 		float view_projection[16]{};
-		float fov_y               = 0.75f;
-		float camera_near         = 10.0f;
-		float camera_far          = 10.0f;
-		float jitter_x            = 0.0f;
-		float jitter_y            = 0.0f;
-		float exposure            = 1.0f;
-		float frame_time_delta_ms = 0.0f;
-		float motion_vector_scale_x = 0.0f;
-		float motion_vector_scale_y = 0.0f;
+		float fov_y                       = 0.75f;
+		float camera_near                 = 10.0f;
+		float camera_far                  = 10.0f;
+		float jitter_x                    = 0.0f;
+		float jitter_y                    = 0.0f;
+		float exposure                    = 1.0f;
+		float frame_time_delta_ms         = 0.0f;
+		float motion_vector_scale_x       = 0.0f;
+		float motion_vector_scale_y       = 0.0f;
 		float view_space_to_meters_factor = 1.0f;
 	};
 	struct StagingBuffers
@@ -101,8 +108,10 @@ class NFRUDatasetLoader
 	float                      frame_rate_hz_  = 60.0f;
 	bool                       depth_inverted_ = false;
 	bool                       depth_infinite_ = false;
+	bool                       motion_vectors_jitter_cancellation_ = false;
 	Config                     config_{};
 
+	std::string ratio_dir_;
 	std::string color_dir_;
 	std::string depth_dir_;
 	std::string motion_dir_;

@@ -72,8 +72,10 @@ typedef enum FfxOpticalflowPass
 
 typedef enum FfxOpticalflowInitializationFlagBits
 {
-    FFX_OPTICALFLOW_ENABLE_DEPTH_INVERTED   = (1 << 0),
-    FFX_OPTICALFLOW_ENABLE_MV_HINTS         = (1 << 1),
+    FFX_OPTICALFLOW_ENABLE_DEPTH_INVERTED = (1 << 0),
+    FFX_OPTICALFLOW_ENABLE_MV_HINTS       = (1 << 1),
+    /// Select compute for enabled hints. Without OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=ON,
+    /// this bit returns FFX_ERROR_INVALID_ARGUMENT at context creation even if hints are disabled.
     FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE = (1 << 2),
 
 } FfxOpticalflowInitializationFlagBits;

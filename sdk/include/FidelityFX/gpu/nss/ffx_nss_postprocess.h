@@ -91,9 +91,10 @@ half Reset()
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-const float kEps_Post          = 1e-7;
-const float kMotionThreshold   = 0.1;
-const float kMotionThresholdSq = kMotionThreshold * kMotionThreshold;
+const float kEps_Post           = 1e-7;
+const float kMotionThreshold    = 0.1;
+const float kMotionThresholdSq  = kMotionThreshold * kMotionThreshold;
+const bool  kUseMotionThreshold = false;
 
 #if NSS_USE_SPARSE_2X2_FILTER
 const int32_t kKpnChannels = 16;
@@ -398,7 +399,10 @@ half2 LoadMotionPost(int32_t2 output_coord)
     int32_t2 dilated_coord   = clamp(input_coord + dilation_offset, int32_t2(0), InputDims() - int32_t2(1));
 
     half2 v = half2(CancelMotionVectorJitter(texelFetch(_MotionVectorTex, dilated_coord, 0).xy * MotionVectorScale())) * half2(Scale());
-    v *= half(dot(float2(v), float2(v)) > kMotionThresholdSq);
+    if (kUseMotionThreshold)
+    {
+        v *= half(dot(float2(v), float2(v)) > kMotionThresholdSq);
+    }
     return v;
 }
 
@@ -407,11 +411,9 @@ half2 LoadMotionPost(int32_t2 output_coord)
 // ---------------------------------------------------------------------------
 half3 LoadColourTap(int32_t2 lr_tap)
 {
-#if NSS_LDR_MODE
-    return clamp(half3(texelFetch(_ColourTex, lr_tap, 0).rgb), half3(0.HF), half3(1.HF));
-#else
+    if (NSS_LDR_MODE != 0u)
+        return clamp(half3(texelFetch(_ColourTex, lr_tap, 0).rgb), half3(0.HF), half3(1.HF));
     return half3(texelFetch(_ColourTex, lr_tap, 0).rgb);
-#endif
 }
 
 half4 LoadColourTap4(int32_t2 lr_tap)
@@ -810,12 +812,10 @@ void ClampHistoryToStats(half4 m1, half4 m2, half4 warped_history, half theta, h
 // ---------------------------------------------------------------------------
 half3 ClampToInvertibleRange(half3 accumulated, half inv_exposure)
 {
-#if NSS_LDR_MODE
-    return clamp(accumulated, half3(0.HF), half3(1.HF));
-#else
+    if (NSS_LDR_MODE != 0u)
+        return clamp(accumulated, half3(0.HF), half3(1.HF));
     half3 clamped = clamp(accumulated, half3(0.HF), half3(1.HF - EPS));
     return SafeColour(MaxHalf(InverseTonemap(clamped) * half3(inv_exposure)));
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +865,7 @@ void StorePrevUpscaledColor(int32_t2 iPxPos, half3 colour)
 #if defined(NSS_BIND_UAV_HISTORY_UPSCALED_COLOR)
     imageStore(rw_prev_upscaled_color, iPxPos, half4(to_write, 1.0));
 #else
-    rw_prev_upscaled_color    = half4(to_write, 1.0);
+    rw_prev_upscaled_color = half4(to_write, 1.0);
 #endif
 }
 #endif
@@ -927,14 +927,18 @@ void Postprocess(int32_t2 output_pixel)
     // 5) Tonemapped accumulation
     // HDR uses Karis here; LDR input should have already been tonemapped
     //-------------------------------------------------------------------------
-    half learnt_masked_alpha = alpha * center_sample.a * reset;
-#if NSS_LDR_MODE
-    half4 accumulated4 = mix(clamp(rectified, half4(0.HF), half4(1.HF)), clamp(center_sample, half4(0.HF), half4(1.HF)), half4(learnt_masked_alpha));
-#else
-    half4 rectified_tm4       = Tonemap4(MaxHalf(rectified * half4(exposure)));
-    half4 colour_to_accum_tm4 = Tonemap4(MaxHalf(center_sample * half4(exposure)));
-    half4 accumulated4        = mix(rectified_tm4, colour_to_accum_tm4, half4(learnt_masked_alpha));
-#endif
+    half  learnt_masked_alpha = alpha * center_sample.a * reset;
+    half4 accumulated4;
+    if (NSS_LDR_MODE != 0u)
+    {
+        accumulated4 = mix(clamp(rectified, half4(0.HF), half4(1.HF)), clamp(center_sample, half4(0.HF), half4(1.HF)), half4(learnt_masked_alpha));
+    }
+    else
+    {
+        half4 rectified_tm4       = Tonemap4(MaxHalf(rectified * half4(exposure)));
+        half4 colour_to_accum_tm4 = Tonemap4(MaxHalf(center_sample * half4(exposure)));
+        accumulated4              = mix(rectified_tm4, colour_to_accum_tm4, half4(learnt_masked_alpha));
+    }
 
     //-------------------------------------------------------------------------
     // 6) Convert back to linear and write outputs

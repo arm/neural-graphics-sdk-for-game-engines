@@ -11,6 +11,17 @@
 #if defined(FFX_GPU)
 
 #include "ffx_core.h"
+#include "ffx_nss_shader_specialization.h"
+
+#ifndef NSS_JITTER_MOTION_VECTORS
+layout(constant_id = FFX_NSS_SPEC_ID_JITTER_MOTION_VECTORS) const uint NSS_JITTER_MOTION_VECTORS = 0u;
+#endif
+#ifndef NSS_LDR_MODE
+layout(constant_id = FFX_NSS_SPEC_ID_LDR_MODE) const uint NSS_LDR_MODE = 0u;
+#endif
+#ifndef USE_EXPOSURE_TEXTURE
+layout(constant_id = FFX_NSS_SPEC_ID_EXPOSURE_TEXTURE) const uint USE_EXPOSURE_TEXTURE = 0u;
+#endif
 
 #if QUANTIZED
 #define tensor_t    int8_t
@@ -34,12 +45,6 @@
 
 #ifndef SCALE_PRESET_MODE
 #define SCALE_PRESET_MODE NSS_SCALE_PRESET_NONE
-#endif
-
-// When set, the pre/post-process shaders read the exposure value from the r_input_exposure texture
-// supplied by the caller instead of the scalar value carried in the constant buffer.
-#ifndef USE_EXPOSURE_TEXTURE
-#define USE_EXPOSURE_TEXTURE 0
 #endif
 
 // Scale preset permutation is intentionally limited to exact 2x and general.
@@ -184,9 +189,8 @@ float2 MotionVectorScale()
 
 float2 CancelMotionVectorJitter(float2 scaledMotion)
 {
-#if NSS_JITTER_MOTION_VECTORS
-    scaledMotion -= cbNSS._JitterCancellation;
-#endif
+    if (NSS_JITTER_MOTION_VECTORS != 0u)
+        scaledMotion -= cbNSS._JitterCancellation;
     return scaledMotion;
 }
 
@@ -308,7 +312,7 @@ layout(set = 0, binding = NSS_BIND_UAV_DEPTH_TM1, r32ui) coherent uniform uimage
 #endif
 
 //-------------------------------------------------------------------------
-// Input: Exposure (1x1 texture). Present only when exposure-texture is enabled.
+// Input: Exposure (1x1 texture), declared by pre/post-process shaders.
 //-------------------------------------------------------------------------
 #if defined(NSS_BIND_SRV_INPUT_EXPOSURE)
 layout(set = 0, binding = NSS_BIND_SRV_INPUT_EXPOSURE) uniform highp texture2D r_input_exposure;
@@ -323,22 +327,26 @@ layout(set = 0, binding = NSS_BIND_SRV_INPUT_EXPOSURE) uniform highp texture2D r
 #if defined(NSS_BIND_CB_NSS)
 half Exposure()
 {
-#if USE_EXPOSURE_TEXTURE && defined(NSS_BIND_SRV_INPUT_EXPOSURE)
-    const float e = texelFetch(r_input_exposure, ivec2(0, 0), 0).x;
-    return half(e > 0.0 ? e : 1.0);
-#else
-    return half(cbNSS._Exposure.x);
+#if defined(NSS_BIND_SRV_INPUT_EXPOSURE)
+    if (USE_EXPOSURE_TEXTURE != 0u)
+    {
+        const float e = texelFetch(r_input_exposure, ivec2(0, 0), 0).x;
+        return half(e > 0.0 ? e : 1.0);
+    }
 #endif
+    return half(cbNSS._Exposure.x);
 }
 
 half InvExposure()
 {
-#if USE_EXPOSURE_TEXTURE && defined(NSS_BIND_SRV_INPUT_EXPOSURE)
-    const float e = texelFetch(r_input_exposure, ivec2(0, 0), 0).x;
-    return half(1.0 / (e > 0.0 ? e : 1.0));
-#else
-    return half(cbNSS._Exposure.y);
+#if defined(NSS_BIND_SRV_INPUT_EXPOSURE)
+    if (USE_EXPOSURE_TEXTURE != 0u)
+    {
+        const float e = texelFetch(r_input_exposure, ivec2(0, 0), 0).x;
+        return half(1.0 / (e > 0.0 ? e : 1.0));
+    }
 #endif
+    return half(cbNSS._Exposure.y);
 }
 #endif  // NSS_BIND_CB_NSS
 

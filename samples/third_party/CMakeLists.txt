@@ -1,5 +1,7 @@
 # Copyright (c) 2019-2026, Arm Limited and Contributors
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright 2019-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -374,9 +376,17 @@ add_subdirectory(fmt)
 set_property(TARGET fmt PROPERTY FOLDER "ThirdParty")
 
 # spdlog
-set(SPDLOG_FMT_EXTERNAL ON)
-add_subdirectory(spdlog)
-set_property(TARGET spdlog PROPERTY FOLDER "ThirdParty")
+# use ngsdk's spdlog headers to avoid duplications
+find_package(Threads REQUIRED)
+add_library(spdlog INTERFACE)
+add_library(spdlog::spdlog ALIAS spdlog)
+set(SPDLOG_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/third_party/spdlog/include)
+target_include_directories(spdlog SYSTEM INTERFACE ${SPDLOG_INCLUDE_DIR})
+target_compile_definitions(spdlog INTERFACE SPDLOG_FMT_EXTERNAL)
+target_link_libraries(spdlog INTERFACE Threads::Threads fmt::fmt)
+if(ANDROID)
+    target_link_libraries(spdlog INTERFACE log)
+endif()
 
 # Tracy
 if (VKB_PROFILING)

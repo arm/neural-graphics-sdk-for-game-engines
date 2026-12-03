@@ -219,17 +219,33 @@ flags: A bitwise-OR of values from enum [`FfxApiCreateContextFramegenerationFlag
 |FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INFINITE|A bit indicating that the input depth buffer data provided is using an infinite far plane.|
 |FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE|A bit indicating if the input color data provided to all inputs is using a high-dynamic range.|
 |FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE|Use compute jobs for the warp stages (MV TP1 + flow TM1). When unset, these stages use fragment jobs.|
-|FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE|Use compute jobs for the fill-holes stages (TP1 + TM1). When unset, these stages use fragment jobs.|
+|FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE|Use a compute job for the TM1 fill-holes stage. When unset, this stage uses a fragment job.|
 |FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE|Use a compute job for preprocess. When unset, preprocess uses a fragment job.|
 |FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE|Use a compute job for postprocess. When unset, postprocess uses a fragment job.|
-|FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE|Use a compute job for debug view. When unset, debug view uses a fragment job.|
+|FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE|Use a compute job for debug view. When unset, debug view uses a fragment job. Ignored when debug view was not built.|
 |FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE|Convenience flag that selects compute jobs for all selectable stages listed above.|
 |FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE|Generate motion vector hints in a compute shader when hints are enabled. When unset, the fragment shader is used.|
 |FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS| Enables generation and use of optical-flow motion vector hints. |
 |FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH|A bit indicating that the SDK manages the previous depth internally. When set, the SDK allocates and ping-pongs the depthTm1 resource; when not set, the user must supply depthTm1 on each dispatch.|
 |FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR|A bit indicating that the SDK manages the previous color internally. When set, the SDK allocates and ping-pongs the colorTm1 resource; when not set, the user must supply colorTm1 on each dispatch.|
 
-The default fragment warp and preprocess stages require Vulkan's `fragmentStoresAndAtomics` feature to be supported and enabled on `VkDevice`. If the physical device does not support it, set both `FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE` and `FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE`; setting only the warp flag leaves preprocess on the fragment path and context creation rejects it.
+Compute flags for enabled Frame Interpolation stages require a library built
+with `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON`. If debug view is
+disabled, its compute selection bit is ignored, so
+`FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE` still selects all remaining
+compute stages without requiring the caller to clear any bits. Drawing debug
+view requires `FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=ON`; otherwise its draw
+request is ignored with one warning per context and normal frame generation
+continues. Context creation rejects requests for other compute stages that
+were not built.
+
+The default fragment warp and preprocess stages require Vulkan's
+`fragmentStoresAndAtomics` feature to be supported and enabled on `VkDevice`.
+The default build cannot run Frame Interpolation on devices without it. Use a
+library built with `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON` and set
+both `FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE` and
+`FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE`. Setting only one still selects
+a fragment path that requires the feature.
 
 NFRU selects FP16 shader permutations when `fp16Supported` reports physical-device support. On Vulkan, applications must enable `shaderFloat16`, `storageBuffer16BitAccess`, and `uniformAndStorageBuffer16BitAccess` when creating `VkDevice`; `fp16Supported` cannot report which optional features were enabled. NFRU does not expose a context flag to force FP32.
 
@@ -238,6 +254,14 @@ When FP16 is supported, the frame-interpolation shader-blob accessor selects
 not change caller-supplied resource formats or the INT8 data graph. FP16
 rounding can change reconstruction pixels relative to FP32; bit-identical
 results and a universal per-pixel FP16-to-FP32 error bound are not promised.
+
+The SDK's precompiled frame-interpolation shaders use a Vulkan specialization
+constant for motion-vector jitter cancellation. The built-in backend supplies
+its value when creating pipelines; custom backends using these blobs must
+follow the [migration note](../migration_note.md#common-changes-since-111). Shader
+integrators can still define
+`FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS` explicitly for a
+compile-time variant.
 
 NFRU does not promise bit-identical output across devices, drivers, shader
 compilers, precision paths, or execution modes. Validate image quality with
@@ -248,8 +272,15 @@ For the host Optical Flow API, `mvDepthSize` may be `{0, 0}` to use `maxRenderSi
 
 Frame-generation and frame-interpolation context `displaySize`, `maxRenderSize`, and resolved `mvDepthSize` dimensions must fit the signed 32-bit shader-coordinate range. Derived and 8-pixel-aligned internal NFRU lanes are checked against the same limit before resource creation.
 
-Note:
-Motion vector hints are disabled by default. Set `FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS` in the frame-generation context flags to enable them; the frame-generation provider then passes `FFX_OPTICALFLOW_ENABLE_MV_HINTS` to the Optical Flow API. Enabled hints use the fragment path by default; add `FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE` to select compute. The setting applies for the lifetime of the context, so recreate the context to change it.
+Motion-vector hints are disabled by default. Set
+`FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS` (or `FFX_OPTICALFLOW_ENABLE_MV_HINTS`
+in the host Optical Flow API) to enable fragment hints. To select compute
+hints, add `FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE` (host:
+`FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE`) and use a library built with
+`OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=ON`, independently of the Frame
+Interpolation option. Without that build option, even the compute selection
+bit alone is rejected. Setting only the compute bit in an enabled build
+does not enable hints. Recreate the context to change this setting.
 
 Typical flag combinations:
 
@@ -257,7 +288,7 @@ Typical flag combinations:
 - Reverse-Z depth (most common): `FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED`.
 - Reverse-Z with an infinite far plane (cameraFar is then ignored): `... | FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INFINITE`.
 - HDR color inputs: `... | FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE`.
-- Run all selectable stages as compute jobs: `... | FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE`. By default, selectable stages use fragment jobs to reduce bandwidth and power on tile-based GPUs. Fragment-only downsample stages remain fragment jobs even when all selectable compute flags are set.
+- With Frame Interpolation compute stages enabled, run all enabled selectable stages as compute jobs: `... | FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE`. This also works when debug view is omitted. By default, selectable stages use fragment jobs to reduce bandwidth and power on tile-based GPUs.
 
 Input resources read by both fixed fragment downsample passes and compute passes must use `FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ`. `ALL_STAGES_COMPUTE` does not turn those fixed downsample passes into compute jobs. Set each output's state according to the stage that writes it.
 
@@ -499,6 +530,8 @@ header.type: Must be [`FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION`](../../ffx-a
 
 flags: `FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW` enables the debug view. `FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING` enables verbose per-frame runtime logs. `FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` selects the manual dispatch path used by the NFRU sample.
 
+The CMake option `FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW` defaults to `ON`. Setting `-DFRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=OFF` omits frame-interpolation debug-view shaders and pipeline creation while keeping public ABI structures and constant-buffer layouts unchanged. In an `OFF` build, `ffxConfigure` ignores `FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW`, and `ffxFrameInterpolationDispatch` ignores `FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW`. Both continue normal processing and emit a warning through the registered message callback and SDK log sink on the first such request per context. Other logs and successful calls do not reset this warning state. Caller descriptors are not modified, and unrelated configuration or dispatch errors are still returned normally.
+
 When the debug view is enabled, the output is split into a 3x3 grid of internal surfaces ("tm1" means "time minus 1", the previous frame; "tp1" means "time plus 1", the next frame), which is useful for diagnosing interpolation artifacts:
 
 |  | Column 1 | Column 2 | Column 3 |
@@ -515,9 +548,9 @@ and depth conventions.
 
 ### Runtime logging
 
-NFRU logs versions, context state changes, and structured errors. The optional `fpMessage` callback receives these records independently of the built-in sink level.
+NFRU logs versions, context state changes, and structured errors. The optional `fpMessage` callback receives these records independently of the built-in sink level, including when `FFX_ENABLE_SPDLOG=OFF`.
 
-Set `FFX_SDK_LOG_LEVEL=info` before the first SDK call to display INFO records. Add `FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING` to enable per-frame Prepare, Dispatch, and CPU timing records:
+Set `FFX_SDK_LOG_LEVEL=info` before the first SDK call to display INFO records in the [built-in sink](../user_guide.md#diagnostics-and-memory). Add `FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING` to enable per-frame Prepare, Dispatch, and CPU timing records:
 
 ```cpp
 ffx::ConfigureDescFrameGeneration configDesc{};

@@ -1,4 +1,6 @@
 # Copyright (c) 2025-2026, Arm Limited and Contributors
+# SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -39,4 +41,4 @@ add_sample(
 )
 
 # SDK headers + libraries are provided transitively by the `framework` target.
-# See: samples/framework/CMakeLists.txt#L485-L556 (SDK include dirs + SDK linkage).
+# See: samples/framework/CMakeLists.txt (SDK include dirs + SDK linkage).

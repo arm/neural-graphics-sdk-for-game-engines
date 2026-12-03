@@ -389,10 +389,10 @@ Inside `<outputDirectory>`:
 │   ├── 0000.exr                     # Real rendered frame inputs
 │   ├── 0002.exr
 │   └── ...
-├── depth/0000/                      # Or <ratio>/depth/0000 at lower resolution
+├── <ratio>/depth/0000/
 │   ├── 0000.exr                     # Depth buffer
 │   └── ...
-├── motion_m2/0000/                  # Or <ratio>/motion_m2/0000
+├── <ratio>/motion_m2/0000/
 │   ├── 0000.exr                     # Backward motion vectors
 │   └── ...
 ├── results/
@@ -407,7 +407,7 @@ Inside `<outputDirectory>`:
 
 The ratio directory formats the ratio to six decimal places, replaces the
 decimal point with `_`, and removes trailing zeroes, giving names such as
-`x1_5` or `x1_333333`. This is rounded spelling, not an exact rational encoding.
+`x1`, `x2`, `x1_5`, or `x1_333333`. This is rounded spelling, not an exact rational encoding.
 Consumers must use the dataset/frame index and
 metadata rather than infer ordering from asynchronous worker completion order.
 
@@ -565,8 +565,10 @@ a non-finite one, must diagnose or reject it themselves.
 
 NFRU metadata also records whether motion-vector jitter cancellation or
 display-resolution motion vectors were enabled. Capture continues when either
-mode is enabled; consumers must diagnose or implement the associated replay
-semantics themselves.
+mode is enabled. The [NFRU sample](../../samples/README.md) reads
+`MotionVectorsJitterCancellation` and accepts a boolean config override;
+missing legacy fields default to `false`. Display-resolution motion still
+requires a compatible consumer or an explicitly diagnosed scale conversion.
 
 Environment fallback is component-scoped. On desktop, NSS uses the
 `NSS_CAPTURE_` environment-variable prefix and NFRU uses `NFRU_CAPTURE_`;
@@ -620,8 +622,10 @@ legacy file-name limits.
 
 NSS metadata records whether motion-vector jitter cancellation is enabled.
 Capture continues silently with
-`FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION`; replay
-and other consumers must diagnose or implement its semantics themselves.
+`FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION`.
+The [NSS sample](../../samples/README.md) carries this declaration into its
+context flags, with a boolean config override and a legacy default of `false`.
+Other consumers must implement the associated motion/jitter semantics.
 
 Beginning a capture forces a cold-start reset on the first captured dispatch
 so the dataset contains valid temporal state initialization. Applications

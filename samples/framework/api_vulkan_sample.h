@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #ifdef _WIN32
@@ -44,12 +49,13 @@
 #include "vulkan_sample.h"
 
 /**
- * @brief A swapchain buffer
+ * @brief A render buffer whose offscreen view is borrowed from its RenderTarget.
  */
 struct SwapchainBuffer
 {
 	VkImage     image;
 	VkImageView view;
+	bool        owns_view{false};
 };
 
 /**

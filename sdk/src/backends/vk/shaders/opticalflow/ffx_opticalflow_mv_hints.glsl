@@ -14,8 +14,11 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "ffx_opticalflow_callbacks_glsl.h"
+#include "ffx_opticalflow_resources.h"
 
-layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout (local_size_x = FFX_OPTICALFLOW_THREAD_GROUP_WIDTH,
+        local_size_y = FFX_OPTICALFLOW_THREAD_GROUP_HEIGHT,
+        local_size_z = FFX_OPTICALFLOW_THREAD_GROUP_DEPTH) in;
 
 layout(set = 0, binding = 0, std140) uniform Uniforms {
     FfxFloat32x4x4 _MotionMatM1P1;     // 64 B

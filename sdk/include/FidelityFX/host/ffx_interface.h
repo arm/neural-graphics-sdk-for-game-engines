@@ -411,6 +411,24 @@ typedef FfxErrorCode (*FfxCreateDataGraphPipelineFunc)(FfxInterface*            
 typedef FfxErrorCode (*FfxCreateOpticalFlowPipelineFunc)(
     FfxInterface* backendInterface, const char* name, const FfxOpticalFlowDescription& ofDesc, FfxUInt32 effectContextId, FfxPipelineState* outPipeline);
 
+/// Look up the blobs for a shader or data-graph permutation.
+///
+/// @param [in] effectId                   The effect that owns the pass.
+/// @param [in] passId                     The pass to look up.
+/// @param [in] permutationOptions         The shader variant selection flags.
+/// @param [out] outBlob                   Storage for one shader descriptor; required for a shader pass, null for a data-graph pass.
+/// @param [out] outVertBlob               Optional storage for one vertex shader descriptor; null if not requested.
+/// @param [out] outDataGraphBlob          Storage for one data-graph descriptor; required for a data-graph pass, null for a shader pass.
+///
+/// The caller owns the output descriptors, and their addresses are not retained.
+/// The data and metadata they reference are owned by the backend library and
+/// remain valid while it is loaded. Do not modify or free them. Sizes are in bytes
+/// where a field describes the length of a binary blob.
+///
+/// The built-in Vulkan backend returns FFX_ERROR_INVALID_ARGUMENT if the
+/// requested permutation was omitted from the build. Use outputs only on FFX_OK.
+///
+/// @ingroup FfxInterface
 typedef FfxErrorCode (*FfxGetPermutationBlobByIndexFunc)(
     FfxEffect effectId, FfxPass passId, uint32_t permutationOptions, FfxShaderBlob* outBlob, FfxShaderBlob* outVertBlob, FfxDataGraphBlob* outDataGraphBlob);
 

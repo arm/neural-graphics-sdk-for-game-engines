@@ -26,6 +26,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <optional>
 #include <vector>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -61,12 +63,30 @@ NFRUSample::NFRUSample()
 	add_device_extension("VK_ARM_data_graph", true);
 	add_device_extension("VK_ARM_tensors", true);
 	add_device_extension("VK_ARM_data_graph_optical_flow", true);
+	add_device_extension("VK_EXT_shader_replicated_composites", true);
 }
 
 NFRUSample::~NFRUSample()
 {
-	if (get_device().get_handle() != VK_NULL_HANDLE)
-		vkDeviceWaitIdle(get_device().get_handle());
+	if (has_device() && get_device().get_handle() != VK_NULL_HANDLE)
+	{
+		const VkResult idle_result = vkDeviceWaitIdle(get_device().get_handle());
+		if (idle_result != VK_SUCCESS)
+		{
+			LOGE("vkDeviceWaitIdle failed with {}; pending NFRU EXR readbacks will not be saved", static_cast<int>(idle_result));
+		}
+		else if (save_exr_enabled)
+		{
+			const VkExtent2D save_extent = mode == Mode::Dataset ? dataset_display_size : render_extent;
+			for (ReadbackSlot &slot : readback_slots)
+			{
+				if (!save_completed_readback(slot, save_extent))
+				{
+					LOGE("Failed to flush pending NFRU EXR readback for frame {}", slot.frame_number);
+				}
+			}
+		}
+	}
 
 	if (nfru_context)
 	{
@@ -81,6 +101,12 @@ void NFRUSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
 	vkb::VulkanSampleC::request_gpu_features(gpu);
 
 	REQUEST_REQUIRED_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, shaderInt8);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, vulkanMemoryModel);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, vulkanMemoryModelDeviceScope);
+	if (gpu.get_features().shaderInt16)
+	{
+		gpu.get_mutable_requested_features().shaderInt16 = true;
+	}
 
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceVulkan12Features, shaderFloat16);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDevice16BitStorageFeatures, storageBuffer16BitAccess);
@@ -95,7 +121,9 @@ void NFRUSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceTensorFeaturesARM, shaderTensorAccess);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceTensorFeaturesARM, tensors);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceDataGraphFeaturesARM, dataGraph);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceDataGraphFeaturesARM, dataGraphShaderModule);
 	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM, dataGraphOpticalFlow);
+	REQUEST_OPTIONAL_FEATURE(gpu, VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT, shaderReplicatedComposites);
 }
 
 /*******************************
@@ -112,7 +140,10 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 	// Command-line configuration (see `--app-arg KEY=VALUE`)
 	//   NFRU_DATASET_DIR      : path; selects Dataset mode when present (else Realtime)
 	//   NFRU_DATASET_SEQUENCE : dataset sequence id (default "0000")
+	//   NFRU_SCALE_FACTOR     : float in [1.0, 3.0], Dataset mode only (default 2.0, or first dataset ratio)
+	//   NFRU_CONFIG_PATH      : optional config.json path override; defaults to <dataset_dir>/config.json
 	//   NFRU_SAVE_EXR         : 0 or 1, save output frames as EXR
+	//   NFRU_OUTPUT_DIR       : output root in Dataset mode; defaults to result under the dataset directory
 	//   NFRU_MANAGE_HISTORY   : 0 (sample supplies previous color/depth) or 1 (SDK owns previous resources)
 	//   NFRU_ORBIT_SPEED      : float in [0, 10] degrees/frame (realtime camera)
 	//   NFRU_USE_FRAGMENT     : selectable-stage path; 0 (compute) or 1 (fragment)
@@ -160,7 +191,7 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 	                                                           FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
 	                                                           FFX_API_RESOURCE_STATE_UNORDERED_ACCESS};
 
-	size_t swapchain_count = get_render_context().get_swapchain().get_images().size();
+	size_t swapchain_count = get_render_context().has_swapchain() ? get_render_context().get_swapchain().get_images().size() : 1;
 	resource_count         = std::max<size_t>(2, swapchain_count);
 	render_extent          = get_render_context().get_surface_extent();
 
@@ -169,12 +200,17 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 		// Dataset initialization
 		const std::string dataset_dir      = dataset_dir_arg;
 		const std::string dataset_sequence = args.get_string("NFRU_DATASET_SEQUENCE", "0000");
+		const std::string config_path      = args.get_string("NFRU_CONFIG_PATH");
+		const std::string output_dir       = args.get_string("NFRU_OUTPUT_DIR");
+		const float       scale_factor     = args.get_float("NFRU_SCALE_FACTOR", 2.0f, 1.0f, 3.0f);
 
 		dataset_loader = std::make_unique<NFRUDatasetLoader>();
 
 		if (!dataset_loader->init(get_device(),
 		                          dataset_dir, dataset_sequence,
-		                          static_cast<uint32_t>(swapchain_count)))
+		                          static_cast<uint32_t>(swapchain_count),
+		                          config_path,
+		                          args.has("NFRU_SCALE_FACTOR") ? std::optional<float>(scale_factor) : std::nullopt))
 		{
 			return false;
 		}
@@ -194,8 +230,12 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 
 		create_nfru_output(dataset_display_size);
 
-		// Dataset output goes into the dataset directory
-		interp_output_dir = dataset_dir + "/result/nfru_x2/" + dataset_sequence;
+		std::filesystem::path output_root = output_dir.empty() ? std::filesystem::path(dataset_dir) / "result" : std::filesystem::path(output_dir);
+		if (!output_dir.empty() && output_root.is_relative())
+		{
+			output_root = std::filesystem::path(dataset_dir) / output_root;
+		}
+		interp_output_dir = (output_root / ("nfru_" + dataset_loader->get_ratio_dir()) / dataset_sequence).string();
 
 		// Readback buffers (used only when save_exr_enabled)
 		if (save_exr_enabled)
@@ -544,6 +584,7 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 	uint32_t swapchain_frame_index = get_render_context().get_active_frame_index();
 	auto    &swapchain_views       = swapchain_render_target.get_views();
 	auto     swapchain_extent      = swapchain_render_target.get_extent();
+	const bool has_swapchain       = get_render_context().has_swapchain();
 
 	// The frame fence guarantees the pending GPU-to-buffer copy is complete.
 	{
@@ -555,17 +596,23 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 		}
 	}
 
-	// Acquire the swapchain image for postprocess and GUI color writes.
+	// Prepare the render target for postprocess and GUI color writes.
 	{
-		vkb::ImageMemoryBarrier barrier{};
-		barrier.old_layout      = VK_IMAGE_LAYOUT_UNDEFINED;
-		barrier.new_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-		barrier.src_access_mask = 0;
-		barrier.dst_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-		barrier.src_stage_mask  = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-		barrier.dst_stage_mask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-		command_buffer.image_memory_barrier(swapchain_views[0], barrier);
-		swapchain_render_target.set_layout(0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		const auto current_layout = swapchain_render_target.get_layout(0);
+		if (current_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+		{
+			vkb::ImageMemoryBarrier barrier{};
+			barrier.old_layout      = current_layout;
+			barrier.new_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barrier.src_access_mask = 0;
+			barrier.dst_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barrier.src_stage_mask  = current_layout == VK_IMAGE_LAYOUT_UNDEFINED ?
+			                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
+			                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			barrier.dst_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			command_buffer.image_memory_barrier(swapchain_views[0], barrier);
+			swapchain_render_target.set_layout(0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		}
 	}
 
 	// Produce this frame's display source from realtime rendering or dataset replay.
@@ -603,9 +650,10 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 	}
 	command_buffer.end_render_pass();
 
-	// Postprocess/GUI color writes must finish before the presentation engine reads
-	// the completed swapchain image.
+	if (has_swapchain)
 	{
+		// Postprocess/GUI color writes must finish before the presentation engine reads
+		// the completed render target image.
 		vkb::ImageMemoryBarrier barrier{};
 		barrier.old_layout      = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		barrier.new_layout      = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -698,8 +746,13 @@ void NFRUSample::create_nfru_context(VkExtent2D display_size, VkExtent2D render_
 	context_description.flags |= frag_or_comp_config.context_flags;
 	if (enable_mv_hints)
 		context_description.flags |= FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS;
+	if (mode == Mode::Dataset && dataset_loader && dataset_loader->uses_motion_vectors_jitter_cancellation())
+		context_description.flags |= FFX_API_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
 
 	LOGI("NFRU: selectable stages use {}, MV hints {}", use_fragment_path ? "fragment" : "compute", enable_mv_hints ? "enabled" : "disabled");
+	LOGI("NFRU context: motionVectorsJitterCancellation={}, depthInverted={}",
+	     (context_description.flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0,
+	     (context_description.flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED) != 0);
 	LOGI("NFRU: {} previous color/depth history requested", nfru_manage_history ? "SDK-managed" : "sample-provided");
 	if (!nfru_manage_history && display_size.height > 1080)
 		LOGI("NFRU: internal previous depth is used while color downsampling is required");

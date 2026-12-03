@@ -16,6 +16,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include "common/vk_common.h"
@@ -247,6 +252,12 @@ template <>
 struct HPPType<VkPhysicalDeviceShaderObjectFeaturesEXT>
 {
 	using Type = vk::PhysicalDeviceShaderObjectFeaturesEXT;
+};
+
+template <>
+struct HPPType<VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT>
+{
+	using Type = vk::PhysicalDeviceShaderReplicatedCompositesFeaturesEXT;
 };
 
 template <>

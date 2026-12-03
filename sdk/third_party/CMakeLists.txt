@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 # SPDX-License-Identifier: MIT
 
+if(NOT FFX_ENABLE_SPDLOG)
+    return()
+endif()
+
 find_package(Threads REQUIRED)
 
 add_library(ffx_spdlog STATIC
@@ -12,7 +16,7 @@ add_library(ffx_spdlog STATIC
 add_library(ffx::spdlog ALIAS ffx_spdlog)
 
 target_compile_features(ffx_spdlog PUBLIC cxx_std_11)
-# Samples link a different static spdlog revision into the same executable.
+# Isolate SDK spdlog symbols from hosts/samples that use header-only spdlog with external fmt or another revision.
 target_compile_definitions(ffx_spdlog PUBLIC SPDLOG_COMPILED_LIB spdlog=ffx_sdk_spdlog)
 target_include_directories(ffx_spdlog SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/spdlog/include")
 target_link_libraries(ffx_spdlog PUBLIC Threads::Threads)

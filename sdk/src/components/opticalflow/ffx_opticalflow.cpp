@@ -37,7 +37,9 @@
 #define FFX_CPU
 
 #include "FidelityFX/gpu/ffx_core.h"
+#include "FidelityFX/gpu/opticalflow/ffx_opticalflow_resources.h"
 #include "ffx_object_management.h"
+#include "ffx_optional_shader_stages.h"
 
 #include "FidelityFX/host/ffx_util.h"
 
@@ -131,17 +133,16 @@ static FfxErrorCode patchResourceBindings(FfxPipelineState* inoutPipeline)
     return FFX_OK;
 }
 
-static FfxOpticalFlowDescription createOpticalFlowDescription(
-    FfxSurfaceFormat colorFormat, FfxDimensions2D resolution, FfxOpticalFlowGridSize gridSize, FfxOpticalFlowPerformanceLevel performanceLevel, bool useMVHints)
+static FfxErrorCode createOpticalFlowPipeline(OpticalFlowContext_Private* context)
 {
-    // Mimic the shader blob memory style for now.
-    // TODO: We might want to dynamically allocate this and clean it up after we are done with it instead of allocating static memory.
-    static const char*                  g_srv_names[]            = {"r_color_tp1", "r_color_tm1", "r_motion_vectors"};
-    static uint32_t                     g_srv_texture_bindings[] = {0, 1, 2};
-    static uint32_t                     g_srv_textureCount[]     = {1, 1, 1};
-    static uint32_t                     g_srv_textureSpaces[]    = {0, 0, 0};
-    static FfxSurfaceFormat             g_srv_formats[]          = {colorFormat, colorFormat, FFX_SURFACE_FORMAT_R16G16_FLOAT};
-    static FfxOpticalFlowConnectionType g_srv_connection_types[] = {
+    // The backend consumes these arrays synchronously; each creation owns its metadata.
+    const FfxSurfaceFormat       colorFormat              = context->contextDescription.backBufferFormat;
+    const char*                  g_srv_names[]            = {"r_color_tp1", "r_color_tm1", "r_motion_vectors"};
+    uint32_t                     g_srv_texture_bindings[] = {0, 1, 2};
+    uint32_t                     g_srv_textureCount[]     = {1, 1, 1};
+    uint32_t                     g_srv_textureSpaces[]    = {0, 0, 0};
+    FfxSurfaceFormat             g_srv_formats[]          = {colorFormat, colorFormat, FFX_SURFACE_FORMAT_R16G16_FLOAT};
+    FfxOpticalFlowConnectionType g_srv_connection_types[] = {
         // Connection type mapping between SDK resource names and DDK optical flow roles:
         // The optical flow pipeline uses forward optical flow convention, where the TP1 (current frame)
         // image is the "search" frame and TM1 (previous frame) is the "template" frame.
@@ -155,16 +156,16 @@ static FfxOpticalFlowDescription createOpticalFlowDescription(
         FFX_OPTICAL_FLOW_CONNECTION_INPUT,
         FFX_OPTICAL_FLOW_CONNECTION_HINT};
 
-    static const char*                  g_uav_names[]            = {"rw_flow"};
-    static uint32_t                     g_uav_texture_bindings[] = {3};
-    static uint32_t                     g_uav_textureCount[]     = {1};
-    static uint32_t                     g_uav_textureSpaces[]    = {0};
-    static FfxOpticalFlowConnectionType g_uav_connection_types[] = {FFX_OPTICAL_FLOW_CONNECTION_FLOW_VECTOR};
-    static FfxSurfaceFormat             g_uav_formats[]          = {FFX_SURFACE_FORMAT_R16G16_FLOAT};
+    const char*                  g_uav_names[]            = {"rw_flow"};
+    uint32_t                     g_uav_texture_bindings[] = {3};
+    uint32_t                     g_uav_textureCount[]     = {1};
+    uint32_t                     g_uav_textureSpaces[]    = {0};
+    FfxOpticalFlowConnectionType g_uav_connection_types[] = {FFX_OPTICAL_FLOW_CONNECTION_FLOW_VECTOR};
+    FfxSurfaceFormat             g_uav_formats[]          = {FFX_SURFACE_FORMAT_R16G16_FLOAT};
 
     FfxOpticalFlowDescription ofDesc{};
 
-    ofDesc.srvTextureCount               = useMVHints ? sizeof(g_srv_texture_bindings) / sizeof(g_srv_texture_bindings[0]) : 2;
+    ofDesc.srvTextureCount               = context->useMVHints ? sizeof(g_srv_texture_bindings) / sizeof(g_srv_texture_bindings[0]) : 2;
     ofDesc.boundSRVTextureNames          = g_srv_names;
     ofDesc.boundSRVTextures              = g_srv_texture_bindings;
     ofDesc.boundSRVTextureCounts         = g_srv_textureCount;
@@ -182,11 +183,17 @@ static FfxOpticalFlowDescription createOpticalFlowDescription(
     ofDesc.boundUAVTextureFormats        = g_uav_formats;
 
     // OF metadata
-    ofDesc.dimensions       = resolution;
-    ofDesc.gridSize         = gridSize;
-    ofDesc.performanceLevel = performanceLevel;
+    ofDesc.dimensions       = context->contextDescription.resolution;
+    ofDesc.gridSize         = context->contextDescription.gridSize;
+    ofDesc.performanceLevel = context->contextDescription.performanceLevel;
 
-    return ofDesc;
+    return context->contextDescription.backendInterface.fpCreateOpticalFlowPipeline(
+        &context->contextDescription.backendInterface, "ARM-OpticalFlow", ofDesc, context->effectContextId, &context->pipelineOpticalflow);
+}
+
+static bool usesComputeMvHints(uint32_t contextFlags)
+{
+    return OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES && (contextFlags & FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE) != 0;
 }
 
 static uint32_t getPipelinePermutationOptions(uint32_t contextFlags)
@@ -200,7 +207,7 @@ static uint32_t getPipelinePermutationOptions(uint32_t contextFlags)
     }
 
     // Check for MV hints compute flag
-    if (contextFlags & FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE)
+    if (usesComputeMvHints(contextFlags))
     {
         permutationOptions |= OPTICALFLOW_SHADER_PERMUTATION_MV_HINTS_COMPUTE;
     }
@@ -214,16 +221,9 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
 
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineOpticalflow, context->effectContextId);
 
-    FfxOpticalFlowDescription ofDesc = createOpticalFlowDescription(context->contextDescription.backBufferFormat,
-                                                                    context->contextDescription.resolution,
-                                                                    context->contextDescription.gridSize,
-                                                                    context->contextDescription.performanceLevel,
-                                                                    context->useMVHints);
-
     // TODO: add more validation on the connection type with device caps like costSupported, hintSupported
 
-    FFX_VALIDATE(context->contextDescription.backendInterface.fpCreateOpticalFlowPipeline(
-        &context->contextDescription.backendInterface, "ARM-OpticalFlow", ofDesc, context->effectContextId, &context->pipelineOpticalflow));
+    FFX_VALIDATE(createOpticalFlowPipeline(context));
 
     FFX_VALIDATE(patchResourceBindings(&context->pipelineOpticalflow));
 
@@ -232,8 +232,9 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
         return FFX_OK;
     }
 
-    context->useMVHintsCompute = !!(context->contextDescription.flags & FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE);
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
     if (!context->useMVHintsCompute)
+#endif
     {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineFragmentMVHints, context->effectContextId);
 
@@ -267,6 +268,7 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
 
         FFX_VALIDATE(patchResourceBindings(&context->pipelineFragmentMVHints));
     }
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
     else
     {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineComputeMVHints, context->effectContextId);
@@ -301,6 +303,7 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
 
         FFX_VALIDATE(patchResourceBindings(&context->pipelineComputeMVHints));
     }
+#endif
 
     return FFX_OK;
 }
@@ -395,8 +398,8 @@ static FfxErrorCode opticalFlowVkCreate(OpticalFlowContext_Private* context, con
     context->useMVHints = !!(context->contextDescription.flags & FFX_OPTICALFLOW_ENABLE_MV_HINTS);
     if (context->useMVHints)
     {
-        const FfxResourceUsage mvHintsUsage =
-            context->contextDescription.flags & FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_RENDERTARGET;
+        context->useMVHintsCompute                              = usesComputeMvHints(context->contextDescription.flags);
+        const FfxResourceUsage               mvHintsUsage       = context->useMVHintsCompute ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_RENDERTARGET;
         const FfxInternalResourceDescription mvHintsSurfaceDesc = {FFX_OPTICALFLOW_RESOURCE_IDENTIFIER_COMPUTED_MOTION_VECTORS,
                                                                    "ArmOF_Computed_Motion_Vectors",
                                                                    FFX_RESOURCE_TYPE_TEXTURE2D,
@@ -429,7 +432,9 @@ static FfxErrorCode opticalFlowVkRelease(OpticalFlowContext_Private* context)
     }
 
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineOpticalflow, context->effectContextId);
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineComputeMVHints, context->effectContextId);
+#endif
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineFragmentMVHints, context->effectContextId);
 
     // unregister resources not created internally
@@ -493,6 +498,7 @@ static FfxErrorCode scheduleDataGraph(OpticalFlowContext_Private* context, FfxPi
     return context->contextDescription.backendInterface.fpScheduleGpuJob(&context->contextDescription.backendInterface, &dispatchJob);
 }
 
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
 static FfxErrorCode scheduleMVHintsAndCopyResources(
     OpticalFlowContext_Private* context, const FfxPipelineState* pipeline, uint32_t dispatchX, uint32_t dispatchY, const char* debugName)
 {
@@ -580,6 +586,7 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
 
     return context->contextDescription.backendInterface.fpScheduleGpuJob(&context->contextDescription.backendInterface, &dispatchJob);
 }
+#endif
 
 static FfxErrorCode scheduleFragmentMVHints(
     OpticalFlowContext_Private* context, const FfxPipelineState* pipeline, uint32_t width, uint32_t height, const char* debugName)
@@ -762,19 +769,23 @@ static FfxErrorCode ArmOpticalFlowDispatch(OpticalFlowContext_Private* context, 
             return returnAfterCleanup(errorCode);
         }
 
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
         if (!context->useMVHintsCompute)
+#endif
         {
             // Fragment path: dispatch at OF dims (the MV hints render target size)
             errorCode = scheduleFragmentMVHints(
                 context, &context->pipelineFragmentMVHints, context->opticalFlowSize.width, context->opticalFlowSize.height, "ArmOF_MVHints");
         }
+#if OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES
         else
         {
             // Compute path: dispatch at OF dims
-            uint32_t dispatchX = (context->opticalFlowSize.width + 15) / 16;
-            uint32_t dispatchY = (context->opticalFlowSize.height + 15) / 16;
-            errorCode          = scheduleMVHintsAndCopyResources(context, &context->pipelineComputeMVHints, dispatchX, dispatchY, "ArmOF_MVHints");
+            const uint32_t dispatchX = FFX_DIVIDE_ROUNDING_UP(context->opticalFlowSize.width, FFX_OPTICALFLOW_THREAD_GROUP_WIDTH);
+            const uint32_t dispatchY = FFX_DIVIDE_ROUNDING_UP(context->opticalFlowSize.height, FFX_OPTICALFLOW_THREAD_GROUP_HEIGHT);
+            errorCode                = scheduleMVHintsAndCopyResources(context, &context->pipelineComputeMVHints, dispatchX, dispatchY, "ArmOF_MVHints");
         }
+#endif
         if (errorCode != FFX_OK)
         {
             return returnAfterCleanup(errorCode);
@@ -823,6 +834,10 @@ static FfxErrorCode opticalFlowContextCreateInternal(FfxOpticalFlowContext*     
     // check pointers are valid.
     FFX_RETURN_ON_ERROR(context, FFX_ERROR_INVALID_POINTER);
     FFX_RETURN_ON_ERROR(contextDescription, FFX_ERROR_INVALID_POINTER);
+    if (const char* reason = ffxValidateOpticalFlowComputeStages(contextDescription->flags, OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES))
+    {
+        return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, reason);
+    }
 
     constexpr uint32_t maxShaderDimension = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
     if (mvDepthInputSize && (!mvDepthInputSize->width || !mvDepthInputSize->height || mvDepthInputSize->width > maxShaderDimension ||
@@ -839,10 +854,10 @@ static FfxErrorCode opticalFlowContextCreateInternal(FfxOpticalFlowContext*     
     FFX_RETURN_ON_ERROR(contextDescription->backendInterface.fpDestroyBackendContext, FFX_ERROR_INCOMPLETE_INTERFACE);
     FFX_RETURN_ON_ERROR(contextDescription->backendInterface.fpGetDeviceCapabilities, FFX_ERROR_INCOMPLETE_INTERFACE);
     const bool usesMvHints         = (contextDescription->flags & FFX_OPTICALFLOW_ENABLE_MV_HINTS) != 0;
-    const bool usesComputeMvHints  = usesMvHints && (contextDescription->flags & FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE) != 0;
-    const bool usesFragmentMvHints = usesMvHints && !usesComputeMvHints;
+    const bool useCompute          = usesMvHints && usesComputeMvHints(contextDescription->flags);
+    const bool usesFragmentMvHints = usesMvHints && !useCompute;
     FFX_RETURN_ON_ERROR(!usesFragmentMvHints || contextDescription->backendInterface.fpCreateGraphicsPipeline, FFX_ERROR_INCOMPLETE_INTERFACE);
-    FFX_RETURN_ON_ERROR(!usesComputeMvHints || contextDescription->backendInterface.fpCreateComputePipeline, FFX_ERROR_INCOMPLETE_INTERFACE);
+    FFX_RETURN_ON_ERROR(!useCompute || contextDescription->backendInterface.fpCreateComputePipeline, FFX_ERROR_INCOMPLETE_INTERFACE);
 
     // if a scratch buffer is declared, then we must have a size
     if (contextDescription->backendInterface.scratchBuffer)

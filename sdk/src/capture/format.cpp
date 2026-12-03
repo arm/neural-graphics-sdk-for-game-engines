@@ -5,7 +5,7 @@
 
 #include "format.h"
 
-#include <ffx_api/ffx_api_types.h>
+#include <ffx_surface_format_utils.h>
 
 #include <algorithm>
 #include <limits>
@@ -14,58 +14,7 @@ namespace arm::capture
 {
     FormatInfo GetFormatInfo(uint32_t format)
     {
-        switch (static_cast<FfxApiSurfaceFormat>(format))
-        {
-        case FFX_API_SURFACE_FORMAT_R32G32B32A32_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R32G32B32A32_UINT:
-        case FFX_API_SURFACE_FORMAT_R32G32B32A32_FLOAT:
-            return {16};
-        case FFX_API_SURFACE_FORMAT_R32G32B32_FLOAT:
-            return {12};
-        case FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R16G16B16A16_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R32G32_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R32G32_TYPELESS:
-            return {8};
-        case FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM:
-        case FFX_API_SURFACE_FORMAT_R10G10B10A2_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP:
-        case FFX_API_SURFACE_FORMAT_R8G8B8A8_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM:
-        case FFX_API_SURFACE_FORMAT_R8G8B8A8_SNORM:
-        case FFX_API_SURFACE_FORMAT_R8G8B8A8_SRGB:
-        case FFX_API_SURFACE_FORMAT_B8G8R8A8_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM:
-        case FFX_API_SURFACE_FORMAT_B8G8R8A8_SRGB:
-        case FFX_API_SURFACE_FORMAT_R32_UINT:
-        case FFX_API_SURFACE_FORMAT_R32_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R32_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R16G16_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R16G16_UINT:
-        case FFX_API_SURFACE_FORMAT_R16G16_SINT:
-        case FFX_API_SURFACE_FORMAT_R16G16_TYPELESS:
-            return {4};
-        case FFX_API_SURFACE_FORMAT_R16_FLOAT:
-        case FFX_API_SURFACE_FORMAT_R16_UINT:
-        case FFX_API_SURFACE_FORMAT_R16_UNORM:
-        case FFX_API_SURFACE_FORMAT_R16_SNORM:
-        case FFX_API_SURFACE_FORMAT_R16_TYPELESS:
-        case FFX_API_SURFACE_FORMAT_R8G8_UNORM:
-        case FFX_API_SURFACE_FORMAT_R8G8_UINT:
-        case FFX_API_SURFACE_FORMAT_R8G8_SINT:
-        case FFX_API_SURFACE_FORMAT_R8G8_TYPELESS:
-            return {2};
-        case FFX_API_SURFACE_FORMAT_R8_UINT:
-        case FFX_API_SURFACE_FORMAT_R8_SINT:
-        case FFX_API_SURFACE_FORMAT_R8_UNORM:
-        case FFX_API_SURFACE_FORMAT_R8_SNORM:
-        case FFX_API_SURFACE_FORMAT_R8_TYPELESS:
-            return {1};
-        case FFX_API_SURFACE_FORMAT_UNKNOWN:
-        default:
-            return {};
-        }
+        return {ffx::internal::getSurfaceFormatBytesPerPixel(static_cast<FfxSurfaceFormat>(format))};
     }
 
     uint32_t GetFormatBytesPerPixel(uint32_t format)
@@ -87,13 +36,15 @@ namespace arm::capture
         return true;
     }
 
+    constexpr uint32_t kMinCaptureCopyOffsetAlignment = 4;
+
     uint64_t GetResourceCopyAlignment(const FfxResource& resource)
     {
         if (resource.description.type == FFX_RESOURCE_TYPE_BUFFER)
-            return 4;
+            return kMinCaptureCopyOffsetAlignment;
 
         const uint32_t bytesPerPixel = GetFormatBytesPerPixel(static_cast<uint32_t>(resource.description.format));
-        return bytesPerPixel == 0 ? 0 : std::max<uint64_t>(4, bytesPerPixel);
+        return bytesPerPixel == 0 ? 0 : std::max(bytesPerPixel, kMinCaptureCopyOffsetAlignment);
     }
 
     bool AddResourceBytes(const FfxResource& resource, uint64_t& total)

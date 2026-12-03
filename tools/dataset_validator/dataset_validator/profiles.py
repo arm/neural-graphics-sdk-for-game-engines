@@ -15,6 +15,11 @@ class ProfileError(ValueError):
     pass
 
 
+def is_lane_required(lane_spec: dict[str, Any], use_case: str) -> bool:
+    required_use_cases = lane_spec.get("required_use_cases", ())
+    return isinstance(required_use_cases, (list, tuple)) and use_case in required_use_cases
+
+
 def load_profile(name: str) -> dict[str, Any]:
     if not name or Path(name).name != name:
         raise ProfileError(f"Invalid profile name: {name!r}")

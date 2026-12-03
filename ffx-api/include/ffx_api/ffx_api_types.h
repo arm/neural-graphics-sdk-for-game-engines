@@ -76,6 +76,7 @@ enum FfxApiSurfaceFormat
     FFX_API_SURFACE_FORMAT_R8_TYPELESS,            ///<  8 bit per channel, 1 channel typeless format
     FFX_API_SURFACE_FORMAT_R8G8_TYPELESS,          ///<  8 bit per channel, 2 channel typeless format
     FFX_API_SURFACE_FORMAT_R32_TYPELESS,           ///< 32 bit per channel, 1 channel typeless format
+    FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM,      ///< Packed A[31:30] R[29:20] G[19:10] B[9:0] unsigned normalized format
 };
 
 /// An enumeration of resource usage.
@@ -198,12 +199,12 @@ struct FfxApiResourceDescription
 
     union
     {
-        uint32_t depth;      ///< The depth of the texture/tensor resource.
+        uint32_t depth;      ///< Array-layer count for 1D/2D textures, exactly six layers for square cube textures, or spatial depth for 3D textures.
         uint32_t alignment;  ///< The alignment of the buffer resource.
-        uint32_t channel;    ///< The channel of tensor resource.
+        uint32_t channel;    ///< The channel count of the tensor resource.
     };
 
-    uint32_t mipCount;  ///< Number of mips (or 0 for full mipchain).
+    uint32_t mipCount;  ///< Number of mips, or 0 for a full chain derived only from the texture's spatial dimensions.
     uint32_t flags;     ///< A set of resource flags.
     uint32_t usage;     ///< Resource usage flags.
 };

@@ -1,9 +1,9 @@
-.github/
 .vscode/
 .idea/
 .cache/
 *.sln
 *.code-workspace
+.github/copilot-instructions.md
 
 # Python cache files
 __pycache__/
@@ -19,6 +19,7 @@ build/
 /bin
 /build
 /build_*
+/out/
 /deps/
 sdk/tools/ffx_shader_compiler/bin/
 sdk/tools/ffx_shader_compiler/build/

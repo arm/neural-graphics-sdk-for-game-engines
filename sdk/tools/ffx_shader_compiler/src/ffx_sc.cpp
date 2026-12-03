@@ -21,7 +21,7 @@
 // THE SOFTWARE.
 //
 /*
- * SPDX-FileCopyrightText: Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
  * SPDX-License-Identifier: MIT
  */
 
@@ -155,7 +155,7 @@ public:
     ~Application()
     {
     }
-    void Process();
+    bool Process();
 
 private:
     static std::wstring MakeFullPath(const std::wstring& outputPath, const std::wstring& fileName);
@@ -167,7 +167,7 @@ private:
     void                WriteShaderBinaryHeader(Permutation& permutation);
     void                PrintPermutationArguments(Permutation& permutation);
     void                WriteShaderPermutationsHeader();
-    void                DumpDepfileGCC();
+    bool                DumpDepfileGCC();
     void                DumpDepfileMSVC();
 };
 
@@ -409,7 +409,7 @@ Application::Application(const LaunchParameters& params)
 {
 }
 
-void Application::Process()
+bool Application::Process()
 {
     OpenSourceFile();
 
@@ -440,7 +440,10 @@ void Application::Process()
 
     // dump dependencies file if needed
     if (m_Params.deps == L"gcc")
-        DumpDepfileGCC();
+    {
+        if (!DumpDepfileGCC())
+            return false;
+    }
     else if (m_Params.deps == L"msvc")
         DumpDepfileMSVC();
 
@@ -453,6 +456,7 @@ void Application::Process()
     {
         printf("\nERROR: Predicted %llu duplicates\n\n\n", predictedDuplicates);
     }
+    return true;
 }
 
 std::wstring Application::MakeFullPath(const std::wstring& outputPath, const std::wstring& fileName)
@@ -1057,7 +1061,26 @@ void Application::WriteShaderPermutationsHeader()
     fclose(fp);
 }
 
-void Application::DumpDepfileGCC()
+static std::string EscapeDepfilePath(const std::string& path)
+{
+    std::string escaped;
+    escaped.reserve(path.size());
+    for (char ch : path)
+    {
+        if (ch == '\\' || ch == ' ' || ch == '#')
+        {
+            escaped.push_back('\\');
+        }
+        else if (ch == '$')
+        {
+            escaped.push_back('$');
+        }
+        escaped.push_back(ch);
+    }
+    return escaped;
+}
+
+bool Application::DumpDepfileGCC()
 {
     if (m_UniquePermutations.empty())
         throw std::runtime_error("No shader permutations generated due to errors!");
@@ -1077,19 +1100,45 @@ void Application::DumpDepfileGCC()
     std::wstring depfilePath    = outputFilename + L".d";
 
     _wfopen_s(&fp, depfilePath.c_str(), L"wb");
+    if (!fp)
+    {
+        fprintf(stderr, "ffx_sc failed: Failed to open depfile for writing!\n");
+        fflush(stderr);
+        return false;
+    }
 
     fs::path output = WCharToUTF8(outputFilename);
 
     output = fs::absolute(output);
 
-    fprintf(fp, "%s:", output.generic_string().c_str());
+    bool writeOk = fprintf(fp, "%s:", EscapeDepfilePath(output.generic_string()).c_str()) >= 0;
 
     for (auto& dependency : totalDependencies)
     {
-        fprintf(fp, " %s", dependency.c_str());
+        if (!writeOk)
+            break;
+        writeOk = fprintf(fp, " %s", EscapeDepfilePath(dependency).c_str()) >= 0;
     }
 
-    fclose(fp);
+    if (writeOk)
+        writeOk = fprintf(fp, "\n") >= 0;
+
+    if (ferror(fp))
+        writeOk = false;
+
+    if (fclose(fp) != 0)
+        writeOk = false;
+
+    if (!writeOk)
+    {
+        std::error_code ec;
+        fs::remove(fs::path(WCharToUTF8(depfilePath)), ec);
+        fprintf(stderr, "ffx_sc failed: Failed to write depfile!\n");
+        fflush(stderr);
+        return false;
+    }
+
+    return true;
 }
 
 void Application::DumpDepfileMSVC()
@@ -1131,9 +1180,7 @@ int main(int argc, char** argv)
 #endif
 
         Application app(params);
-        app.Process();
-
-        return 0;
+        return app.Process() ? 0 : -1;
     }
     catch (const std::exception& ex)
     {

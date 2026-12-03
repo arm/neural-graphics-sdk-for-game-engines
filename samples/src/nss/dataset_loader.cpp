@@ -12,8 +12,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
 
 #include <json.hpp>
 using json = nlohmann::json;
@@ -21,32 +19,27 @@ using json = nlohmann::json;
 #include "common/exr_image.h"
 #include "core/util/logging.hpp"
 
-namespace
-{
-// Dataset ratio directories encode the decimal scale with an underscore, for
-// example 2.0 -> "x2" and 1.5 -> "x1_5".
-std::string scale_factor_to_ratio_dir(float scale_factor)
-{
-	std::ostringstream stream;
-	stream << std::fixed << std::setprecision(3) << scale_factor;
-	std::string ratio = stream.str();
-	while (!ratio.empty() && ratio.back() == '0')
-		ratio.pop_back();
-	if (!ratio.empty() && ratio.back() == '.')
-		ratio.pop_back();
-	std::replace(ratio.begin(), ratio.end(), '.', '_');
-	return "x" + ratio;
-}
-}        // namespace
-
 bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &dataset_dir,
-                            const std::string &dataset_sequence, float scale_factor, VkFormat color_format, uint32_t swapchain_count)
+                            const std::string &dataset_sequence, std::optional<float> scale_factor, VkFormat color_format, uint32_t swapchain_count,
+                            const std::string &config_path_arg)
 {
 	color_format_ = color_format;
 
-	const std::string config_path = dataset_dir + "/config.json";
+	std::string config_path = config_path_arg.empty() ? (dataset_dir + "/config.json") : config_path_arg;
+	if (!config_path_arg.empty() && !std::filesystem::exists(config_path) && std::filesystem::path(config_path_arg).is_relative())
+	{
+		const std::filesystem::path candidate = std::filesystem::path(dataset_dir) / config_path_arg;
+		if (std::filesystem::exists(candidate))
+			config_path = candidate.string();
+	}
+
 	if (!std::filesystem::exists(config_path))
 	{
+		if (!config_path_arg.empty())
+		{
+			LOGE("Cannot find NSS dataset config: {}", config_path);
+			return false;
+		}
 		LOGI("NSS dataset config not found; using sample defaults: {}", config_path);
 	}
 	else
@@ -60,17 +53,10 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 		try
 		{
 			const json root = json::parse(config_stream);
-			if (root.contains("FlipDepth"))
-				config_.flip_depth = root.at("FlipDepth").get<bool>();
-			if (root.contains("Exposure"))
+			if (const char *error = vkb::sample::dataset::read_config(root, config_))
 			{
-				config_.override_exposure   = true;
-				config_.exposure            = root.at("Exposure").get<float>();
-				if (config_.exposure <= 0.0f)
-				{
-					LOGE("NSS dataset config Exposure must be greater than zero: {}", config_path);
-					return false;
-				}
+				LOGE("Invalid NSS dataset config {}: {}", config_path, error);
+				return false;
 			}
 		}
 		catch (const json::exception &exception)
@@ -80,13 +66,34 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 		}
 		LOGI("Loaded NSS dataset overrides: {}", config_path);
 	}
-	ratio_dir_ = scale_factor_to_ratio_dir(scale_factor);
-	LOGI("NSS dataset scale factor {} maps to ratio directory '{}'", scale_factor, ratio_dir_);
-
 	const std::string sequence_json = dataset_dir + "/" + dataset_sequence + ".json";
-	color_dir_                      = dataset_dir + "/" + ratio_dir_ + "/color/" + dataset_sequence;
-	depth_dir_                      = dataset_dir + "/" + ratio_dir_ + "/depth/" + dataset_sequence;
-	motion_dir_                     = dataset_dir + "/" + ratio_dir_ + "/motion/" + dataset_sequence;
+	std::ifstream     stream(sequence_json);
+	if (!stream.is_open())
+	{
+		LOGE("Cannot open NSS sequence JSON: {}", sequence_json);
+		return false;
+	}
+
+	json root;
+	int  ratio_index = 0;
+	try
+	{
+		root = json::parse(stream);
+		if (const char *error = vkb::sample::dataset::select_ratio(root, scale_factor, ratio_dir_, ratio_index))
+		{
+			LOGE("Invalid NSS dataset ratio in {}: {}", sequence_json, error);
+			return false;
+		}
+	}
+	catch (const json::exception &exception)
+	{
+		LOGE("Failed to parse NSS sequence JSON '{}': {}", sequence_json, exception.what());
+		return false;
+	}
+
+	color_dir_  = dataset_dir + "/" + ratio_dir_ + "/color/" + dataset_sequence;
+	depth_dir_  = dataset_dir + "/" + ratio_dir_ + "/depth/" + dataset_sequence;
+	motion_dir_ = dataset_dir + "/" + ratio_dir_ + "/motion/" + dataset_sequence;
 
 	if (!std::filesystem::exists(color_dir_))
 	{
@@ -119,7 +126,12 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 	LOGI("  depth_dir  = {}", depth_dir_);
 	LOGI("  motion_dir = {}", motion_dir_);
 	const std::string exposure_source = config_.override_exposure ? std::to_string(config_.exposure) : "sequence JSON";
-	LOGI("  options: exposure={}, flipDepth={}", exposure_source, config_.flip_depth);
+	const std::string reverse_z_source =
+	    config_.override_reverse_z ? (config_.reverse_z ? "true" : "false") : "sequence JSON";
+	LOGI("  options: exposure={}, flipDepth={}, reverseZ={}, jitterScale=[{}, {}], motionVectorScale=[{}, {}]",
+	     exposure_source, config_.flip_depth, reverse_z_source,
+	     config_.jitter_scale_x, config_.jitter_scale_y,
+	     config_.motion_vector_scale_x, config_.motion_vector_scale_y);
 
 	char path_buffer[512];
 	snprintf(path_buffer, sizeof(path_buffer), "%s/%04d.exr", color_dir_.c_str(), 0);
@@ -134,35 +146,30 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 		return false;
 	}
 
-	std::ifstream stream(sequence_json);
-	if (!stream.is_open())
-	{
-		LOGE("Cannot open NSS sequence JSON: {}", sequence_json);
-		return false;
-	}
-
 	try
 	{
-		const json root = json::parse(stream);
-		frame_rate_hz_  = root.value("EmulatedFramerate", 60.0f);
-		depth_inverted_ = root.value("ReverseZ", false) ^ config_.flip_depth;
+		frame_rate_hz_ = root.value("EmulatedFramerate", 60.0f);
+		vkb::sample::dataset::DepthSettings depth_settings{};
+		if (const char *error = vkb::sample::dataset::resolve_depth_settings(root, config_, depth_settings))
+		{
+			LOGE("NSS {}: {}", error, sequence_json);
+			return false;
+		}
+		depth_inverted_ = depth_settings.depth_inverted;
+		if (root.contains("MotionVectorsJitterCancellation") && !root.at("MotionVectorsJitterCancellation").is_boolean())
+		{
+			LOGE("NSS sequence MotionVectorsJitterCancellation must be boolean: {}", sequence_json);
+			return false;
+		}
+		motion_vectors_jitter_cancellation_ = config_.override_motion_vectors_jitter_cancellation ?
+		                                          config_.motion_vectors_jitter_cancellation :
+		                                          root.value("MotionVectorsJitterCancellation", false);
+		LOGI("NSS dataset: motionVectorsJitterCancellation={}, FlipDepth={}, depthInverted={}",
+		     motion_vectors_jitter_cancellation_, config_.flip_depth, depth_inverted_);
 		if (root.contains("TargetResolution"))
 		{
 			display_size_.width  = root["TargetResolution"].value("X", 0u);
 			display_size_.height = root["TargetResolution"].value("Y", 0u);
-		}
-
-		const std::string ratio_key = ratio_dir_ + "_index";
-		if (!root.contains("UpscalingRatiosIndices") || !root["UpscalingRatiosIndices"].contains(ratio_key))
-		{
-			LOGE("NSS sequence JSON is missing UpscalingRatiosIndices.{}: {}", ratio_key, sequence_json);
-			return false;
-		}
-		const int ratio_index = root["UpscalingRatiosIndices"][ratio_key].get<int>();
-		if (ratio_index < 0)
-		{
-			LOGE("NSS sequence JSON has negative UpscalingRatiosIndices.{}: {}", ratio_key, sequence_json);
-			return false;
 		}
 
 		const float default_near = root.value("NearPlane", 10.0f);
@@ -176,28 +183,29 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 		}
 		const auto &json_frames = root["Frames"];
 		frames_.resize(json_frames.size());
-		const bool has_frame_indices = json_frames[0].contains("Frame");
+		const bool        has_frame_indices = json_frames[0].contains("Frame") || json_frames[0].contains("FrameNumber");
 		std::vector<bool> frame_seen(json_frames.size(), false);
-		bool depth_convention_initialized = false;
+		bool              depth_convention_initialized = false;
 		for (size_t index = 0; index < json_frames.size(); ++index)
 		{
 			const auto &json_frame = json_frames[index];
-			if (json_frame.contains("Frame") != has_frame_indices || (has_frame_indices && !json_frame["Frame"].is_number_unsigned()))
+			size_t      frame_index = 0;
+			if ((json_frame.contains("Frame") || json_frame.contains("FrameNumber")) != has_frame_indices ||
+			    !vkb::sample::dataset::try_frame_index(json_frame, index, frames_.size(), frame_index))
 			{
 				LOGE("NSS sequence has inconsistent Frame metadata at entry {}: {}", index, sequence_json);
 				return false;
 			}
-			const size_t frame_index = has_frame_indices ? json_frame["Frame"].get<size_t>() : index;
 			if (frame_index >= frames_.size() || frame_seen[frame_index])
 			{
 				LOGE("NSS sequence has duplicate or out-of-range Frame index {}: {}", frame_index, sequence_json);
 				return false;
 			}
-			frame_seen[frame_index] = true;
-			auto       &frame_data = frames_[frame_index];
-			frame_data.frame_time_delta_ms       = (frame_rate_hz_ > 0.0f) ? (1000.0f / frame_rate_hz_) : 16.67f;
-			frame_data.motion_vector_scale_x     = -static_cast<float>(render_size_.width);
-			frame_data.motion_vector_scale_y     = -static_cast<float>(render_size_.height);
+			frame_seen[frame_index]          = true;
+			auto &frame_data                 = frames_[frame_index];
+			frame_data.frame_time_delta_ms   = (frame_rate_hz_ > 0.0f) ? (1000.0f / frame_rate_hz_) : 16.67f;
+			frame_data.motion_vector_scale_x = -static_cast<float>(render_size_.width);
+			frame_data.motion_vector_scale_y = -static_cast<float>(render_size_.height);
 
 			frame_data.camera_near          = json_frame.value("CameraNearPlane", default_near);
 			const float camera_far          = json_frame.value("CameraFarPlane", default_far);
@@ -225,9 +233,9 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 					return false;
 				}
 			}
-			if (frame_data.exposure <= 0.0f)
+			if (!std::isfinite(frame_data.exposure) || frame_data.exposure <= 0.0f)
 			{
-				LOGE("NSS sequence has invalid Exposure at frame {} (must be greater than zero): {}", index, sequence_json);
+				LOGE("NSS sequence has invalid Exposure at frame {} (must be finite and greater than zero): {}", index, sequence_json);
 				return false;
 			}
 
@@ -264,6 +272,15 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 				const auto &jitter  = json_frame["NormalizedPerRatioJitter"][ratio_index];
 				frame_data.jitter_x = jitter.value("X", 0.0f);
 				frame_data.jitter_y = jitter.value("Y", 0.0f);
+			}
+
+			if (!vkb::sample::dataset::try_scale_frame_value(frame_data.jitter_x, config_.jitter_scale_x, static_cast<float>(render_size_.width), frame_data.jitter_x) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.jitter_y, config_.jitter_scale_y, static_cast<float>(render_size_.height), frame_data.jitter_y) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.motion_vector_scale_x, config_.motion_vector_scale_x, 1.0f, frame_data.motion_vector_scale_x) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.motion_vector_scale_y, config_.motion_vector_scale_y, 1.0f, frame_data.motion_vector_scale_y))
+			{
+				LOGE("NSS scaled jitter or motion is non-finite or overflows float at frame {}: {}", frame_index, sequence_json);
+				return false;
 			}
 		}
 	}
@@ -412,4 +429,9 @@ bool NSSDatasetLoader::uses_inverted_depth() const
 bool NSSDatasetLoader::uses_infinite_far() const
 {
 	return depth_infinite_;
+}
+
+bool NSSDatasetLoader::uses_motion_vectors_jitter_cancellation() const
+{
+	return motion_vectors_jitter_cancellation_;
 }

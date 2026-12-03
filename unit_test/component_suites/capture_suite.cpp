@@ -336,11 +336,12 @@ UNIT_TEST_CASE(capture, foundation_format_bytes_per_pixel)
         FFX_API_SURFACE_FORMAT_R8_TYPELESS,
         FFX_API_SURFACE_FORMAT_R8G8_TYPELESS,
         FFX_API_SURFACE_FORMAT_R32_TYPELESS,
+        FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM,
     };
     const std::array<uint32_t, formats.size()> expectedBytesPerPixel = {
-        0, 16, 16, 16, 8, 12, 8, 1, 1, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 1, 1, 2, 2, 2, 4, 4, 8, 8, 4, 4, 2, 1, 2, 4,
+        0, 16, 16, 16, 8, 12, 8, 1, 1, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 2, 2, 2, 1, 1, 2, 2, 2, 4, 4, 8, 8, 4, 4, 2, 1, 2, 4, 4,
     };
-    static_assert(formats.size() == static_cast<size_t>(FFX_API_SURFACE_FORMAT_R32_TYPELESS) + 1);
+    static_assert(formats.size() == static_cast<size_t>(FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM) + 1);
 
     for (size_t index = 0; index < formats.size(); ++index)
         UNIT_TEST_CHECK(arm::capture::GetFormatBytesPerPixel(formats[index]) == expectedBytesPerPixel[index]);
@@ -699,6 +700,51 @@ UNIT_TEST_CASE(capture, payload_exr_rgba)
     UNIT_TEST_CHECK(CloseEnough(image.FloatPixel("A", 0), 1.0f));
     UNIT_TEST_CHECK(CloseEnough(image.FloatPixel("R", 1), 1.0f));
     UNIT_TEST_CHECK(CloseEnough(image.FloatPixel("A", 1), 0.0f));
+    return true;
+}
+
+UNIT_TEST_CASE(capture, payload_exr_packed_10bit)
+{
+    OutputDirectory output("packed_10bit");
+    struct FormatCase
+    {
+        const char*             name;
+        uint32_t                format;
+        std::array<uint32_t, 2> pixels;
+    };
+    const FormatCase formats[] = {
+        {"R10G10B10A2_UNORM", FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, {0xfff55400u, 0x47f40ec9u}},
+        {"B10G10R10A2_UNORM", FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM, {0xc00557ffu, 0x6c940c7fu}},
+    };
+    constexpr std::array<std::array<float, 4>, 2> expected     = {{
+        {0.0f, 341.0f / 1023.0f, 1.0f, 1.0f},
+        {713.0f / 1023.0f, 259.0f / 1023.0f, 127.0f / 1023.0f, 1.0f / 3.0f},
+    }};
+    constexpr std::array<const char*, 4>          channelNames = {"R", "G", "B", "A"};
+
+    std::string failures;
+    for (const auto& format : formats)
+    {
+        const auto checkOutput = [&]() {
+            const auto                  path = output.File((std::string(format.name) + ".exr").c_str());
+            arm::capture::NormalPayload payload("color", path.string());
+            UNIT_TEST_CHECK(payload.Write({format.pixels.data(), format.pixels.size() * sizeof(uint32_t), format.format, {2, 1}}));
+            ExrReader image;
+            UNIT_TEST_CHECK(image.Load(path));
+            UNIT_TEST_CHECK(image.Width() == 2 && image.Height() == 1);
+            UNIT_TEST_CHECK(image.HasFloatChannels(static_cast<uint32_t>(channelNames.size())));
+            for (uint32_t pixel = 0; pixel < expected.size(); ++pixel)
+            {
+                for (size_t channel = 0; channel < channelNames.size(); ++channel)
+                    UNIT_TEST_CHECK(CloseEnough(image.FloatPixel(channelNames[channel], pixel), expected[pixel][channel]));
+            }
+            return true;
+        };
+        if (!checkOutput())
+            failures += std::string(format.name) + ": packed EXR output\n";
+    }
+    if (!failures.empty())
+        UNIT_TEST_FAIL(failures);
     return true;
 }
 

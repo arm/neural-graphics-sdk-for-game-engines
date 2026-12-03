@@ -45,9 +45,9 @@
       0.5
     ],
     "max_abs_mean_pixels": 0.15,
-    "min_span_pixels": 0.4,
+    "min_span_pixels": 0.5,
     "min_quadrants": 4,
-    "min_phase_length": 4,
+    "min_phase_length": 32,
     "max_duplicate_fraction": 0.25,
     "min_nearest_spacing_pixels": 0.05,
     "max_abs_correlation": 0.95
@@ -59,7 +59,7 @@
     ],
     "field": "Exposure",
     "cadence": "even",
-    "minimum_inclusive": 0.0,
+    "warning_minimum_exclusive": 0.0,
     "warning_maximum": 1024.0
   },
   "lanes": {
@@ -125,6 +125,26 @@
         -1.0,
         1.0
       ]
+    },
+    "optical_flow": {
+      "paths": ["optical_flow_p2/{sequence}"],
+      "required_use_cases": [],
+      "channels": ["R", "G"],
+      "content": "optical_flow",
+      "cadence": "midpoints_between_even",
+      "frame_anchor": "midpoint",
+      "units": "of_input_pixels",
+      "direction": "forward"
+    },
+    "optical_flow_methods": {
+      "paths": ["optical_flow_p2/*/{sequence}"],
+      "required_use_cases": [],
+      "channels": ["R", "G"],
+      "content": "optical_flow",
+      "cadence": "even_pair_starts",
+      "frame_anchor": "tm1",
+      "units": "uv",
+      "direction": "backward"
     },
     "prediction": {
       "paths": [

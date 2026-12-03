@@ -39,6 +39,12 @@ extern "C" {
 FfxErrorCode frameInterpolationGetPermutationBlobByIndex(
     FfxFrameInterpolationPass passId, uint32_t permutationOptions, FfxShaderBlob* outBlob, FfxShaderBlob* outVertBlob, FfxDataGraphBlob* outDataGraphBlob);
 
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+FfxShaderSpecialization
+frameInterpolationGetShaderSpecialization(uint32_t permutationOptions);
+
 // Check is Wave64 is requested on this permutation
 FfxErrorCode frameInterpolationIsWave64(uint32_t permutationOptions, bool& isWave64);
 

@@ -179,7 +179,7 @@ float4 SampleDebugTile(int32_t tileX, int32_t tileY, float2 tileUV)
             // Reconstructed prev depth (native texture size, scaled to full tile)
             int32_t2 depthTm1Pos = TileUvToTexelPos(tileUV, int32_t2(textureSize(r_prev_depth, 0)));
             uint     rawDepth    = texelFetch(_DepthTm1Tex, depthTm1Pos, 0).r;
-            float    d           = uintBitsToFloat(rawDepth);
+            float    d           = float(rawDepth) * kInvDepthScale;
             rgb                  = VisualiseDepth(d);
         }
         else  // tileX == 3

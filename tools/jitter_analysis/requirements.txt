@@ -1,2 +1,0 @@
--r ../dataset_validator/requirements.txt
-matplotlib>=3.8,<4

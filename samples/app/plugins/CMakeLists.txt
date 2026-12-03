@@ -17,7 +17,21 @@
 
  ]]
 
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
 cmake_minimum_required(VERSION 3.16)
+
+option(VKB_RENDERDOC "Enable Windows/Linux sample capture through the RenderDoc application API" OFF)
+if(VKB_RENDERDOC)
+    if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "VKB_RENDERDOC supports Windows and Linux only.")
+    endif()
+    find_path(RENDERDOC_INCLUDE_DIR renderdoc_app.h HINTS ENV RENDERDOC_ROOT PATH_SUFFIXES include)
+    if(NOT RENDERDOC_INCLUDE_DIR)
+        message(FATAL_ERROR "VKB_RENDERDOC requires renderdoc_app.h. Set RENDERDOC_ROOT or RENDERDOC_INCLUDE_DIR to your RenderDoc installation.")
+    endif()
+endif()
 
 # Snake case to Pascal case helper
 
@@ -63,6 +77,9 @@ endforeach()
 if(NOT ${VKB_BUILD_TESTS})
     list(REMOVE_ITEM PLUGINS "start_test")
 endif()
+if(NOT VKB_RENDERDOC)
+    list(REMOVE_ITEM PLUGINS "render_doc")
+endif()
 
 # Generate plugins.cpp
 
@@ -96,6 +113,12 @@ foreach(PLUGIN IN LISTS PLUGINS)
 endforeach()
 
 add_library(plugins OBJECT ${SRC_FILES})
+if(VKB_RENDERDOC)
+    target_include_directories(plugins SYSTEM PRIVATE ${RENDERDOC_INCLUDE_DIR})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(plugins PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+endif()
 target_include_directories(plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:apps,INTERFACE_INCLUDE_DIRECTORIES> $<TARGET_PROPERTY:framework,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_options(plugins PRIVATE $<TARGET_PROPERTY:apps,INTERFACE_COMPILE_OPTIONS> $<TARGET_PROPERTY:framework,INTERFACE_COMPILE_OPTIONS>)
 target_compile_features(plugins PRIVATE $<TARGET_PROPERTY:apps,INTERFACE_COMPILE_FEATURES> $<TARGET_PROPERTY:framework,INTERFACE_COMPILE_FEATURES>)

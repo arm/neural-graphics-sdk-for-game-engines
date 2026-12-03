@@ -39,6 +39,7 @@
 
 #include "FidelityFX/gpu/ffx_core.h"
 #include "ffx_object_management.h"
+#include "ffx_optional_shader_stages.h"
 
 #include "ffx_logging.h"
 
@@ -486,11 +487,15 @@ static uint32_t getPipelinePermutationFlags(FfxArmFrameInterpolationContext_Priv
     flags |= (fp16Supported) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_ALLOW_FP16 : 0;
     flags |= (enableDataGraphFI) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_ENABLE_DATA_GRAPH_FI : 0;
 
+#if FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_WARP_COMPUTE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE : 0;
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE : 0;
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE : 0;
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE : 0;
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE : 0;
+#endif
+#endif
     flags |= (computeSupportTensor) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : 0;
     flags |= (fragmentSupportTensor) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR : 0;
 
@@ -558,6 +563,11 @@ static FfxErrorCode buildDataGraphTensorInfo(const FfxInternalResourceDescriptio
 
     *outTensorInfoCount = tensorInfoCount;
     return FFX_OK;
+}
+
+static bool fiUsesFragmentStage(uint32_t pipelineFlags, uint32_t computeFlag)
+{
+    return !FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES || (pipelineFlags & computeFlag) == 0;
 }
 
 static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private* context,
@@ -657,11 +667,10 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
     };
 
     // Create Arm Frame Interpolation Pipelines
-    const bool warpUseFragment        = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE) == 0;
-    const bool fillHolesUseFragment   = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE) == 0;
-    const bool preProcessUseFragment  = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
-    const bool postprocessUseFragment = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE) == 0;
-    const bool debugViewUseFragment   = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE) == 0;
+    const bool warpUseFragment        = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE);
+    const bool fillHolesUseFragment   = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE);
+    const bool preProcessUseFragment  = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
+    const bool postprocessUseFragment = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE);
     // 0: Init warp (always compute)
     FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_INIT_WARP, "ARM_NFRU_INIT_WARP", &context->pipelineInitWarp, false));
     if (context->resolutionPlan.needsOfColourDownsample)
@@ -700,8 +709,11 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
     FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_INPAINT, "ARM_NFRU_INPAINT", &context->pipelineInpaint, false));
     FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_POSTPROCESS, "ARM_NFRU_POSTPROCESS", &context->pipelinePostprocess, postprocessUseFragment));
 
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
     // Create utility pipelines
+    const bool debugViewUseFragment = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE);
     FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_DEBUG_VIEW, "ARM_NFRU_DEBUG_VIEW", &context->pipelineDebugView, debugViewUseFragment));
+#endif
 
     return FFX_OK;
 }
@@ -740,11 +752,11 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     constexpr uint32_t fragmentAtomicComputeFlags = FFX_FG_CONTEXT_FLAG_WARP_COMPUTE | FFX_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE;
     if ((contextDescription->flags & fragmentAtomicComputeFlags) != fragmentAtomicComputeFlags && !capabilities.fragmentStoresAndAtomicsSupported)
     {
-        return logErrorWithCallback(
-            FFX_ERROR_INVALID_ARGUMENT,
-            "fragment warp and preprocess require fragmentStoresAndAtomics; enable the Vulkan feature or select compute for both stages",
-            contextDescription->fpMessage,
-            FFX_BUILTIN_FUNCTION);
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT,
+                                    "fragment warp and preprocess require fragmentStoresAndAtomics; enable the Vulkan feature or build with "
+                                    "FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON and select compute for both stages",
+                                    contextDescription->fpMessage,
+                                    FFX_BUILTIN_FUNCTION);
     }
 
     // set initial view projection value.
@@ -816,13 +828,17 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     // Need to initialize the pipelineFlags early so we can check if fragment job will be enabled
     // for each stage and then setup the correct resource usage flag.
     context->pipelineFlags             = getPipelinePermutationFlags(context, context->enableDataGraphFI);
-    const bool warpUseFragment         = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE) == 0;
-    const bool fillHolesUseFragment    = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE) == 0;
-    const bool preprocessUseFragment   = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
+    const bool warpUseFragment         = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE);
+    const bool fillHolesUseFragment    = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE);
+    const bool preprocessUseFragment   = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
     const bool preprocessSupportTensor = preprocessUseFragment ? capabilities.fragmentSupportTensor : capabilities.computeSupportTensor;
-    const bool debugViewUseFragment    = (context->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE) == 0;
-    const bool debugViewSupportTensor  = debugViewUseFragment ? capabilities.fragmentSupportTensor : capabilities.computeSupportTensor;
-    const bool inTensorBufferAliased   = !preprocessSupportTensor || !debugViewSupportTensor;
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
+    const bool debugViewUseFragment   = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE);
+    const bool debugViewSupportTensor = debugViewUseFragment ? capabilities.fragmentSupportTensor : capabilities.computeSupportTensor;
+    const bool inTensorBufferAliased  = !preprocessSupportTensor || !debugViewSupportTensor;
+#else
+    const bool inTensorBufferAliased = !preprocessSupportTensor;
+#endif
 
     const FfxResourceFlags inputTensorFlags = inTensorBufferAliased ? FFX_RESOURCE_FLAGS_BUFFER_ALIASED : FFX_RESOURCE_FLAGS_NONE;
     // Each resource is written by exactly one stage, so use the corresponding stage's usage flag.
@@ -1132,8 +1148,10 @@ static FfxErrorCode frameinterpolationRelease(FfxArmFrameInterpolationContext_Pr
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineDownsampleInpaintSeed, context->effectContextId);
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineDownsampleInpaintMip, context->effectContextId);
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelinePostprocess, context->effectContextId);
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
     // Release utility pipelines
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineDebugView, context->effectContextId);
+#endif
 
     // unregister resources not created internally
     // ARM_TODO: Release all resources
@@ -1461,6 +1479,11 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
     {
         return ffxLogError(FFX_ERROR_INVALID_POINTER, "context creation requires a description");
     }
+    if (const char* reason = ffxValidateFrameInterpolationComputeStages(
+            contextDescription->flags, FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES, FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, reason, contextDescription->fpMessage);
+    }
 
     // validate that all callbacks are set for the interface
     if (!contextDescription->backendInterface.fpGetSDKVersion)
@@ -1545,7 +1568,8 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
         return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, "context creation validates opticalFlowSize", contextDescription->fpMessage);
     }
 
-    const bool usesSelectableFragmentPass = (contextDescription->flags & FFX_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE) != FFX_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE;
+    constexpr uint32_t computeStageFlags          = ffxFrameInterpolationComputeStageFlags(FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW);
+    const bool         usesSelectableFragmentPass = (contextDescription->flags & computeStageFlags) != computeStageFlags;
     const bool usesFixedFragmentPass = resolutionPlan.needsOfColourDownsample || resolutionPlan.needsAllInputDownsample || resolutionPlan.needsColourDownsample;
     if ((usesSelectableFragmentPass || usesFixedFragmentPass) && !contextDescription->backendInterface.fpCreateGraphicsPipeline)
     {
@@ -2014,11 +2038,10 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
 
     const bool bExecutePreparationPasses = (false == contextPrivate->constants._Reset);
 
-    const bool warpUseFragment        = (contextPrivate->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE) == 0;
-    const bool fillHolesUseFragment   = (contextPrivate->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE) == 0;
-    const bool preProcessUseFragment  = (contextPrivate->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
-    const bool postprocessUseFragment = (contextPrivate->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE) == 0;
-    const bool debugViewUseFragment   = (contextPrivate->pipelineFlags & FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE) == 0;
+    const bool warpUseFragment        = fiUsesFragmentStage(contextPrivate->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_WARP_COMPUTE);
+    const bool fillHolesUseFragment   = fiUsesFragmentStage(contextPrivate->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_FILL_HOLES_COMPUTE);
+    const bool preProcessUseFragment  = fiUsesFragmentStage(contextPrivate->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
+    const bool postprocessUseFragment = fiUsesFragmentStage(contextPrivate->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE);
     const bool usesInternalDepthHistory =
         (contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH) != 0 || contextPrivate->resolutionPlan.needsAllInputDownsample;
 
@@ -2226,8 +2249,10 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
                 uint32_t dispatchSizeY = FFX_DIVIDE_ROUNDING_UP(displaySize.height, FFX_FRAMEINTERPOLATION_THREAD_GROUP_HEIGHT);
                 FFX_VALIDATE(scheduleDispatch(contextPrivate, &contextPrivate->pipelinePostprocess, dispatchSizeX, dispatchSizeY));
             }
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
             if (params->flags & FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW)
             {
+                const bool debugViewUseFragment = fiUsesFragmentStage(contextPrivate->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_DEBUG_VIEW_COMPUTE);
                 if (debugViewUseFragment)
                 {
                     FFX_VALIDATE(scheduleFragment(contextPrivate, &contextPrivate->pipelineDebugView, displaySize.width, displaySize.height));
@@ -2239,6 +2264,7 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
                     FFX_VALIDATE(scheduleDispatch(contextPrivate, &contextPrivate->pipelineDebugView, dispatchSizeX, dispatchSizeY));
                 }
             }
+#endif
         }
 
         // Store current buffer as the next frame's previous-source. Skipped when:
@@ -2348,8 +2374,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatchWithTrace(FfxFrameInterpolatio
     {
         return ffxLogError(FFX_ERROR_INVALID_POINTER, "dispatch requires a context");
     }
-    const auto* contextPrivate  = reinterpret_cast<const FfxArmFrameInterpolationContext_Private*>(context);
-    const auto  userMsgCallback = contextPrivate ? contextPrivate->contextDescription.fpMessage : nullptr;
+    auto*      contextPrivate  = reinterpret_cast<FfxArmFrameInterpolationContext_Private*>(context);
+    const auto userMsgCallback = contextPrivate ? contextPrivate->contextDescription.fpMessage : nullptr;
     if (!params)
     {
         return trace ? FFX_ERROR_INVALID_POINTER : logErrorWithCallback(FFX_ERROR_INVALID_POINTER, "dispatch requires parameters", userMsgCallback);
@@ -2358,6 +2384,24 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatchWithTrace(FfxFrameInterpolatio
     {
         return trace ? FFX_ERROR_INVALID_POINTER : logErrorWithCallback(FFX_ERROR_INVALID_POINTER, "dispatch requires a command list", userMsgCallback);
     }
+#if !FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
+    FfxFrameInterpolationDispatchDescription paramsWithoutDebug;
+    if ((params->flags & FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW) != 0)
+    {
+        if (!contextPrivate->debugViewWarningLogged && !ffxLogIsSuppressed())
+        {
+            contextPrivate->debugViewWarningLogged = true;
+            printMessage(contextPrivate,
+                         FFX_MESSAGE_TYPE_WARNING,
+                         "event=debug_view_ignored reason_code=debug_view_disabled "
+                         "reason=\"FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW ignored because FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=OFF\" "
+                         "action=ignore_debug_view");
+        }
+        paramsWithoutDebug = *params;
+        paramsWithoutDebug.flags &= ~FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW;
+        params = &paramsWithoutDebug;
+    }
+#endif
 
     const FfxErrorCode errorCode = dispatchFrameInterpolation(context, params, trace);
     if (errorCode != FFX_OK && !trace)

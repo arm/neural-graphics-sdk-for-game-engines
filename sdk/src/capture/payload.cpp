@@ -10,6 +10,7 @@
 #include "format.h"
 
 #include <ffx_api/ffx_api_types.h>
+#include <ffx_surface_format_utils.h>
 #include <tinyexr/tinyexr.h>
 
 #include <algorithm>
@@ -28,6 +29,9 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#define FFX_CPU
+#include <FidelityFX/gpu/ffx_core.h>
 
 namespace arm::capture
 {
@@ -296,15 +300,19 @@ namespace arm::capture
             return true;
         }
         case FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM:
+        case FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM:
         {
+            std::array<uint32_t, 4> channelOrder;
+            if (!ffx::internal::tryGetPacked10RgbaChannelOrder(static_cast<FfxSurfaceFormat>(view.format), channelOrder))
+                return Fail("Unsupported packed 10-bit capture channel order");
             auto& channels = Initialize<float>(4, count);
             for (size_t i = 0; i < count; ++i)
             {
                 const uint32_t pixel = Load<uint32_t>(bytes + i * sizeof(uint32_t));
-                channels[0][i]       = static_cast<float>(pixel & 0x3ffu) / 1023.0f;
-                channels[1][i]       = static_cast<float>((pixel >> 10) & 0x3ffu) / 1023.0f;
-                channels[2][i]       = static_cast<float>((pixel >> 20) & 0x3ffu) / 1023.0f;
-                channels[3][i]       = static_cast<float>((pixel >> 30) & 0x3u) / 3.0f;
+                FfxFloat32x4   components;
+                ffxUnpackUnorm3x10_1x2(pixel, components);
+                for (size_t channel = 0; channel < channelOrder.size(); ++channel)
+                    channels[channel][i] = components[channelOrder[channel]];
             }
             return true;
         }

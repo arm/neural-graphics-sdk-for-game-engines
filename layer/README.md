@@ -1,7 +1,9 @@
 # NG Vulkan Layer
 
-The root SDK CMake build includes the `VK_LAYER_ARM_NG` Vulkan layer and stages
-its shared library and platform manifest into `bin/`. The layer target requires
+The root SDK CMake build includes the `VK_LAYER_ARM_NG` Vulkan layer by default
+(`FFX_BUILD_NGLAYER=ON`) and stages its shared library and platform manifest into
+`bin/`. Set `FFX_BUILD_NGLAYER=OFF` to omit the layer target and artifact staging;
+existing output files are not removed. The layer target requires
 CMake 3.21 or later and a C++17 compiler. It uses the SDK's bundled Vulkan
 headers, including the ARM tensor and data-graph declarations; a standalone
 build can override the header location with `NGLAYER_VULKAN_INCLUDE_DIR`.
@@ -37,11 +39,16 @@ The current layer's automatic enablement has these limits:
 	the corresponding extension name is not independently added for an existing
 	structure. Applications supplying ARM structures must enable their feature
 	bits and extension names themselves.
-- Synchronization2 and data-graph dependency completion occurs only when the
-	layer inserts at least one ARM feature structure. If all applicable ARM
-	structures are already present, it does not fill missing dependencies or
-	enable synchronization2. Missing advertised dependency extensions are logged,
-	not implemented by the layer.
+- Synchronization2, `VK_EXT_shader_replicated_composites`, and data-graph
+	dependency completion occur only when the layer inserts at least one ARM
+	feature structure. When no
+	`VkPhysicalDeviceSynchronization2Features` or
+	`VkPhysicalDeviceVulkan13Features` carrier is present, the layer inserts a
+	synchronization2 structure; if an existing carrier has `synchronization2`
+	set to `VK_FALSE`, the layer logs an error and skips ARM injection. If all
+	applicable ARM structures are already present, it does not fill missing
+	dependencies or enable synchronization2. Missing advertised dependency
+	extensions are logged, not implemented by the layer.
 - On supported ARM devices that advertise the timeline feature and
 	`VK_KHR_timeline_semaphore`, the layer adds the missing extension name and
 	feature structure independently of ARM feature injection. Existing timeline

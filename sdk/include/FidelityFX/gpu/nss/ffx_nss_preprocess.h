@@ -408,21 +408,18 @@ float ComputeDepthClipInt(float2 uv, float depth_current, float2 render_size, fl
 // ---------------------------------------------------------------------------
 half3 LoadColourUnjittered(float2 uv)
 {
-#if NSS_LDR_MODE
-    return clamp(SafeColour(half3(textureLod(_ColourTex, uv, 0.0).rgb)), half3(0.HF), half3(1.HF));
-#else
+    if (NSS_LDR_MODE != 0u)
+        return clamp(SafeColour(half3(textureLod(_ColourTex, uv, 0.0).rgb)), half3(0.HF), half3(1.HF));
     return Tonemap(SafeColour(half3(textureLod(_ColourTex, uv, 0.0).rgb) * half3(Exposure())));
-#endif
 }
 
 half3 LoadColourForDerivativeAtResolvedPixel(int32_t2 sample_coord)
 {
     half3 c = half3(texelFetch(_ColourTex, sample_coord, 0).rgb);
-#if NSS_LDR_MODE
-    c = max(c, half3(0.HF));
-#else
-    c = max(c * Exposure(), half3(0.HF));
-#endif
+    if (NSS_LDR_MODE != 0u)
+        c = max(c, half3(0.HF));
+    else
+        c = max(c * Exposure(), half3(0.HF));
     return sqrt(c);
 }
 
@@ -437,11 +434,9 @@ half3 LoadColourForDerivativeAtPixel(int32_t2 pixel)
 #if defined(NSS_BIND_SRV_HISTORY_UPSCALED_COLOR)
 half3 WarpHistory(float2 uv)
 {
-#if NSS_LDR_MODE
-    return clamp(SafeColour(half3(textureLod(_HistoryTex, uv, 0).rgb)), half3(0.HF), half3(1.HF));
-#else
+    if (NSS_LDR_MODE != 0u)
+        return clamp(SafeColour(half3(textureLod(_HistoryTex, uv, 0).rgb)), half3(0.HF), half3(1.HF));
     return Tonemap(SafeColour(half3(textureLod(_HistoryTex, uv, 0).rgb) * Exposure()));
-#endif
 }
 #endif
 

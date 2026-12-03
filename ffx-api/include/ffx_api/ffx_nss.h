@@ -41,6 +41,8 @@ enum FfxApiNssShaderQualityMode
     FFX_API_NSS_SHADER_QUALITY_MODE_PERFORMANCE = 2,  ///< Perform upscaling with a shader quality mode of 'Performance'
 };
 
+/// Either compute flag requires NSS_ENABLE_COMPUTE_JOB_STAGES=ON. Context creation
+/// returns FFX_API_RETURN_ERROR_PARAMETER if a requested compute stage was not built.
 /// @ingroup ffxNss
 enum FfxApiCreateContextNssFlags
 {
@@ -70,8 +72,9 @@ enum FfxApiCreateContextNssFlags
 enum FfxApiDispatchNssFlags
 {
     FFX_API_NSS_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING = (1 << 0),  ///< Enables verbose dispatch diagnostics; required validation remains active when unset.
-    FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW =
-        (1 << 1),  ///< A bit indicating that the debug view pass should run, writing intermediate resources into the debugViews resource.
+    /// Write intermediate results to debugViews. Requires NSS_ENABLE_DEBUG_VIEW=ON;
+    /// ffxDispatch returns FFX_API_RETURN_ERROR_PARAMETER if debug view was not built.
+    FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW = (1 << 1),
 };
 
 /// @ingroup ffxNss
@@ -81,6 +84,8 @@ enum FfxApiDispatchNssFlags
 /// <c>fpMessage</c> is synchronous, unfiltered by <c>FFX_SDK_LOG_LEVEL</c>, and retained until context destruction.
 /// Its message is valid only during the call; callbacks must not throw or re-enter NSS.
 /// Calls using the same context must be externally serialized.
+/// Debug builds report unexpected create extensions and unexpected context-bound query extensions through this callback.
+/// Descriptor chains are validated in all builds; see <c>ffxApiHeader</c> for the limits and return codes.
 /// @ingroup ffxNss
 struct ffxApiCreateContextDescNss
 {

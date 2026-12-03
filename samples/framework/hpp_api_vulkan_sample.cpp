@@ -16,6 +16,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "hpp_api_vulkan_sample.h"
 #include "core/hpp_queue.h"
 #include "gui.h"
@@ -49,8 +54,11 @@ bool HPPApiVulkanSample::prepare(const vkb::ApplicationOptions &options)
 	submit_info                   = vk::SubmitInfo();
 	submit_info.pWaitDstStageMask = &submit_pipeline_stages;
 
-	submit_info.setWaitSemaphores(semaphores.acquired_image_ready);
-	submit_info.setSignalSemaphores(semaphores.render_complete);
+	if (get_render_context().has_swapchain())
+	{
+		submit_info.setWaitSemaphores(semaphores.acquired_image_ready);
+		submit_info.setSignalSemaphores(semaphores.render_complete);
+	}
 
 	queue = get_device().get_queue_by_flags(vk::QueueFlagBits::eGraphics, 0).get_handle();
 
@@ -529,7 +537,14 @@ void HPPApiVulkanSample::submit_frame()
 	// DO NOT USE
 	// vkDeviceWaitIdle and vkQueueWaitIdle are extremely expensive functions, and are used here purely for demonstrating the vulkan API
 	// without having to concern ourselves with proper syncronization. These functions should NEVER be used inside the render loop like this (every frame).
-	get_device().get_queue_by_present(0).get_handle().waitIdle();
+	if (get_render_context().has_swapchain())
+	{
+		get_device().get_queue_by_present(0).get_handle().waitIdle();
+	}
+	else
+	{
+		queue.waitIdle();
+	}
 }
 
 HPPApiVulkanSample::~HPPApiVulkanSample()
@@ -551,7 +566,10 @@ HPPApiVulkanSample::~HPPApiVulkanSample()
 
 		for (auto &swapchain_buffer : swapchain_buffers)
 		{
-			device.destroyImageView(swapchain_buffer.view);
+			if (swapchain_buffer.owns_view)
+			{
+				device.destroyImageView(swapchain_buffer.view);
+			}
 		}
 
 		for (auto &shader_module : shader_modules)
@@ -665,7 +683,7 @@ void HPPApiVulkanSample::setup_render_pass()
 	                                                       .stencilLoadOp  = vk::AttachmentLoadOp::eDontCare,
 	                                                       .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
 	                                                       .initialLayout  = vk::ImageLayout::eUndefined,
-	                                                       .finalLayout    = vk::ImageLayout::ePresentSrcKHR},
+	                                                       .finalLayout    = get_render_context().has_swapchain() ? vk::ImageLayout::ePresentSrcKHR : vk::ImageLayout::eColorAttachmentOptimal},
 	                                                      // Depth attachment
 	                                                      {.format         = depth_format,
 	                                                       .samples        = vk::SampleCountFlagBits::e1,
@@ -721,14 +739,15 @@ void HPPApiVulkanSample::update_render_pass_flags(RenderPassCreateFlags flags)
 {
 	get_device().get_handle().destroyRenderPass(render_pass);
 
-	vk::AttachmentLoadOp color_attachment_load_op      = vk::AttachmentLoadOp::eClear;
-	vk::ImageLayout      color_attachment_image_layout = vk::ImageLayout::eUndefined;
+	vk::AttachmentLoadOp  color_attachment_load_op      = vk::AttachmentLoadOp::eClear;
+	vk::ImageLayout       color_attachment_image_layout = vk::ImageLayout::eUndefined;
+	const vk::ImageLayout color_attachment_final_layout = get_render_context().has_swapchain() ? vk::ImageLayout::ePresentSrcKHR : vk::ImageLayout::eColorAttachmentOptimal;
 
 	// Samples can keep the color attachment contents, e.g. if they have previously written to the swap chain images
 	if (flags & RenderPassCreateFlags::ColorAttachmentLoad)
 	{
 		color_attachment_load_op      = vk::AttachmentLoadOp::eLoad;
-		color_attachment_image_layout = vk::ImageLayout::ePresentSrcKHR;
+		color_attachment_image_layout = color_attachment_final_layout;
 	}
 
 	std::array<vk::AttachmentDescription, 2> attachments = {{// Color attachment
@@ -739,7 +758,7 @@ void HPPApiVulkanSample::update_render_pass_flags(RenderPassCreateFlags flags)
 	                                                          .stencilLoadOp  = vk::AttachmentLoadOp::eDontCare,
 	                                                          .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
 	                                                          .initialLayout  = color_attachment_image_layout,
-	                                                          .finalLayout    = vk::ImageLayout::ePresentSrcKHR},
+	                                                          .finalLayout    = color_attachment_final_layout},
 	                                                         // Depth attachment
 	                                                         {.format         = depth_format,
 	                                                          .samples        = vk::SampleCountFlagBits::e1,
@@ -808,22 +827,27 @@ vk::Sampler HPPApiVulkanSample::create_default_sampler(vk::SamplerAddressMode ad
 
 void HPPApiVulkanSample::create_swapchain_buffers()
 {
+	for (auto &swapchain_buffer : swapchain_buffers)
+	{
+		if (swapchain_buffer.owns_view)
+		{
+			get_device().get_handle().destroyImageView(swapchain_buffer.view);
+		}
+	}
+	swapchain_buffers.clear();
+
 	if (get_render_context().has_swapchain())
 	{
 		auto &images = get_render_context().get_swapchain().get_images();
 
 		// Get the swap chain buffers containing the image and imageview
-		for (auto &swapchain_buffer : swapchain_buffers)
-		{
-			get_device().get_handle().destroyImageView(swapchain_buffer.view);
-		}
-		swapchain_buffers.clear();
 		swapchain_buffers.reserve(images.size());
 		for (auto &image : images)
 		{
 			swapchain_buffers.push_back(
 			    {image,
-			     vkb::common::create_image_view(get_device().get_handle(), image, vk::ImageViewType::e2D, get_render_context().get_swapchain().get_format())});
+			     vkb::common::create_image_view(get_device().get_handle(), image, vk::ImageViewType::e2D, get_render_context().get_swapchain().get_format()),
+			     true});
 		}
 	}
 	else
@@ -831,7 +855,6 @@ void HPPApiVulkanSample::create_swapchain_buffers()
 		auto &frames = get_render_context().get_render_frames();
 
 		// Get the swap chain buffers containing the image and imageview
-		swapchain_buffers.clear();
 		swapchain_buffers.reserve(frames.size());
 		for (auto &frame : frames)
 		{

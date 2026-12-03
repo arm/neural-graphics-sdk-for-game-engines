@@ -61,6 +61,8 @@ def read_exr(path: Path, *, max_pixels: int | None = None) -> ExrInfo:
         raise ValueError("max_pixels must be positive when provided")
 
     try:
+        if max_pixels is not None:
+            _check_image_limit(path, max_pixels)
         with OpenEXR.File(str(path), separate_channels=True) as image:
             width, height = exr_dimensions(image)
             if max_pixels is not None and width > max_pixels // height:
@@ -110,6 +112,36 @@ def read_exr(path: Path, *, max_pixels: int | None = None) -> ExrInfo:
                 pixel_types=pixel_types,
                 statistics=statistics,
             )
+    except ExrReadError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ExrReadError(str(error)) from error
+
+
+def _check_image_limit(path: Path, max_pixels: int) -> None:
+    with OpenEXR.File(str(path), header_only=True) as image:
+        width, height = exr_dimensions(image)
+        if width > max_pixels // height:
+            raise ExrReadError(f"OpenEXR dimensions exceed the pixel limit: {width}x{height}")
+
+
+def read_exr_rgb(path: Path, *, max_pixels: int | None = None) -> np.ndarray:
+    limit = MAX_IMAGE_PIXELS if max_pixels is None else max_pixels
+    if limit <= 0:
+        raise ValueError("max_pixels must be positive")
+    try:
+        _check_image_limit(path, limit)
+        with OpenEXR.File(str(path), separate_channels=True) as image:
+            width, height = exr_dimensions(image)
+            channels = image.channels()
+            if not {"R", "G", "B"} <= channels.keys():
+                raise ExrReadError("Colour comparison requires R, G and B channels")
+            arrays = [np.asarray(channels[name].pixels, dtype=np.float32) for name in ("R", "G", "B")]
+            if any(array.shape != (height, width) for array in arrays):
+                raise ExrReadError("Colour channel shapes do not match the data window")
+            if not all(np.all(np.isfinite(array)) for array in arrays):
+                raise ExrReadError("Colour comparison contains non-finite pixels")
+            return np.stack(arrays, axis=-1)
     except ExrReadError:
         raise
     except (OSError, RuntimeError, ValueError) as error:

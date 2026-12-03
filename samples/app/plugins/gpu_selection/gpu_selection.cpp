@@ -19,7 +19,8 @@
 #include "gpu_selection.h"
 #include "core/instance.h"
 
-#include <algorithm>
+#include <charconv>
+#include <limits>
 
 namespace plugins
 {
@@ -43,7 +44,15 @@ bool GpuSelection::handle_option(std::deque<std::string> &arguments)
 			LOGE("Option \"gpu\" is missing the actual gpu index!");
 			return false;
 		}
-		uint32_t gpu_index = static_cast<uint32_t>(std::stoul(arguments[1]));
+		const auto &value = arguments[1];
+		uint32_t    gpu_index{};
+		const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), gpu_index);
+		// UINT32_MAX is Instance's unset sentinel, not an explicit GPU index.
+		if (error != std::errc{} || end != value.data() + value.size() || gpu_index == std::numeric_limits<uint32_t>::max())
+		{
+			LOGE("Option \"gpu\" requires a decimal GPU index between 0 and {}", std::numeric_limits<uint32_t>::max() - 1);
+			return false;
+		}
 
 		vkb::core::InstanceC::selected_gpu_index   = gpu_index;
 		vkb::core::InstanceCpp::selected_gpu_index = gpu_index;

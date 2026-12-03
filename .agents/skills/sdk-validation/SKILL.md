@@ -1,84 +1,114 @@
 ---
 name: sdk-validation
-description: Run focused SDK tests, inspect failures, or check a built bundle. Follow the linked unit-test guide for runner options, build setup, and execution requirements.
+description: "Build sdk_unit_test, configure the Vulkan and ML emulation environment, and run focused SDK C++/Vulkan unit tests or prebuilt release bundle checks. Use when validating SDK API, backend, Vulkan layer, or NSS/NFRU component code changes, running unit_test suites, diagnosing test regressions, or checking a supplied SDK package (not for captured NSS/NFRU dataset validation or dataset tests—use dataset-integration-debug for datasets)."
+compatibility: "Requires Python 3.10+, CMake/Ninja, a C++17 toolchain, and Vulkan SDK (vulkaninfo); GPU/ML tests require native VK_ARM_tensors/VK_ARM_data_graph or Arm ML Emulation Layer."
 ---
 
 <!-- SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com> -->
 <!-- SPDX-License-Identifier: MIT -->
 
-# Focused SDK validation
+# SDK validation
 
-Use the [unit-test guide](../../../unit_test/README.md), existing test binary,
-and public SDK contracts. The guide is authoritative for runner options, test
-build requirements, and runtime assets. Use the
-[compatibility matrix](../../../docs/compatibility_matrix.md) for the validated
-emulation-layer version. Locate the SDK root three directories above this skill;
-run commands there without requiring Git metadata. Collect the changed behavior
-or symptom, backend/configuration, test selector, device, and report destination.
+Locate the SDK root three directories above this skill and run from there without
+requiring Git metadata. Follow [SDK User Guide - Build the SDK](../../../docs/user_guide.md#build-the-sdk),
+the [compatibility matrix](../../../docs/compatibility_matrix.md), and the
+[unit-test guide](../../../unit_test/README.md) as the authoritative references
+for build flags, emulation-layer versions, and runner arguments.
 
-## Build and discover
+## 1. Build `sdk_unit_test`
 
-Use [sdk-build](../sdk-build/SKILL.md) with
-unit tests enabled when the binary is missing or stale. Follow the unit-test
-guide for build options, runner assets, and runtime requirements. GPU/ML tests
-also need a compatible device or emulation environment.
+Inspect existing build artifacts (`./bin/sdk_unit_test` on Linux or
+`./bin/sdk_unit_test.exe` on Windows, plus sibling `./bin/shader/`) first. If
+missing or stale relative to the current source tree, run an incremental build
+from the SDK root (defaulting to `Release` and the host platform backend unless
+requested otherwise):
 
-Discover runner options with the guide or the binary's `--help`, then use the
-native test binary from the SDK root. Native invocations preserve the caller's
-Vulkan layer configuration.
+```bash
+# Linux x64 (use -b vk_linux_arm on Linux AArch64)
+python build.py -t Release -b vk_linux_x64 --build-tests
 
-Choose the smallest relevant selector after discovery. Prefer suite/test names
-to numeric IDs, which reflect the current registration order. Examples:
+# Windows x64
+python build.py -t Release -b vk_windows_x64 --build-tests
+```
 
-| Behavior | Focus |
-|---|---|
-| API parameter/provider contracts | `--test nss_api.entry_point_contracts` |
-| Logging callback/filtering | Relevant `logging` tests |
-| Vulkan resources/backend lifetime | Relevant `backend_vk` tests |
-| NSS or NFRU component behavior | Named tests from `nss_api` or `nfru_api` |
-| Captured input data | [dataset-validation](../dataset-validation/SKILL.md) |
-| Sample startup or asset deployment | [sdk-samples](../sdk-samples/SKILL.md) |
+Record the exact build command, configuration, exit code, and build log. Confirm
+the resulting test binary timestamp before running tests.
 
-Read the selected test's requirements: even a suite with mostly CPU tests may
-contain a GPU-dependent case. Report API-only coverage separately from rendering
-coverage, and report an unavailable GPU case as blocked.
+## 2. Configure Vulkan and ML emulation environment
 
-## Run and interpret
+Determine whether the selected suite needs only CPU/API validation or a
+Vulkan/ML-capable device:
 
-For ML emulation, use the dedicated helper; it configures the emulation layers
-and differs from the native runner. Follow the [User Guide](../../../docs/user_guide.md#ml-emulation-layer-for-vulkan)
-and [unit-test guide](../../../unit_test/README.md#running-through-python-helper)
-for compatible package setup and helper options.
+1. Check physical devices and layers with `vulkaninfo --summary`.
+2. When running GPU/ML data-graph tests on a desktop host without native
+   `VK_ARM_tensors` / `VK_ARM_data_graph`, inspect
+   `deps/emulation_layer/<platform>/`. If absent, install the SDK-validated
+   package via `python scripts/download_emulation_layer.py` (do not overwrite an
+   existing user-managed installation without permission, and never borrow an
+   unverified layer from another project).
+3. Prefer the dedicated helper
+   [unit_test/run_test_on_emulation_layer.py](../../../unit_test/run_test_on_emulation_layer.py)
+   for emulated runs, or native `sdk_unit_test` when testing the caller's native
+   Vulkan driver/layer setup. Pass `--select-device` explicitly on multi-GPU
+   machines when device selection matters.
 
-Preserve an existing managed copy when replacement is not intended. Discover
-devices before selection and pass `--select-device` explicitly when it matters.
+## 3. Select and execute tests
 
-Keep subprocess isolation enabled by default. Use `--verbose` for an actionable
-failure trace. `EXPECTED_FAIL` cases are not executed unless
-`--expected_failure` is requested; report them separately, not as passes.
+Discover available suites with `--help` and run the smallest selector covering
+the target behavior (prefer named `--test <suite.case>` selectors over numeric
+IDs):
 
-Record the exact command, SDK binary/configuration metadata, device/layers,
-exit code, test names, pass/fail/expected-fail counts, and log location. Require
-the selected tests to have actually executed; an empty selection, missing
-summary, crash, timeout, or unavailable binary is not a successful validation.
-For failures, retain the first relevant assertion and subprocess diagnostic.
-Escalate to related suites only when the affected behavior justifies it.
+- Keep subprocess isolation enabled by default and pass `--verbose` when
+  diagnosing failures.
+- `EXPECTED_FAIL` cases do not run unless `--expected_failure` is passed; report
+  them separately, never as passes.
+- Require the selected tests to actually execute: an empty match, missing
+  summary, crash, or timeout is a failed or blocked check, never `PASS`.
+- **Supplied SDK bundle check**: verify the extracted package layout before
+  executing a smoke selector:
+  - Public headers: `ffx-api/include/ffx_api/` and `sdk/include/FidelityFX/`.
+  - Prebuilt SDK & NG layer binaries (when shipped): `prebuilt_binaries/`
+    (`libngsdk_linux_x64.so`, `ngsdk_windows_x64.{dll,lib}`, or
+    `libngsdk_android_arm.so`, plus matching
+    `prebuilt_binaries/layers/<linux_x64|windows_x64|android_arm64>/` library
+    and `.json` manifest).
+  - Public workflows and sample sources: `.agents/skills/*/SKILL.md`, `docs/`,
+    and `samples/`.
+  - Optional prebuilt or freshly built `./bin/sdk_unit_test[.exe]` +
+    `./bin/shader/` for smoke execution.
 
-For an explicitly requested timing comparison, use the benchmark option
-documented by the runner. Fix configuration, device, layers, selector, and
-iteration count across comparisons. Treat the output as repeated test duration
-and compare only equivalent environments.
+## 4. Output report
 
-## Bundle checks and boundaries
+Write structured and human-readable results outside the source tree under
+`<SDK_ROOT>/agents_output/sdk-validation-<YYYYMMDD-HHMMSS>/` (unless an explicit
+output directory is provided):
 
-For a supplied SDK bundle, check that its referenced normal skill files,
-runtime libraries, selected sample assets, and optional unit-test binary plus
-sibling `shader` directory are present. Run only the relevant supported command
-from that bundle.
+- `sdk-validation.md`: concise human-readable summary (build command/status,
+  Vulkan device & emulation layer setup, exact runner command,
+  executed/passed/failed/expected-fail/skipped counts, and first actionable
+  assertion on failure).
+- `sdk-validation.json`: machine-readable record following this schema:
 
-Report package contents, smoke execution, and whitelist approval as separate
-checks, and list only the checks actually run. Keep reports outside the workflow
-tree.
-
-Rerun the focused selector against the current binary and effective device/layer
-configuration.
+```json
+{
+  "status": "PASS",
+  "backend": "vk_linux_x64",
+  "configuration": "Release",
+  "device": "NVIDIA RTX ...",
+  "layers": ["VK_LAYER_ML_Tensor_Emulation", "VK_LAYER_ML_Graph_Emulation"],
+  "selector": "nss.*",
+  "counts": {
+    "executed": 12,
+    "passed": 12,
+    "failed": 0,
+    "expected_fail": 0,
+    "skipped": 0
+  },
+  "exit_code": 0,
+  "logs": {
+    "build": "logs/build.log",
+    "test": "logs/unit_test.log"
+  }
+}
+```
+Use `"PASS"`, `"FAIL"`, or `"BLOCKED"` for `status`.

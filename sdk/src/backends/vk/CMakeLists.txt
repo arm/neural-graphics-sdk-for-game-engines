@@ -43,14 +43,12 @@ function (CheckVulkanSDKVersion)
     endif()
 endfunction()
 
-# Add your local Vulkan headers directory to the search path
-set(Vulkan_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/vulkan-headers")
-set(Vulkan_INCLUDE_DIRS "${Vulkan_INCLUDE_DIR}")
+find_package(Vulkan REQUIRED)
+find_package(Threads REQUIRED)
 
 message(STATUS "Vulkan_INCLUDE_DIR=${Vulkan_INCLUDE_DIR}")
 message(STATUS "Vulkan_INCLUDE_DIRS=${Vulkan_INCLUDE_DIRS}")
 
-find_package(Vulkan REQUIRED)
 CheckVulkanSDKVersion()
 
 set(PUBLIC_SHADERS "")
@@ -149,6 +147,7 @@ target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE SPIRV-Tools-op
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE SPIRV-Tools)
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ffx_logging)
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ffx_tinyexr)
+target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE Threads::Threads)
 
 # Include SPIRV-Tools headers
 target_include_directories(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE
@@ -166,21 +165,20 @@ source_group("private_shaders" FILES ${PRIVATE_SHADERS})
 source_group("public_shaders"  FILES ${PUBLIC_SHADERS})
 
 # --- Portable, short per-config output dir for generated FidelityFX headers ---
-if(CMAKE_CONFIGURATION_TYPES)
-  # Multi-config generators (Visual Studio, Xcode)
-  # Use CMAKE_CFG_INTDIR so the path is per-config *at build time* (e.g. $(Configuration)).
+get_property(_ffx_backend_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(_ffx_backend_multi_config)
+  get_filename_component(_ffx_build_tree_name "${CMAKE_BINARY_DIR}" NAME)
+  set(_ffx_config_subdir "$<CONFIG>/")
+  if(_ffx_build_tree_name IN_LIST CMAKE_CONFIGURATION_TYPES)
+    set(_ffx_config_subdir "$<$<NOT:$<CONFIG:${_ffx_build_tree_name}>>:$<CONFIG>/>")
+  endif()
+
   set(FFX_PASS_SHADER_OUTPUT_PATH
-      "${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR}/ffx_shaders"
+      "${CMAKE_BINARY_DIR}/${_ffx_config_subdir}ffx_shaders"
       CACHE PATH "" FORCE)
   set(FFX_PASS_DATA_GRAPH_OUTPUT_PATH
-      "${CMAKE_BINARY_DIR}/${CMAKE_CFG_INTDIR}/ffx_graphs"
+      "${CMAKE_BINARY_DIR}/${_ffx_config_subdir}ffx_graphs"
       CACHE PATH "" FORCE)
-
-  # Pre-create real folders for all known configs at *configure* time (no genex here)
-  foreach(cfg ${CMAKE_CONFIGURATION_TYPES})
-    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/${cfg}/ffx_shaders")
-    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/${cfg}/ffx_graphs")
-  endforeach()
 else()
   # Single-config generators (Ninja/Make — Android uses Ninja)
   set(FFX_PASS_SHADER_OUTPUT_PATH
@@ -207,9 +205,6 @@ target_include_directories(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ${FFX_PAS
 set_source_files_properties(${PRIVATE_SHADERS} PROPERTIES HEADER_FILE_ONLY TRUE)
 set_source_files_properties(${PUBLIC_SHADERS} PROPERTIES HEADER_FILE_ONLY TRUE)
 
-file(MAKE_DIRECTORY ${FFX_PASS_SHADER_OUTPUT_PATH})
-file(MAKE_DIRECTORY ${FFX_PASS_DATA_GRAPH_OUTPUT_PATH})
-
 if (FFX_AUTO_COMPILE_SHADERS)
     set(FFX_SC_DEPENDENT_TARGET ffx_backend_vk_${FFX_PLATFORM_NAME})
 else()
@@ -223,18 +218,22 @@ if(${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.20.0")
 endif()
 
 if (FFX_FI OR FFX_ALL)
-	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE FFX_FI)
+	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE
+		FFX_FI
+		${FFX_FI_SHADER_STAGE_DEFINITIONS})
 	include (CMakeShadersArmFrameinterpolation.txt)
 endif()
 
 
 if (FFX_OF OR FFX_ALL)
-	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE FFX_OF)
+	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE FFX_OF ${FFX_OF_SHADER_STAGE_DEFINITIONS})
 	include (CMakeShadersOpticalflow.txt)
 endif()
 
 if (FFX_NSS OR FFX_ALL)
-	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE FFX_NSS)
+	target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE
+		FFX_NSS
+		${FFX_NSS_SHADER_STAGE_DEFINITIONS})
 	include (CMakeShadersNSS.txt)
 endif()
 

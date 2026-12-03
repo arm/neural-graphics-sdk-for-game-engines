@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "ios_window.h"
 #include <UIKit/UIScreen.h>
 #include <UIKit/UIWindow.h>
@@ -36,7 +41,7 @@ VkSurfaceKHR IosWindow::create_surface(vkb::core::InstanceC &instance)
 
 VkSurfaceKHR IosWindow::create_surface(VkInstance instance, VkPhysicalDevice)
 {
-	if (instance == VK_NULL_HANDLE || properties.mode == Mode::Headless)
+	if (instance == VK_NULL_HANDLE || properties.mode == Mode::Headless || properties.mode == Mode::Offscreen)
 	{
 		return VK_NULL_HANDLE;
 	}
@@ -79,6 +84,10 @@ float IosWindow::get_content_scale_factor() const
 
 std::vector<const char *> IosWindow::get_required_surface_extensions() const
 {
+	if (properties.mode == Mode::Offscreen)
+	{
+		return {};
+	}
 	return {VK_EXT_METAL_SURFACE_EXTENSION_NAME};
 }
 }        // namespace vkb

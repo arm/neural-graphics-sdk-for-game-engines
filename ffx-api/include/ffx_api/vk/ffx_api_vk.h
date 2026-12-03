@@ -186,6 +186,8 @@ static inline uint32_t ffxApiGetSurfaceFormatVK(VkFormat fmt)
         return FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         return FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM;
     case VK_FORMAT_R16G16_SFLOAT:
         return FFX_API_SURFACE_FORMAT_R16G16_FLOAT;
     case VK_FORMAT_R16G16_UINT:
@@ -303,6 +305,15 @@ static inline FfxApiResourceDescription ffxApiGetBufferResourceDescriptionVK(con
     return resourceDescription;
 }
 
+/// Converts Vulkan image metadata to an FFX resource description. The returned
+/// depth is arrayLayers for 1D/2D/cube images and extent.depth for 3D images.
+/// Vulkan backend copies shrink only spatial dimensions per mip; array layers
+/// remain constant, and incompatible image types or out-of-bounds regions are
+/// rejected with FFX_ERROR_INVALID_ARGUMENT during job execution. Internally
+/// created cube resources represent one square cube and therefore require
+/// equal nonzero width and height plus exactly six array layers. Cube
+/// resources cannot be used as storage-image UAVs by the Vulkan backend; use
+/// a 2D array resource for storage access.
 static inline FfxApiResourceDescription ffxApiGetImageResourceDescriptionVK(const VkImage image, const VkImageCreateInfo createInfo, uint32_t additionalUsages)
 {
     FfxApiResourceDescription resourceDescription = {};
@@ -340,7 +351,8 @@ static inline FfxApiResourceDescription ffxApiGetImageResourceDescriptionVK(cons
     switch (createInfo.imageType)
     {
     case VK_IMAGE_TYPE_1D:
-        resourceDescription.type = FFX_API_RESOURCE_TYPE_TEXTURE1D;
+        resourceDescription.depth = createInfo.arrayLayers;
+        resourceDescription.type  = FFX_API_RESOURCE_TYPE_TEXTURE1D;
         break;
     case VK_IMAGE_TYPE_2D:
         resourceDescription.depth = createInfo.arrayLayers;

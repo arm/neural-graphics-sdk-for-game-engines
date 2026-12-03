@@ -14,9 +14,11 @@ set(UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/framework/test_framework.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/framework/vk_test_utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/backend_suites/backend_vk_suite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/opticalflow_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nss_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nfru_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nfru_resolution_suite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/sample_suites/gpu_selection_suite.cpp
 )
 
 if(FFX_CAPTURE_ENABLED)
@@ -53,14 +55,18 @@ target_compile_definitions(sdk_unit_test
         FFX_BACKEND_VK
         FFX_UNIT_TEST
         FFX_CAPTURE_ENABLED=$<BOOL:${FFX_CAPTURE_ENABLED}>
+        $<$<CONFIG:Debug>:FFXAPI_VALIDATION>
 )
 
 if(FFX_FI OR FFX_ALL)
-    target_compile_definitions(sdk_unit_test PRIVATE FFX_FI)
+    target_compile_definitions(sdk_unit_test PRIVATE
+        FFX_FI
+        ${FFX_FI_SHADER_STAGE_DEFINITIONS}
+        ${FFX_OF_SHADER_STAGE_DEFINITIONS})
 endif()
 
 if(FFX_NSS OR FFX_ALL)
-    target_compile_definitions(sdk_unit_test PRIVATE FFX_NSS)
+    target_compile_definitions(sdk_unit_test PRIVATE FFX_NSS ${FFX_NSS_SHADER_STAGE_DEFINITIONS})
 endif()
 
 set(CAPTURE_UNIT_TEST_LIBRARIES)
@@ -78,6 +84,7 @@ if(MSVC)
             ffx_logging
             ffx_frameinterpolation_${FFX_PLATFORM_NAME}
             ffx_nss_${FFX_PLATFORM_NAME}
+            ffx_opticalflow_${FFX_PLATFORM_NAME}
             Vulkan::Vulkan
     )
 else()
@@ -87,6 +94,7 @@ else()
             ffx_logging
             ffx_frameinterpolation_${FFX_PLATFORM_NAME}
             ffx_nss_${FFX_PLATFORM_NAME}
+            ffx_opticalflow_${FFX_PLATFORM_NAME}
             ${CAPTURE_UNIT_TEST_LIBRARIES}
             Vulkan::Vulkan
     )
@@ -100,3 +108,12 @@ set_target_properties(sdk_unit_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_HOME_DIRECTORY}/bin
     RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_HOME_DIRECTORY}/bin
 )
+
+if(WIN32 AND FFX_BUILD_AS_DLL)
+    add_custom_command(TARGET sdk_unit_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:${SDK_LIB_NAME}>"
+            "$<TARGET_FILE_DIR:sdk_unit_test>"
+        VERBATIM
+    )
+endif()

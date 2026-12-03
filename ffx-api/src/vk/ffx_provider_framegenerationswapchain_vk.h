@@ -26,7 +26,9 @@
  */
 
 #pragma once
+#include <FidelityFX/host/backends/vk/ffx_vk.h>
 #include "../ffx_provider.h"
+#include <ffx_api/vk/ffx_api_vk.h>
 
 class ffxProvider_FrameGenerationSwapChain_VK : public ffxProvider
 {
@@ -52,3 +54,12 @@ public:
 
     static ffxProvider_FrameGenerationSwapChain_VK Instance;
 };
+
+#ifdef FFX_UNIT_TEST
+FFX_API_ENTRY ffxReturnCode_t ffxCreateFrameGenerationSwapChainContextForTesting(
+    ffxContext*                                     context,
+    ffxCreateContextDescFrameGenerationSwapChainVK* desc,
+    const ffxAllocationCallbacks*                   allocationCallbacks,
+    FfxErrorCode (*getReplacementFunctions)(FfxDevice, FfxSwapchainReplacementFunctions*),
+    FfxErrorCode (*replaceSwapchain)(FfxCommandQueue, FfxSwapchain&, const VkSwapchainCreateInfoKHR*, const VkFrameInterpolationInfoFFX*));
+#endif

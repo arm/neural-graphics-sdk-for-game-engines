@@ -2,6 +2,10 @@
 
 # Copyright (c) 2025-2026, Arm Limited and Contributors
 # Copyright 2023, Thomas Atkinson
+
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -20,7 +24,7 @@
 import argparse
 import os
 from shutil import which
-from subprocess import check_output
+from subprocess import CalledProcessError, check_output
 import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -50,6 +54,13 @@ def generate_android_gradle_help(subparsers):
         default=None,
     )
 
+    parser.add_argument(
+        "--ffx-output-root",
+        type=str,
+        help="Custom FFX_OUTPUT_ROOT passed to the Android native CMake build",
+        default=None,
+    )
+
 
 def generate_android_gradle(args):
     output_dir = (
@@ -69,25 +80,33 @@ def generate_android_gradle(args):
         + terminal_colors.END
     )
 
-    check_output(
+    cmake_cmd = [
+        "cmake",
+        "-DPROJECT_NAME=vulkan_samples",
+        "-DANDROID_API=30",
+        "-DARCH_ABI=arm64-v8a",
+        "-DANDROID_MANIFEST={}".format(
+            os.path.join(ROOT_DIR, "app", "android", "AndroidManifest.xml")
+        ),
+        "-DJAVA_DIRS={}".format(os.path.join(ROOT_DIR, "app", "android", "java")),
+        "-DRES_DIRS={}".format(os.path.join(ROOT_DIR, "app", "android", "res")),
+        "-DOUTPUT_DIR={}".format(output_dir),
+        "-DASSET_DIRS=",
+        "-DJNI_LIBS_DIRS=",
+        "-DNATIVE_SCRIPT={}".format(os.path.join(ROOT_DIR, "CMakeLists.txt")),
+    ]
+    if args.ffx_output_root:
+        cmake_cmd.append(f"-DFFX_OUTPUT_ROOT={args.ffx_output_root}")
+    cmake_cmd.extend(
         [
-            "cmake",
-            "-DPROJECT_NAME=vulkan_samples",
-            "-DANDROID_API=30",
-            "-DARCH_ABI=arm64-v8a",
-            "-DANDROID_MANIFEST={}".format(
-                os.path.join(ROOT_DIR, "app", "android", "AndroidManifest.xml")
-            ),
-            "-DJAVA_DIRS={}".format(os.path.join(ROOT_DIR, "app", "android", "java")),
-            "-DRES_DIRS={}".format(os.path.join(ROOT_DIR, "app", "android", "res")),
-            "-DOUTPUT_DIR={}".format(output_dir),
-            "-DASSET_DIRS=",
-            "-DJNI_LIBS_DIRS=",
-            "-DNATIVE_SCRIPT={}".format(os.path.join(ROOT_DIR, "CMakeLists.txt")),
             "-P",
             os.path.join(ROOT_DIR, "bldsys", "cmake", "create_gradle_project.cmake"),
         ]
     )
+    try:
+        check_output(cmake_cmd)
+    except CalledProcessError as error:
+        sys.exit(error.returncode)
 
 def generate_sample_help(subparsers, template):
     parser = subparsers.add_parser(

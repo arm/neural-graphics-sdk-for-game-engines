@@ -25,36 +25,44 @@
 
 #include "ffx_nss_shaderblobs.h"
 #include "nss/ffx_nss_private.h"
+#include "nss/ffx_nss_shader_specialization_bindings.h"
 #include <FidelityFX/host/ffx_util.h>
 
 #include <nss_v1_0_1_high_int8.h>
 #include <nss_v1_0_1_mid_low_int8.h>
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
 #include <ffx_nss_pre_process_16bit_permutations.h>
 #include <ffx_nss_pre_process_permutations.h>
+#include <ffx_nss_post_process_16bit_permutations.h>
+#include <ffx_nss_post_process_permutations.h>
+#include <ffx_nss_disocclusion_mask_lq_16bit_permutations.h>
+#include <ffx_nss_disocclusion_mask_lq_permutations.h>
+#endif
+
 #include <ffx_nss_pre_process_fs_16bit_permutations.h>
 #include <ffx_nss_pre_process_fs_permutations.h>
 
-#include <ffx_nss_post_process_16bit_permutations.h>
-#include <ffx_nss_post_process_permutations.h>
 #include <ffx_nss_post_process_fs_16bit_permutations.h>
 #include <ffx_nss_post_process_fs_permutations.h>
 
 #include <ffx_nss_depth_scatter_16bit_permutations.h>
 #include <ffx_nss_depth_scatter_permutations.h>
 
-#include <ffx_nss_disocclusion_mask_lq_16bit_permutations.h>
-#include <ffx_nss_disocclusion_mask_lq_permutations.h>
 #include <ffx_nss_disocclusion_mask_lq_fs_16bit_permutations.h>
 #include <ffx_nss_disocclusion_mask_lq_fs_permutations.h>
 
 #include <ffx_nss_generate_offset_lut_16bit_permutations.h>
 #include <ffx_nss_generate_offset_lut_permutations.h>
 
+#if NSS_ENABLE_DEBUG_VIEW
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
 #include <ffx_nss_debug_view_16bit_permutations.h>
 #include <ffx_nss_debug_view_permutations.h>
+#endif
 #include <ffx_nss_debug_view_fs_16bit_permutations.h>
 #include <ffx_nss_debug_view_fs_permutations.h>
+#endif
 
 #include <ffx_nss_vs_16bit_permutations.h>
 #include <ffx_nss_vs_permutations.h>
@@ -64,16 +72,13 @@
 #if defined(POPULATE_PERMUTATION_KEY)
 #undef POPULATE_PERMUTATION_KEY
 #endif  // #if defined(POPULATE_PERMUTATION_KEY)
-#define POPULATE_PERMUTATION_KEY(options, key)                                                                               \
-    key.index                     = 0;                                                                                       \
-    key.REVERSE_Z                 = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_REVERSE_Z);                            \
-    key.RESAMPLE_BICUBIC          = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_RESAMPLE_BICUBIC);                     \
-    key.MANAGE_HISTORY            = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_MANAGE_HISTORY);                       \
-    key.USE_EXPOSURE_TEXTURE      = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_EXPOSURE_TEXTURE);                     \
-    key.NSS_JITTER_MOTION_VECTORS = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_JITTER_MOTION_VECTORS);                \
-    key.NSS_SHADER_QUALITY_MODE   = ((options) >> NSS_SHADER_PERMUTATION_QUALITY_MODE_SHIFT) & NSS_SHADER_QUALITY_MODE_MASK; \
-    key.NSS_LDR_MODE              = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_LDR_MODE);                             \
-    key.NSS_SUPPORT_TENSOR        = 0;
+#define POPULATE_PERMUTATION_KEY(options, key)                                                                             \
+    key.index                   = 0;                                                                                       \
+    key.REVERSE_Z               = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_REVERSE_Z);                            \
+    key.RESAMPLE_BICUBIC        = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_RESAMPLE_BICUBIC);                     \
+    key.MANAGE_HISTORY          = FFX_CONTAINS_FLAG(options, NSS_SHADER_PERMUTATION_MANAGE_HISTORY);                       \
+    key.NSS_SHADER_QUALITY_MODE = ((options) >> NSS_SHADER_PERMUTATION_QUALITY_MODE_SHIFT) & NSS_SHADER_QUALITY_MODE_MASK; \
+    key.NSS_SUPPORT_TENSOR      = 0;
 
 static FfxShaderBlob nssGetDepthScatterPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
 {
@@ -95,16 +100,17 @@ static FfxShaderBlob nssGetDepthScatterPassPermutationBlobByIndex(uint32_t permu
     }
 }
 
-static FfxShaderBlob nssGetPreprocessPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
+static FfxShaderBlob nssGetPreprocessPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit, bool useComputeJob)
 {
-    const bool useComputeJob    = (permutationOptions & NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) != 0;
     const auto supportTensorBit = useComputeJob ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR;
-    ffx_nss_pre_process_PermutationKey key;
+    ffx_nss_pre_process_fs_PermutationKey key;
 
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
     key.NSS_SUPPORT_TENSOR = FFX_CONTAINS_FLAG(permutationOptions, supportTensorBit);
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (!useComputeJob)
+#endif
     {
         if (is16bit)
         {
@@ -118,6 +124,7 @@ static FfxShaderBlob nssGetPreprocessPassPermutationBlobByIndex(uint32_t permuta
         }
     }
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (is16bit)
     {
         const int32_t tableIndex = g_ffx_nss_pre_process_16bit_IndirectionTable[key.index];
@@ -128,18 +135,20 @@ static FfxShaderBlob nssGetPreprocessPassPermutationBlobByIndex(uint32_t permuta
         const int32_t tableIndex = g_ffx_nss_pre_process_IndirectionTable[key.index];
         return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_pre_process_PermutationInfo, tableIndex);
     }
+#endif
 }
 
-static FfxShaderBlob nssGetDisocclusionMaskLqPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
+static FfxShaderBlob nssGetDisocclusionMaskLqPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit, bool useComputeJob)
 {
-    const bool useComputeJob    = (permutationOptions & NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) != 0;
     const auto supportTensorBit = useComputeJob ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR;
-    ffx_nss_disocclusion_mask_lq_PermutationKey key;
+    ffx_nss_disocclusion_mask_lq_fs_PermutationKey key;
 
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
     key.NSS_SUPPORT_TENSOR = FFX_CONTAINS_FLAG(permutationOptions, supportTensorBit);
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (!useComputeJob)
+#endif
     {
         if (is16bit)
         {
@@ -151,6 +160,7 @@ static FfxShaderBlob nssGetDisocclusionMaskLqPassPermutationBlobByIndex(uint32_t
         return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_disocclusion_mask_lq_fs_PermutationInfo, tableIndex);
     }
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (is16bit)
     {
         const int32_t tableIndex = g_ffx_nss_disocclusion_mask_lq_16bit_IndirectionTable[key.index];
@@ -159,13 +169,13 @@ static FfxShaderBlob nssGetDisocclusionMaskLqPassPermutationBlobByIndex(uint32_t
 
     const int32_t tableIndex = g_ffx_nss_disocclusion_mask_lq_IndirectionTable[key.index];
     return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_disocclusion_mask_lq_PermutationInfo, tableIndex);
+#endif
 }
 
-static FfxShaderBlob nssGetPostprocessPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
+static FfxShaderBlob nssGetPostprocessPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit, bool useComputeJob)
 {
-    const bool useComputeJob    = (permutationOptions & NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE) != 0;
     const auto supportTensorBit = useComputeJob ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR;
-    ffx_nss_post_process_PermutationKey key;
+    ffx_nss_post_process_fs_PermutationKey key;
 
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
     key.NSS_SUPPORT_TENSOR = FFX_CONTAINS_FLAG(permutationOptions, supportTensorBit);
@@ -173,7 +183,9 @@ static FfxShaderBlob nssGetPostprocessPassPermutationBlobByIndex(uint32_t permut
     key.SCALE_PRESET_MODE = FFX_CONTAINS_FLAG(permutationOptions, NSS_SHADER_PERMUTATION_SCALE_PRESET_X2) ? NSS_SCALE_PRESET_X2 : NSS_SCALE_PRESET_NONE;
     FFX_ASSERT(key.SCALE_PRESET_MODE < NSS_SCALE_PRESET_COUNT);
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (!useComputeJob)
+#endif
     {
         if (is16bit)
         {
@@ -187,6 +199,7 @@ static FfxShaderBlob nssGetPostprocessPassPermutationBlobByIndex(uint32_t permut
         }
     }
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (is16bit)
     {
         const int32_t tableIndex = g_ffx_nss_post_process_16bit_IndirectionTable[key.index];
@@ -197,6 +210,7 @@ static FfxShaderBlob nssGetPostprocessPassPermutationBlobByIndex(uint32_t permut
         const int32_t tableIndex = g_ffx_nss_post_process_IndirectionTable[key.index];
         return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_post_process_PermutationInfo, tableIndex);
     }
+#endif
 }
 
 static FfxShaderBlob nssGetGenerateOffsetLutPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
@@ -217,16 +231,18 @@ static FfxShaderBlob nssGetGenerateOffsetLutPassPermutationBlobByIndex(uint32_t 
     return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_generate_offset_lut_PermutationInfo, tableIndex);
 }
 
-static FfxShaderBlob nssGetDebugViewPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
+#if NSS_ENABLE_DEBUG_VIEW
+static FfxShaderBlob nssGetDebugViewPassPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit, bool useComputeJob)
 {
-    const bool useComputeJob    = (permutationOptions & NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE) != 0;
     const auto supportTensorBit = useComputeJob ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR;
 
-    ffx_nss_debug_view_PermutationKey key;
+    ffx_nss_debug_view_fs_PermutationKey key;
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
     key.NSS_SUPPORT_TENSOR = FFX_CONTAINS_FLAG(permutationOptions, supportTensorBit);
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (!useComputeJob)
+#endif
     {
         if (is16bit)
         {
@@ -240,6 +256,7 @@ static FfxShaderBlob nssGetDebugViewPassPermutationBlobByIndex(uint32_t permutat
         }
     }
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if (is16bit)
     {
         const int32_t tableIndex = g_ffx_nss_debug_view_16bit_IndirectionTable[key.index];
@@ -250,7 +267,9 @@ static FfxShaderBlob nssGetDebugViewPassPermutationBlobByIndex(uint32_t permutat
         const int32_t tableIndex = g_ffx_nss_debug_view_IndirectionTable[key.index];
         return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_debug_view_PermutationInfo, tableIndex);
     }
+#endif
 }
+#endif
 
 static FfxShaderBlob nssGetGeneralVertexPermutationBlobByIndex(uint32_t permutationOptions, bool is16bit)
 {
@@ -268,9 +287,25 @@ static FfxShaderBlob nssGetGeneralVertexPermutationBlobByIndex(uint32_t permutat
     return POPULATE_SHADER_BLOB_FFX(g_ffx_nss_vs_PermutationInfo, tableIndex);
 }
 
+FfxShaderSpecialization nssGetShaderSpecialization(uint32_t permutationOptions)
+{
+    return makeShaderSpecialization(NSS_SPECIALIZATION_BINDINGS, permutationOptions);
+}
+
 FfxErrorCode nssGetPermutationBlobByIndex(
     FfxNssPass passId, uint32_t permutationOptions, FfxShaderBlob* outShaderBlob, FfxShaderBlob* outVertBlob, FfxDataGraphBlob* outDataGraphBlob)
 {
+    const uint32_t computeStageFlag =
+        (passId == FFX_NSS_PASS_PREPROCESS || passId == FFX_NSS_PASS_DISOCCLUSION_MASK)
+            ? NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE
+            : (passId == FFX_NSS_PASS_POSTPROCESS || passId == FFX_NSS_PASS_DEBUG_VIEW) ? NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE : 0u;
+    const bool useComputeJob = (permutationOptions & computeStageFlag) != 0;
+#if !NSS_ENABLE_COMPUTE_JOB_STAGES
+    if (useComputeJob)
+    {
+        return FFX_ERROR_INVALID_ARGUMENT;
+    }
+#endif
     const bool is16bit = !FFX_CONTAINS_FLAG(permutationOptions, NSS_SHADER_PERMUTATION_DISABLE_16BIT);
     const auto shaderQuality =
         static_cast<FfxNssShaderQualityMode>(((permutationOptions) >> NSS_SHADER_PERMUTATION_QUALITY_MODE_SHIFT) & NSS_SHADER_QUALITY_MODE_MASK);
@@ -292,14 +327,14 @@ FfxErrorCode nssGetPermutationBlobByIndex(
 
     case FFX_NSS_PASS_PREPROCESS:
     {
-        FfxShaderBlob blob = nssGetPreprocessPassPermutationBlobByIndex(permutationOptions, is16bit);
+        FfxShaderBlob blob = nssGetPreprocessPassPermutationBlobByIndex(permutationOptions, is16bit, useComputeJob);
         memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
         return FFX_OK;
     }
 
     case FFX_NSS_PASS_DISOCCLUSION_MASK:
     {
-        FfxShaderBlob blob = nssGetDisocclusionMaskLqPassPermutationBlobByIndex(permutationOptions, is16bit);
+        FfxShaderBlob blob = nssGetDisocclusionMaskLqPassPermutationBlobByIndex(permutationOptions, is16bit, useComputeJob);
         memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
         return FFX_OK;
     }
@@ -322,7 +357,7 @@ FfxErrorCode nssGetPermutationBlobByIndex(
 
     case FFX_NSS_PASS_POSTPROCESS:
     {
-        FfxShaderBlob blob = nssGetPostprocessPassPermutationBlobByIndex(permutationOptions, is16bit);
+        FfxShaderBlob blob = nssGetPostprocessPassPermutationBlobByIndex(permutationOptions, is16bit, useComputeJob);
         memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
         return FFX_OK;
     }
@@ -336,9 +371,13 @@ FfxErrorCode nssGetPermutationBlobByIndex(
 
     case FFX_NSS_PASS_DEBUG_VIEW:
     {
-        FfxShaderBlob blob = nssGetDebugViewPassPermutationBlobByIndex(permutationOptions, is16bit);
+#if NSS_ENABLE_DEBUG_VIEW
+        FfxShaderBlob blob = nssGetDebugViewPassPermutationBlobByIndex(permutationOptions, is16bit, useComputeJob);
         memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
         return FFX_OK;
+#else
+        return FFX_ERROR_INVALID_ARGUMENT;
+#endif
     }
 
     default:

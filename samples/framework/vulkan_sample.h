@@ -16,7 +16,15 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
+
+#include <algorithm>
+#include <stdexcept>
 
 #include "common/hpp_utils.h"
 #include "core/debug.h"
@@ -144,8 +152,8 @@ class VulkanSample : public vkb::Application
 	using SurfaceFormatType  = typename std::conditional<bindingType == BindingType::Cpp, vk::SurfaceFormatKHR, VkSurfaceFormatKHR>::type;
 	using SurfaceType        = typename std::conditional<bindingType == BindingType::Cpp, vk::SurfaceKHR, VkSurfaceKHR>::type;
 
-	Configuration           &get_configuration();
-	RenderContextType       &get_render_context();
+	Configuration &          get_configuration();
+	RenderContextType &      get_render_context();
 	RenderContextType const &get_render_context() const;
 	bool                     has_render_context() const;
 
@@ -259,19 +267,19 @@ class VulkanSample : public vkb::Application
 	 */
 	void create_render_context(const std::vector<SurfaceFormatType> &surface_priority_list);
 
-	vkb::core::Device<bindingType>         &get_device();
-	vkb::core::Device<bindingType> const   &get_device() const;
-	vkb::Gui<bindingType>                  &get_gui();
-	vkb::Gui<bindingType> const            &get_gui() const;
-	vkb::core::Instance<bindingType>       &get_instance();
+	vkb::core::Device<bindingType> &        get_device();
+	vkb::core::Device<bindingType> const &  get_device() const;
+	vkb::Gui<bindingType> &                 get_gui();
+	vkb::Gui<bindingType> const &           get_gui() const;
+	vkb::core::Instance<bindingType> &      get_instance();
 	vkb::core::Instance<bindingType> const &get_instance() const;
-	RenderPipelineType                     &get_render_pipeline();
-	RenderPipelineType const               &get_render_pipeline() const;
-	SceneType                              &get_scene();
-	StatsType                              &get_stats();
+	RenderPipelineType &                    get_render_pipeline();
+	RenderPipelineType const &              get_render_pipeline() const;
+	SceneType &                             get_scene();
+	StatsType &                             get_stats();
 	SurfaceType                             get_surface() const;
-	std::vector<SurfaceFormatType>         &get_surface_priority_list();
-	std::vector<SurfaceFormatType> const   &get_surface_priority_list() const;
+	std::vector<SurfaceFormatType> &        get_surface_priority_list();
+	std::vector<SurfaceFormatType> const &  get_surface_priority_list() const;
 	bool                                    has_device() const;
 	bool                                    has_instance() const;
 	bool                                    has_gui() const;
@@ -543,6 +551,18 @@ inline void VulkanSample<bindingType>::create_render_context(const std::vector<S
 template <vkb::BindingType bindingType>
 void VulkanSample<bindingType>::create_render_context_impl(const std::vector<vk::SurfaceFormatKHR> &surface_priority_list)
 {
+	if (!surface)
+	{
+		const auto  extent     = window->get_extent();
+		const auto &limits     = device->get_gpu().get_properties().limits;
+		const auto  max_width  = std::min({limits.maxImageDimension2D, limits.maxFramebufferWidth, limits.maxViewportDimensions[0]});
+		const auto  max_height = std::min({limits.maxImageDimension2D, limits.maxFramebufferHeight, limits.maxViewportDimensions[1]});
+		if (extent.width == 0 || extent.height == 0 || extent.width > max_width || extent.height > max_height)
+		{
+			throw std::runtime_error("Offscreen extent must be nonzero and fit the device image, framebuffer and viewport limits");
+		}
+	}
+
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 	vk::PresentModeKHR              present_mode = (window->get_properties().vsync == Window::Vsync::OFF) ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eFifo;
 	std::vector<vk::PresentModeKHR> present_mode_priority_list{vk::PresentModeKHR::eFifo, vk::PresentModeKHR::eMailbox, vk::PresentModeKHR::eImmediate};
@@ -570,13 +590,13 @@ inline void VulkanSample<bindingType>::draw(vkb::core::CommandBuffer<bindingType
 }
 
 template <vkb::BindingType bindingType>
-inline void VulkanSample<bindingType>::draw_impl(vkb::core::CommandBufferCpp     &command_buffer,
+inline void VulkanSample<bindingType>::draw_impl(vkb::core::CommandBufferCpp &    command_buffer,
                                                  vkb::rendering::HPPRenderTarget &render_target)
 {
 	auto &views = render_target.get_views();
 
 	{
-		// Image 0 is the swapchain
+		// Attachment 0 is the window or offscreen color target.
 		vkb::common::HPPImageMemoryBarrier memory_barrier{};
 		memory_barrier.old_layout      = vk::ImageLayout::eUndefined;
 		memory_barrier.new_layout      = vk::ImageLayout::eColorAttachmentOptimal;
@@ -619,6 +639,7 @@ inline void VulkanSample<bindingType>::draw_impl(vkb::core::CommandBufferCpp    
 		draw_renderpass(reinterpret_cast<vkb::core::CommandBufferC &>(command_buffer), reinterpret_cast<vkb::RenderTarget &>(render_target));
 	}
 
+	if (get_render_context().has_swapchain())
 	{
 		vkb::common::HPPImageMemoryBarrier memory_barrier{};
 		memory_barrier.old_layout      = vk::ImageLayout::eColorAttachmentOptimal;
@@ -652,7 +673,7 @@ inline void VulkanSample<bindingType>::draw_renderpass(vkb::core::CommandBuffer<
 }
 
 template <vkb::BindingType bindingType>
-inline void VulkanSample<bindingType>::draw_renderpass_impl(vkb::core::CommandBufferCpp     &command_buffer,
+inline void VulkanSample<bindingType>::draw_renderpass_impl(vkb::core::CommandBufferCpp &    command_buffer,
                                                             vkb::rendering::HPPRenderTarget &render_target)
 {
 	set_viewport_and_scissor_impl(command_buffer, render_target.get_extent());
@@ -1033,8 +1054,6 @@ inline bool VulkanSample<bindingType>::prepare(const ApplicationOptions &options
 #endif
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
 
-	bool headless = window->get_window_mode() == Window::Mode::Headless;
-
 	// for a while we're running on mixed C- and C++-bindings, needing volk for the C-bindings!
 	VkResult result = volkInitialize();
 	if (result)
@@ -1076,41 +1095,62 @@ inline bool VulkanSample<bindingType>::prepare(const ApplicationOptions &options
 	// initialize C++-Bindings default dispatcher, second step
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(instance->get_handle());
 
-	// Getting a valid vulkan surface from the platform
 	surface = static_cast<vk::SurfaceKHR>(window->create_surface(reinterpret_cast<vkb::core::InstanceC &>(*instance)));
-	if (!surface)
+	if (!surface && window->get_window_mode() != Window::Mode::Offscreen)
 	{
 		throw std::runtime_error("Failed to create window surface.");
 	}
 
-	auto &gpu = instance->get_suitable_gpu(surface, headless);
-	gpu.set_high_priority_graphics_queue_enable(high_priority_graphics_queue);
+	// The SDK Vulkan backend loads swapchain entry points even when the sample
+	// renders to an offscreen target, so keep the device extension enabled in
+	// modes with and without a surface.
+	add_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
-	// Request to enable ASTC
-	if (gpu.get_features().textureCompressionASTC_LDR)
-	{
-		gpu.get_mutable_requested_features().textureCompressionASTC_LDR = true;
-	}
-
-	// Request sample required GPU features
-	if constexpr (bindingType == BindingType::Cpp)
-	{
-		request_gpu_features(gpu);
-	}
-	else
-	{
-		request_gpu_features(reinterpret_cast<vkb::core::PhysicalDeviceC &>(gpu));
-	}
-
-	// Creating vulkan device, specifying the swapchain extension always
-	// If using VK_EXT_headless_surface, we still create and use a swap-chain
-	{
-		add_device_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-
-		if (instance_extensions.find(VK_KHR_DISPLAY_EXTENSION_NAME) != instance_extensions.end())
+	auto &gpu = instance->get_suitable_gpu(surface, [this](vkb::core::PhysicalDeviceCpp &candidate) {
+		if (candidate.get_properties().apiVersion < api_version)
 		{
-			add_device_extension(VK_KHR_DISPLAY_SWAPCHAIN_EXTENSION_NAME, /*optional=*/true);
+			LOGW("Skipping GPU {}: Vulkan API version is below the sample requirement", candidate.get_properties().deviceName.data());
+			return false;
 		}
+		for (const auto &[extension, optional] : get_device_extensions())
+		{
+			if (!optional && !candidate.is_extension_supported(extension))
+			{
+				LOGW("Skipping GPU {}: required extension {} is unavailable", candidate.get_properties().deviceName.data(), extension);
+				return false;
+			}
+		}
+		candidate.set_high_priority_graphics_queue_enable(high_priority_graphics_queue);
+		if (candidate.get_features().textureCompressionASTC_LDR)
+		{
+			candidate.get_mutable_requested_features().textureCompressionASTC_LDR = true;
+		}
+		try
+		{
+			if constexpr (bindingType == BindingType::Cpp)
+			{
+				request_gpu_features(candidate);
+			}
+			else
+			{
+				request_gpu_features(reinterpret_cast<vkb::core::PhysicalDeviceC &>(candidate));
+			}
+		}
+		catch (const vkb::VulkanException &error)
+		{
+			if (error.result != VK_ERROR_FEATURE_NOT_PRESENT)
+			{
+				throw;
+			}
+			LOGW("Skipping GPU {}: {}", candidate.get_properties().deviceName.data(), error.what());
+			return false;
+		}
+		return true;
+	});
+
+	if (instance_extensions.find(VK_KHR_DISPLAY_EXTENSION_NAME) != instance_extensions.end())
+	{
+		add_device_extension(VK_KHR_DISPLAY_SWAPCHAIN_EXTENSION_NAME, /*optional=*/true);
 	}
 
 #ifdef VKB_ENABLE_PORTABILITY
@@ -1308,7 +1348,7 @@ inline void VulkanSample<bindingType>::set_viewport_and_scissor(vkb::core::Comma
 
 template <vkb::BindingType bindingType>
 inline void VulkanSample<bindingType>::set_viewport_and_scissor_impl(vkb::core::CommandBufferCpp const &command_buffer,
-                                                                     vk::Extent2D const                &extent)
+                                                                     vk::Extent2D const &               extent)
 {
 	command_buffer.get_handle().setViewport(0, {{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f}});
 	command_buffer.get_handle().setScissor(0, vk::Rect2D{{}, extent});

@@ -40,6 +40,9 @@ test focused on a distinct contract, boundary, failure mode, or regression
 risk:
 
 - Search existing suites before adding coverage.
+- For a behavior-preserving refactor, first run existing tests that exercise
+  the affected paths and assertions. Add or update tests only for a concrete
+  gap needed by the change, not merely because a helper was extracted.
 - Combine equivalent inputs when named rows still make failures clear, and
   report independent failing rows instead of stopping at the first one.
 - Avoid private control flow, duplicate failure signals, and incidental output.
@@ -60,6 +63,7 @@ or a test that only checks how many times a private helper was called.
 unit_test/
   backend_suites/      # backend and vk_wrapper coverage
   component_suites/    # public-API suites (NSS/NFRU, including NSS entry-point contracts)
+  sample_suites/       # CPU-only sample-framework selection contracts
   framework/           # test runner, Vulkan helpers, shader assets
     shader/
       triangle.vert.glsl
@@ -91,6 +95,9 @@ Windows shared-library builds compile the private API capture helpers into the
 test executable as well as the SDK DLL. This keeps capture tests available
 without exporting those internal helpers or requiring a static SDK build.
 `FFX_CAPTURE_ENABLED=OFF` omits both the capture suite and its private helpers.
+When `FFX_OUTPUT_ROOT` redirects the SDK DLL on Windows, the build also copies
+that DLL beside `bin/sdk_unit_test.exe` so the tests can run without adding
+the custom output root to `PATH`.
 
 ## Run `./bin/sdk_unit_test`
 
@@ -127,6 +134,9 @@ By default, all tests from all suites run.
 # run one suite / range of suites
 ./bin/sdk_unit_test --suite backend_vk
 ./bin/sdk_unit_test --suite-range 1:2
+
+# CPU-only GPU-selection policy, without a Vulkan device or ML layers
+./bin/sdk_unit_test --test sample_framework.gpu_selection_respects_capabilities_and_explicit_index
 
 # run a test range within selected suite(s)
 ./bin/sdk_unit_test --suite backend_vk --test-range 1:3

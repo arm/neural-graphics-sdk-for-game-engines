@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include "platform/window.h"
@@ -22,9 +27,8 @@
 namespace vkb
 {
 /**
- * @brief Surface-less implementation of a Window using VK_EXT_headless_surface.
- * A surface and swapchain are still created but the the present operation resolves to a no op.
- * Useful for testing and benchmarking in CI environments.
+ * @brief Display-less window for headless surfaces and offscreen rendering.
+ * Headless mode uses VK_EXT_headless_surface; offscreen mode creates no surface.
  */
 class HeadlessWindow : public Window
 {
@@ -34,14 +38,12 @@ class HeadlessWindow : public Window
 	virtual ~HeadlessWindow() = default;
 
 	/**
-	 * @brief A direct window doesn't have a surface
-	 * @returns VK_NULL_HANDLE
+	 * @brief Creates a headless surface, or returns VK_NULL_HANDLE in offscreen mode.
 	 */
 	VkSurfaceKHR create_surface(vkb::core::InstanceC &instance) override;
 
 	/**
-	 * @brief A direct window doesn't have a surface
-	 * @returns nullptr
+	 * @brief Creates a headless surface, or returns VK_NULL_HANDLE in offscreen mode.
 	 */
 	VkSurfaceKHR create_surface(VkInstance instance, VkPhysicalDevice physical_device) override;
 

@@ -35,6 +35,7 @@
 #include <ffx_heap_tracker.hpp>
 #include <FidelityFX/host/ffx_opticalflow.h>
 #include "ffx_opticalflow_trace.h"
+#include "ffx_optional_shader_stages.h"
 #include <FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_resources.h>
 #include <stdlib.h>
 #include <algorithm>
@@ -119,6 +120,24 @@ static uint32_t ConvertContextFlagsFI(const uint32_t apiFlags)
     if (apiFlags & FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR)
     {
         outFlags |= FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR;
+    }
+    return outFlags;
+}
+
+static uint32_t ConvertContextFlagsOF(uint32_t apiFlags)
+{
+    uint32_t outFlags = 0;
+    if (apiFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED)
+    {
+        outFlags |= FFX_OPTICALFLOW_ENABLE_DEPTH_INVERTED;
+    }
+    if (apiFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS)
+    {
+        outFlags |= FFX_OPTICALFLOW_ENABLE_MV_HINTS;
+    }
+    if (apiFlags & FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE)
+    {
+        outFlags |= FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE;
     }
     return outFlags;
 }
@@ -386,11 +405,16 @@ static FfxErrorCode DestroyPartialFgContext(InternalFgContext* internal_context,
     {
         for (FfxUInt32 i = 0; i < FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT; ++i)
         {
-            RecordTeardownFailure(internal_context->backendInterfaceShared.fpDestroyResource(
-                                      &internal_context->backendInterfaceShared, internal_context->sharedResources[i], internal_context->effectContextIdShared),
-                                  "backend",
-                                  firstError,
-                                  firstErrorSource);
+            if (internal_context->sharedResources[i].internalIndex != 0)
+            {
+                RecordTeardownFailure(
+                    internal_context->backendInterfaceShared.fpDestroyResource(
+                        &internal_context->backendInterfaceShared, internal_context->sharedResources[i], internal_context->effectContextIdShared),
+                    "backend",
+                    firstError,
+                    firstErrorSource);
+                internal_context->sharedResources[i] = {};
+            }
         }
     }
 
@@ -439,6 +463,8 @@ static FfxErrorCode DestroyPartialFgContext(InternalFgContext* internal_context,
 static ffxReturnCode_t CreateFgContextResources(InternalFgContext*                            internal_context,
                                                 const ffxApiCreateContextDescFrameGeneration* desc,
                                                 const FfxDimensions2D                         mvDepthSize,
+                                                uint32_t                                      fiFlags,
+                                                uint32_t                                      ofFlags,
                                                 ffxCreateContextDescHeader*                   header,
                                                 Allocator&                                    trackedAlloc,
                                                 FgOwnership&                                  owned)
@@ -537,20 +563,7 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
     ofDescription.gridSize         = ofGridSize;
     ofDescription.performanceLevel = FFX_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM;
     ofDescription.backBufferFormat = ConvertEnum<FfxSurfaceFormat>(desc->backBufferFormat);
-
-    if (desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED)
-    {
-        ofDescription.flags |= FFX_OPTICALFLOW_ENABLE_DEPTH_INVERTED;
-    }
-
-    if (desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS)
-    {
-        ofDescription.flags |= FFX_OPTICALFLOW_ENABLE_MV_HINTS;
-        if (desc->flags & FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE)
-        {
-            ofDescription.flags |= FFX_OPTICALFLOW_ENABLE_MV_HINTS_COMPUTE;
-        }
-    }
+    ofDescription.flags            = ofFlags;
 
     const FfxErrorCode ofCreateResult = callWithoutNestedLogging([&]() {
         return ffxOpticalFlowContextCreateForFrameGenerationWithDepthInput(
@@ -616,7 +629,7 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
     const bool sdkManagesPrevColor = (desc->flags & FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) != 0;
     {
         const FfxDimensions2D  depthHistory                     = internal_context->resolutionPlan.mvDepthLane;
-        const bool             warpUsesFragment                 = (desc->flags & FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE) == 0;
+        const bool             warpUsesFragment                 = (fiFlags & FFX_FG_CONTEXT_FLAG_WARP_COMPUTE) == 0;
         const FfxResourceUsage depthUsage                       = ffxNfruGetDepthHistoryUsage(internal_context->resolutionPlan, warpUsesFragment);
         ofResourceDescs.depthTm1.resourceDescription.width      = depthHistory.width;
         ofResourceDescs.depthTm1.resourceDescription.height     = depthHistory.height;
@@ -644,7 +657,7 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
 
     if (sdkManagesPrevColor)
     {
-        const bool         bindColorTm1AsRenderTarget = (desc->flags & FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE) == 0;
+        const bool         bindColorTm1AsRenderTarget = (fiFlags & FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE) == 0;
         const FfxErrorCode colorHistoryResult         = CreateColorTm1Resources(internal_context, &ofResourceDescs.colorTm1, bindColorTm1AsRenderTarget);
         if (colorHistoryResult != FFX_OK)
         {
@@ -659,7 +672,7 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
 
     FfxFrameInterpolationContextDescription fiDescription = {};
     fiDescription.backendInterface                        = internal_context->backendInterfaceFi;
-    fiDescription.flags                                   = ConvertContextFlagsFI(desc->flags);
+    fiDescription.flags                                   = fiFlags;
     fiDescription.maxRenderSize.width                     = desc->renderSize.width;
     fiDescription.maxRenderSize.height                    = desc->renderSize.height;
     fiDescription.mvDepthSize                             = mvDepthSize;
@@ -691,6 +704,22 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
 {
     if (auto desc = ffx::DynamicCast<ffxApiCreateContextDescFrameGeneration>(header))
     {
+        const uint32_t fiFlags = ConvertContextFlagsFI(desc->flags);
+        const uint32_t ofFlags = ConvertContextFlagsOF(desc->flags);
+        if (const char* reason =
+                ffxValidateFrameInterpolationComputeStages(fiFlags, FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES, FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW))
+        {
+            return NfruDiagnostics::Create(desc->fpMessage)
+                .LogContextCreationError(
+                    "frame_interpolation", "validation", FFX_ERROR_INVALID_ARGUMENT, "shader_stage_not_built", reason, FFX_API_RETURN_ERROR_PARAMETER);
+        }
+        if (const char* reason = ffxValidateOpticalFlowComputeStages(ofFlags, OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES))
+        {
+            return NfruDiagnostics::Create(desc->fpMessage)
+                .LogContextCreationError(
+                    "optical_flow", "validation", FFX_ERROR_INVALID_ARGUMENT, "shader_stage_not_built", reason, FFX_API_RETURN_ERROR_PARAMETER);
+        }
+
         const FfxNfruResolutionValidationError resolutionError = ffxNfruValidateResolutionInputs({desc->displaySize.width, desc->displaySize.height},
                                                                                                  {desc->renderSize.width, desc->renderSize.height},
                                                                                                  {desc->mvDepthSize.width, desc->mvDepthSize.height});
@@ -726,8 +755,11 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
         internal_context->header.provider = this;
         internal_context->diagnostics     = NfruDiagnostics::Create(desc->fpMessage);
 
-        FgOwnership           owned{};
-        const ffxReturnCode_t resourceResult = CreateFgContextResources(internal_context, desc, mvDepthSize, header, trackedAlloc, owned);
+        FgOwnership owned{};
+        auto        rollback = [&](InternalFgContext* partial) { (void)DestroyPartialFgContext(partial, alloc, owned); };
+        std::unique_ptr<InternalFgContext, decltype(rollback)> owner(internal_context, rollback);
+
+        const ffxReturnCode_t resourceResult = CreateFgContextResources(internal_context, desc, mvDepthSize, fiFlags, ofFlags, header, trackedAlloc, owned);
         if (resourceResult != FFX_API_RETURN_OK)
         {
             if (!internal_context->diagnostics.HasError())
@@ -739,7 +771,6 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
                                                                             "failed to create NFRU context resources",
                                                                             resourceResult);
             }
-            (void)DestroyPartialFgContext(internal_context, alloc, owned);
             return resourceResult;
         }
 
@@ -751,12 +782,11 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
                 &internal_context->backendInterfaceShared, internal_context->sharedResources, &internal_context->armFiContext});
         if (!internal_context->controller)
         {
-            DestroyPartialFgContext(internal_context, alloc, owned);
             return FFX_API_RETURN_ERROR_MEMORY;
         }
 #endif
 
-        *context = internal_context;
+        *context = owner.release();
         return FFX_API_RETURN_OK;
     }
     else
@@ -814,9 +844,19 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
     }
     else if (auto desc = ffx::DynamicCast<ffxApiConfigureDescFrameGeneration>(header))
     {
+        uint32_t configureFlags = desc->flags;
+#if !FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
+        if ((configureFlags & FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0)
+        {
+            internal_context->diagnostics.LogDebugViewIgnored(desc->frameID);
+            configureFlags &= ~FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
+        }
+#endif
+        const bool verbose = (configureFlags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0;
+
         FfxFrameGenerationConfig config{};
         config.allowAsyncWorkloads = desc->allowAsyncWorkloads;
-        config.flags               = desc->flags & ~FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING;
+        config.flags               = configureFlags & ~FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING;
 
         size_t callbacksIndex = desc->frameID % MAX_QUEUED_FRAMES;
 
@@ -896,19 +936,20 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
 
         config.frameID = desc->frameID;
 
-        if (desc->flags & FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW)
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
+        if (configureFlags & FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW)
         {
             config.onlyPresentInterpolated = true;
         }
+#endif
 
-        if (desc->flags & FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME)
+        if (configureFlags & FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME)
         {
             config.dumpGeneratedFrame     = true;
             config.dumpGeneratedFramePath = desc->dumpGeneratedFramePath;
         }
 
-        const bool verbose = (desc->flags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0;
-        if (!(desc->flags & FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY))
+        if (!(configureFlags & FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY))
         {
             // When the frame ID is not incrementing by 1 we could end up overwriting a pointer that is in-use, so reset the swap-chain state
             if (((internal_context->lastConfigureFrameID + 1) != desc->frameID) && (bPresentCallbackChanged || bFrameGenerationCallbackChanged))
@@ -951,7 +992,7 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
 
         internal_context->callbacks[callbacksIndex] = requestedCallbacks;
         const bool stateChanged                     = internal_context->runtimeState.enabled != desc->frameGenerationEnabled;
-        internal_context->frameGenFlags             = desc->flags;
+        internal_context->frameGenFlags             = configureFlags;
         internal_context->frameGenEnabled           = desc->frameGenerationEnabled;
         internal_context->dumpGeneratedFrame        = config.dumpGeneratedFrame;
         internal_context->dumpGeneratedFramePath    = config.dumpGeneratedFramePath;
@@ -959,7 +1000,7 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
         internal_context->diagnostics.ClearError();
         if (stateChanged)
         {
-            internal_context->diagnostics.LogFrameGenerationState(*desc, desc->frameGenerationEnabled);
+            internal_context->diagnostics.LogFrameGenerationState(*desc, desc->frameGenerationEnabled, configureFlags);
         }
 
         return FFX_API_RETURN_OK;

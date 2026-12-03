@@ -20,6 +20,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 /// A define for a true value in a boolean expression.
 ///
 /// @ingroup CPUTypes
@@ -333,4 +338,27 @@ FFX_STATIC FfxUInt32 ffxF32ToF16(FfxFloat32 f)
 FFX_STATIC FfxUInt32 ffxPackHalf2x16(FfxFloat32x2 x)
 {
     return ffxF32ToF16(x[0]) + (ffxF32ToF16(x[1]) << 16);
+}
+
+/// Unpack three 10-bit UNORM components and one 2-bit UNORM component.
+///
+/// Components are ordered from the least significant to most significant bits;
+/// color channel semantics are determined by the caller.
+///
+/// @param [in] pixel          The packed 32-bit value.
+/// @param [out] output        Four writable floats, normalized to [0, 1].
+///
+/// @ingroup CPUCore
+FFX_STATIC void ffxUnpackUnorm3x10_1x2(FfxUInt32 pixel, FfxFloat32x4 output)
+{
+    constexpr FfxUInt32 componentMask     = 0x3ffu;
+    constexpr FfxUInt32 lastComponentMask = 0x3u;
+    constexpr FfxUInt32 component1Shift   = 10;
+    constexpr FfxUInt32 component2Shift   = 20;
+    constexpr FfxUInt32 component3Shift   = 30;
+
+    output[0] = static_cast<FfxFloat32>(pixel & componentMask) / static_cast<FfxFloat32>(componentMask);
+    output[1] = static_cast<FfxFloat32>((pixel >> component1Shift) & componentMask) / static_cast<FfxFloat32>(componentMask);
+    output[2] = static_cast<FfxFloat32>((pixel >> component2Shift) & componentMask) / static_cast<FfxFloat32>(componentMask);
+    output[3] = static_cast<FfxFloat32>((pixel >> component3Shift) & lastComponentMask) / static_cast<FfxFloat32>(lastComponentMask);
 }

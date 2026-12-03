@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "android_window.h"
 
 #include "platform/android/android_platform.h"
@@ -35,7 +40,7 @@ VkSurfaceKHR AndroidWindow::create_surface(vkb::core::InstanceC &instance)
 
 VkSurfaceKHR AndroidWindow::create_surface(VkInstance instance, VkPhysicalDevice)
 {
-	if (instance == VK_NULL_HANDLE || !handle || properties.mode == Mode::Headless)
+	if (instance == VK_NULL_HANDLE || !handle || properties.mode == Mode::Headless || properties.mode == Mode::Offscreen)
 	{
 		return VK_NULL_HANDLE;
 	}
@@ -74,6 +79,10 @@ float AndroidWindow::get_dpi_factor() const
 
 std::vector<const char *> AndroidWindow::get_required_surface_extensions() const
 {
+	if (properties.mode == Mode::Offscreen)
+	{
+		return {};
+	}
 	return {VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
 }
 }        // namespace vkb

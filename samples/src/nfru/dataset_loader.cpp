@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "dataset_loader.h"
 
 #include <algorithm>
@@ -33,11 +38,24 @@ using json = nlohmann::json;
 
 bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
                              const std::string &dataset_dir, const std::string &dataset_sequence,
-                             uint32_t swapchain_count)
+                             uint32_t swapchain_count, const std::string &config_path_arg,
+                             std::optional<float> scale_factor)
 {
-	const std::string config_path = dataset_dir + "/config.json";
+	std::string config_path = config_path_arg.empty() ? (dataset_dir + "/config.json") : config_path_arg;
+	if (!config_path_arg.empty() && !std::filesystem::exists(config_path) && std::filesystem::path(config_path_arg).is_relative())
+	{
+		const std::filesystem::path candidate = std::filesystem::path(dataset_dir) / config_path_arg;
+		if (std::filesystem::exists(candidate))
+			config_path = candidate.string();
+	}
+
 	if (!std::filesystem::exists(config_path))
 	{
+		if (!config_path_arg.empty())
+		{
+			LOGE("Cannot find NFRU dataset config: {}", config_path);
+			return false;
+		}
 		LOGI("NFRU dataset config not found; using sample defaults: {}", config_path);
 	}
 	else
@@ -51,22 +69,15 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 		try
 		{
 			const json root = json::parse(config_stream);
+			if (const char *error = vkb::sample::dataset::read_config(root, config_))
+			{
+				LOGE("Invalid NFRU dataset config {}: {}", config_path, error);
+				return false;
+			}
 			if (root.contains("Tonemap"))
 				config_.apply_tonemap = root.at("Tonemap").get<bool>();
-			if (root.contains("FlipDepth"))
-				config_.flip_depth = root.at("FlipDepth").get<bool>();
 			if (root.contains("TransposeViewProjectionOnLoad"))
 				config_.transpose_view_projection = root.at("TransposeViewProjectionOnLoad").get<bool>();
-			if (root.contains("Exposure"))
-			{
-				config_.override_exposure   = true;
-				config_.exposure            = root.at("Exposure").get<float>();
-				if (config_.exposure <= 0.0f)
-				{
-					LOGE("NFRU dataset config Exposure must be greater than zero: {}", config_path);
-					return false;
-				}
-			}
 		}
 		catch (const json::exception &exception)
 		{
@@ -75,13 +86,37 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 		}
 		LOGI("Loaded NFRU dataset overrides: {}", config_path);
 	}
-	std::string sequence_json = dataset_dir + "/" + dataset_sequence + ".json";
-	color_dir_                = dataset_dir + "/ground_truth/" + dataset_sequence;
-	depth_dir_                = dataset_dir + "/x2/depth/" + dataset_sequence;
-	motion_dir_               = dataset_dir + "/x2/motion_m2/" + dataset_sequence;
+	const std::string sequence_json = dataset_dir + "/" + dataset_sequence + ".json";
+	std::ifstream     sequence_stream(sequence_json);
+	if (!sequence_stream.is_open())
+	{
+		LOGE("Cannot open sequence JSON: {}", sequence_json);
+		return false;
+	}
+
+	json root;
+	int  ratio_index = 0;
+	try
+	{
+		root = json::parse(sequence_stream);
+		if (const char *error = vkb::sample::dataset::select_ratio(root, scale_factor, ratio_dir_, ratio_index))
+		{
+			LOGE("Invalid NFRU dataset ratio in {}: {}", sequence_json, error);
+			return false;
+		}
+	}
+	catch (const json::exception &exception)
+	{
+		LOGE("Failed to parse NFRU sequence JSON '{}': {}", sequence_json, exception.what());
+		return false;
+	}
+
+	color_dir_  = dataset_dir + "/ground_truth/" + dataset_sequence;
+	depth_dir_  = dataset_dir + "/" + ratio_dir_ + "/depth/" + dataset_sequence;
+	motion_dir_ = dataset_dir + "/" + ratio_dir_ + "/motion_m2/" + dataset_sequence;
 	// Fall back to motion_t-2 when motion_m2 is absent.
 	if (!std::filesystem::exists(motion_dir_))
-		motion_dir_ = dataset_dir + "/x2/motion_t-2/" + dataset_sequence;
+		motion_dir_ = dataset_dir + "/" + ratio_dir_ + "/motion_t-2/" + dataset_sequence;
 
 	if (!std::filesystem::is_directory(color_dir_))
 	{
@@ -99,21 +134,18 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 		return false;
 	}
 
-	LOGI("DatasetLoader: dir={}, sequence={}", dataset_dir, dataset_sequence);
+	LOGI("DatasetLoader: dir={}, sequence={}, ratio={}", dataset_dir, dataset_sequence, ratio_dir_);
 	LOGI("  color_dir = {}", color_dir_);
 	LOGI("  depth_dir = {}", depth_dir_);
 	LOGI("  motion_dir = {}", motion_dir_);
 	const std::string exposure_source = config_.override_exposure ? std::to_string(config_.exposure) : "sequence JSON";
-	LOGI("  options: tonemap={}, exposure={}, flipDepth={}, transposeViewProjectionOnLoad={}",
-	     config_.apply_tonemap, exposure_source, config_.flip_depth,
+	const std::string reverse_z_source =
+	    config_.override_reverse_z ? (config_.reverse_z ? "true" : "false") : "sequence JSON";
+	LOGI("  options: tonemap={}, exposure={}, flipDepth={}, reverseZ={}, jitterScale=[{}, {}], motionVectorScale=[{}, {}], transposeViewProjectionOnLoad={}",
+	     config_.apply_tonemap, exposure_source, config_.flip_depth, reverse_z_source,
+	     config_.jitter_scale_x, config_.jitter_scale_y,
+	     config_.motion_vector_scale_x, config_.motion_vector_scale_y,
 	     config_.transpose_view_projection);
-
-	std::ifstream sequence_stream(sequence_json);
-	if (!sequence_stream.is_open())
-	{
-		LOGE("Cannot open sequence JSON: {}", sequence_json);
-		return false;
-	}
 
 	char path_buffer[512];
 	snprintf(path_buffer, sizeof(path_buffer), "%s/%04d.exr", color_dir_.c_str(), 0);
@@ -130,9 +162,24 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 
 	try
 	{
-		const json root = json::parse(sequence_stream);
-		frame_rate_hz_  = root.value("EmulatedFramerate", 60.0f);
-		depth_inverted_ = root.value("ReverseZ", false) ^ config_.flip_depth;
+		frame_rate_hz_ = root.value("EmulatedFramerate", 60.0f);
+		vkb::sample::dataset::DepthSettings depth_settings{};
+		if (const char *error = vkb::sample::dataset::resolve_depth_settings(root, config_, depth_settings))
+		{
+			LOGE("NFRU {}: {}", error, sequence_json);
+			return false;
+		}
+		depth_inverted_ = depth_settings.depth_inverted;
+		if (root.contains("MotionVectorsJitterCancellation") && !root.at("MotionVectorsJitterCancellation").is_boolean())
+		{
+			LOGE("NFRU sequence MotionVectorsJitterCancellation must be boolean: {}", sequence_json);
+			return false;
+		}
+		motion_vectors_jitter_cancellation_ = config_.override_motion_vectors_jitter_cancellation ?
+		                                          config_.motion_vectors_jitter_cancellation :
+		                                          root.value("MotionVectorsJitterCancellation", false);
+		LOGI("NFRU dataset: motionVectorsJitterCancellation={}, FlipDepth={}, depthInverted={}, transposeViewProjection={}",
+		     motion_vectors_jitter_cancellation_, config_.flip_depth, depth_inverted_, config_.transpose_view_projection);
 
 		const float root_near = root.value("NearPlane", 10.0f);
 		const float root_far  = root.value("FarPlane", -1.0f);
@@ -144,37 +191,38 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 		}
 		const auto &json_frames = root["Frames"];
 		frames_.resize(json_frames.size());
-		const bool has_frame_indices = json_frames[0].contains("Frame");
+		const bool        has_frame_indices = json_frames[0].contains("Frame") || json_frames[0].contains("FrameNumber");
 		std::vector<bool> frame_seen(json_frames.size(), false);
-		bool depth_convention_initialized = false;
+		bool              depth_convention_initialized = false;
 
 		for (size_t frame_index = 0; frame_index < json_frames.size(); ++frame_index)
 		{
 			const auto &json_frame = json_frames[frame_index];
-			if (json_frame.contains("Frame") != has_frame_indices || (has_frame_indices && !json_frame["Frame"].is_number_unsigned()))
+			size_t      metadata_frame_index = 0;
+			if ((json_frame.contains("Frame") || json_frame.contains("FrameNumber")) != has_frame_indices ||
+			    !vkb::sample::dataset::try_frame_index(json_frame, frame_index, frames_.size(), metadata_frame_index))
 			{
 				LOGE("NFRU sequence has inconsistent Frame metadata at entry {}: {}", frame_index, sequence_json);
 				return false;
 			}
-			const size_t metadata_frame_index = has_frame_indices ? json_frame["Frame"].get<size_t>() : frame_index;
 			if (metadata_frame_index >= frames_.size() || frame_seen[metadata_frame_index])
 			{
 				LOGE("NFRU sequence has duplicate or out-of-range Frame index {}: {}", metadata_frame_index, sequence_json);
 				return false;
 			}
-			frame_seen[metadata_frame_index] = true;
-			auto       &frame_data = frames_[metadata_frame_index];
-			const float default_frame_time_delta = (frame_rate_hz_ > 0) ? (1000.0f / frame_rate_hz_) : 1.0f;
-			frame_data.frame_time_delta_ms       = (default_frame_time_delta > 1.0f) ? default_frame_time_delta : 1.0f;
-			frame_data.motion_vector_scale_x     = -static_cast<float>(render_size_.width);
-			frame_data.motion_vector_scale_y     = -static_cast<float>(render_size_.height);
+			frame_seen[metadata_frame_index]       = true;
+			auto       &frame_data                 = frames_[metadata_frame_index];
+			const float default_frame_time_delta   = (frame_rate_hz_ > 0) ? (1000.0f / frame_rate_hz_) : 1.0f;
+			frame_data.frame_time_delta_ms         = (default_frame_time_delta > 1.0f) ? default_frame_time_delta : 1.0f;
+			frame_data.motion_vector_scale_x       = -static_cast<float>(render_size_.width);
+			frame_data.motion_vector_scale_y       = -static_cast<float>(render_size_.height);
 			frame_data.view_space_to_meters_factor = 1.0f;
-			frame_data.reset              = json_frame.value("Reset", metadata_frame_index == 0) || metadata_frame_index == 0;
-			frame_data.fov_y                = json_frame.value("FovY", 0.75f);
-			frame_data.camera_near          = json_frame.value("CameraNearPlane", root_near);
-			const float camera_far          = json_frame.value("CameraFarPlane", root_far);
-			frame_data.camera_far           = camera_far < 0.0f ? FLT_MAX : camera_far;
-			const bool frame_depth_infinite = camera_far < 0.0f;
+			frame_data.reset                       = json_frame.value("Reset", metadata_frame_index == 0) || metadata_frame_index == 0;
+			frame_data.fov_y                       = json_frame.value("FovY", 0.75f);
+			frame_data.camera_near                 = json_frame.value("CameraNearPlane", root_near);
+			const float camera_far                 = json_frame.value("CameraFarPlane", root_far);
+			frame_data.camera_far                  = camera_far < 0.0f ? FLT_MAX : camera_far;
+			const bool frame_depth_infinite        = camera_far < 0.0f;
 			if (!depth_convention_initialized)
 			{
 				depth_infinite_              = frame_depth_infinite;
@@ -204,6 +252,8 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 					return false;
 				}
 			}
+			frame_data.motion_vector_scale_x = -static_cast<float>(render_size_.width);
+			frame_data.motion_vector_scale_y = -static_cast<float>(render_size_.height);
 			if (json_frame.contains("MotionVectorScale"))
 			{
 				const auto &motion_vector_scale = json_frame["MotionVectorScale"];
@@ -221,9 +271,9 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 					return false;
 				}
 			}
-			if (frame_data.exposure <= 0.0f)
+			if (!std::isfinite(frame_data.exposure) || frame_data.exposure <= 0.0f)
 			{
-				LOGE("NFRU sequence has invalid Exposure at frame {} (must be greater than zero): {}", frame_index, sequence_json);
+				LOGE("NFRU sequence has invalid Exposure at frame {} (must be finite and greater than zero): {}", frame_index, sequence_json);
 				return false;
 			}
 
@@ -239,11 +289,30 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 				frame_data.view_projection[destination] = view_projection[index].get<float>();
 			}
 
-			if (json_frame.contains("NormalizedPerRatioJitter") && !json_frame["NormalizedPerRatioJitter"].empty())
+			if (json_frame.contains("NormalizedPerRatioJitter") &&
+			    json_frame["NormalizedPerRatioJitter"].is_array() &&
+			    ratio_index < static_cast<int>(json_frame["NormalizedPerRatioJitter"].size()))
 			{
-				const auto &jitter  = json_frame["NormalizedPerRatioJitter"][0];
+				const auto &jitter  = json_frame["NormalizedPerRatioJitter"][ratio_index];
 				frame_data.jitter_x = jitter.value("X", 0.0f);
 				frame_data.jitter_y = jitter.value("Y", 0.0f);
+			}
+			else if (json_frame.contains("QuantisedPerRatioJitter") &&
+			         json_frame["QuantisedPerRatioJitter"].is_array() &&
+			         ratio_index < static_cast<int>(json_frame["QuantisedPerRatioJitter"].size()))
+			{
+				const auto &jitter  = json_frame["QuantisedPerRatioJitter"][ratio_index];
+				frame_data.jitter_x = jitter.value("X", 0.0f);
+				frame_data.jitter_y = jitter.value("Y", 0.0f);
+			}
+
+			if (!vkb::sample::dataset::try_scale_frame_value(frame_data.jitter_x, config_.jitter_scale_x, static_cast<float>(render_size_.width), frame_data.jitter_x) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.jitter_y, config_.jitter_scale_y, static_cast<float>(render_size_.height), frame_data.jitter_y) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.motion_vector_scale_x, config_.motion_vector_scale_x, 1.0f, frame_data.motion_vector_scale_x) ||
+			    !vkb::sample::dataset::try_scale_frame_value(frame_data.motion_vector_scale_y, config_.motion_vector_scale_y, 1.0f, frame_data.motion_vector_scale_y))
+			{
+				LOGE("NFRU scaled jitter or motion is non-finite or overflows float at frame {}: {}", metadata_frame_index, sequence_json);
+				return false;
 			}
 		}
 	}
@@ -257,6 +326,8 @@ bool NFRUDatasetLoader::init(vkb::core::DeviceC &device,
 	     frames_.size(), frame_rate_hz_, depth_inverted_, depth_infinite_);
 	LOGI("  camera planes: near={}, far={} (infinite far uses SDK encoding)",
 	     frames_[0].camera_near, frames_[0].camera_far);
+	LOGI("  first-frame motionVectorScale=({}, {})",
+	     frames_[0].motion_vector_scale_x, frames_[0].motion_vector_scale_y);
 
 	LOGI("  display_size = {}x{}, render_size = {}x{}",
 	     display_size_.width, display_size_.height, render_size_.width, render_size_.height);
@@ -303,16 +374,16 @@ bool NFRUDatasetLoader::get_frame_params(int frame_index, NFRUFrameParams &frame
 		return false;
 
 	const auto &metadata = frames_[source_frame_index];
-	frame_params.reset    = metadata.reset;
+	frame_params.reset   = metadata.reset;
 	std::memcpy(frame_params.view_projection, metadata.view_projection, sizeof(frame_params.view_projection));
-	frame_params.jitter_x                  = metadata.jitter_x * static_cast<float>(render_size_.width);
-	frame_params.jitter_y                  = metadata.jitter_y * static_cast<float>(render_size_.height);
-	frame_params.camera_near               = metadata.camera_near;
-	frame_params.camera_far                = metadata.camera_far;
-	frame_params.camera_fov_angle_vertical = metadata.fov_y;
-	frame_params.frame_time_delta_ms       = metadata.frame_time_delta_ms;
-	frame_params.motion_vector_scale_x     = metadata.motion_vector_scale_x;
-	frame_params.motion_vector_scale_y     = metadata.motion_vector_scale_y;
+	frame_params.jitter_x                    = metadata.jitter_x * static_cast<float>(render_size_.width);
+	frame_params.jitter_y                    = metadata.jitter_y * static_cast<float>(render_size_.height);
+	frame_params.camera_near                 = metadata.camera_near;
+	frame_params.camera_far                  = metadata.camera_far;
+	frame_params.camera_fov_angle_vertical   = metadata.fov_y;
+	frame_params.frame_time_delta_ms         = metadata.frame_time_delta_ms;
+	frame_params.motion_vector_scale_x       = metadata.motion_vector_scale_x;
+	frame_params.motion_vector_scale_y       = metadata.motion_vector_scale_y;
 	frame_params.view_space_to_meters_factor = metadata.view_space_to_meters_factor > 0.0f ?
 	                                               metadata.view_space_to_meters_factor :
 	                                               1.0f;
@@ -345,8 +416,8 @@ bool NFRUDatasetLoader::load_frame(int frame_index, uint32_t swapchain_index, NF
 		snprintf(path_buffer, sizeof(path_buffer), "%s/%04d.exr", color_dir_.c_str(), source_frame_index);
 
 		vkb::sample::exr::ExrLoadOptions color_options{};
-		color_options.tonemap             = config_.apply_tonemap;
-		color_options.exposure            = frames_[source_frame_index].exposure;
+		color_options.tonemap  = config_.apply_tonemap;
+		color_options.exposure = frames_[source_frame_index].exposure;
 		if (!load_image("color", display_size_, VK_FORMAT_R8G8B8A8_UNORM, color_options,
 		                staging.color->map(), static_cast<size_t>(staging.color->get_size())))
 			return false;
@@ -401,6 +472,11 @@ VkExtent2D NFRUDatasetLoader::get_render_size() const
 	return render_size_;
 }
 
+const std::string &NFRUDatasetLoader::get_ratio_dir() const
+{
+	return ratio_dir_;
+}
+
 bool NFRUDatasetLoader::uses_inverted_depth() const
 {
 	return depth_inverted_;
@@ -409,4 +485,9 @@ bool NFRUDatasetLoader::uses_inverted_depth() const
 bool NFRUDatasetLoader::uses_infinite_far() const
 {
 	return depth_infinite_;
+}
+
+bool NFRUDatasetLoader::uses_motion_vectors_jitter_cancellation() const
+{
+	return motion_vectors_jitter_cancellation_;
 }

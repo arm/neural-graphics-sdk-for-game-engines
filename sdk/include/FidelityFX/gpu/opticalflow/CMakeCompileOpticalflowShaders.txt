@@ -47,11 +47,16 @@ set(ARM_OPTICALFLOW_INCLUDE_ARGS
 	"${FFX_GPU_PATH}/opticalflow")
 
 set(ARM_OPTICALFLOW_API_COMMON_ARGS
-    -compiler=glslang -e main --target-env vulkan1.1 -Os -DFFX_GLSL=1)
+    -compiler=glslang -e main --target-env vulkan1.1 -DFFX_GLSL=1)
 
 file(GLOB ARM_OPTICALFLOW_SHADERS_COMP
-    "shaders/opticalflow/ffx_opticalflow_mv_hints.glsl"
+    "shaders/opticalflow/*.glsl"
 )
+list(FILTER ARM_OPTICALFLOW_SHADERS_COMP EXCLUDE REGEX ".*_fs\\.glsl$")
+list(FILTER ARM_OPTICALFLOW_SHADERS_COMP EXCLUDE REGEX ".*_vs\\.glsl$")
+if(NOT OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES)
+    list(FILTER ARM_OPTICALFLOW_SHADERS_COMP EXCLUDE REGEX ".*/ffx_opticalflow_mv_hints\\.glsl$")
+endif()
 
 file(GLOB ARM_OPTICALFLOW_SHADERS_FRAG
     "shaders/opticalflow/ffx_opticalflow_mv_hints_fs.glsl"

@@ -20,10 +20,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 #include "ffx_provider.h"
 #include <FidelityFX/host/ffx_interface.h>
 #include <ffx_api/ffx_api.hpp>
+
+struct ffxCreateBackendVKDesc;
 
 #ifdef FFX_UNIT_TEST
 #define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_TEST 0x00000006u
@@ -34,6 +41,8 @@ struct ffxCreateBackendTestDesc
     FfxInterface               backendInterface;
 };
 #endif
+
+ffxReturnCode_t ValidateBackendChain(const ffxCreateContextDescHeader* desc, bool backendAlreadyFound, const ffxCreateBackendVKDesc** outVkBackend = nullptr);
 
 ffxReturnCode_t CreateBackend(const ffxCreateContextDescHeader* desc, bool& backendFound, FfxInterface* iface, size_t contexts, Allocator& alloc);
 

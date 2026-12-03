@@ -16,8 +16,14 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
+#include "common/error.h"
 #include "core/instance.h"
 #include "vulkan_type_mapping.h"
 
@@ -533,7 +539,8 @@ inline void
 	}
 	else
 	{
-		throw std::runtime_error(std::string("Requested required feature <") + featureName + "::" + flagName + "> is not supported");
+		throw vkb::VulkanException(VK_ERROR_FEATURE_NOT_PRESENT,
+		                           std::string("Requested required feature <") + featureName + "::" + flagName + "> is not supported");
 	}
 }
 

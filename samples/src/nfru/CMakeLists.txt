@@ -1,4 +1,6 @@
 # Copyright (c) 2026, Arm Limited and Contributors
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
 #
 # SPDX-License-Identifier: Apache-2.0
 #

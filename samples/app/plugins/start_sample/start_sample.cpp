@@ -55,7 +55,7 @@ void StartSample::list_samples(bool one_per_line) const
 	static const std::map<std::string, std::vector<std::string>> app_arg_docs = {
 	    {"nss", {
 	                "NSS_ENABLE=0|1          Enable/disable NSS upscaling (default: 1)",
-	                "NSS_SCALE_FACTOR=float  Upscale factor [1.0, 3.0] (default: 2.0)",
+	                "NSS_SCALE_FACTOR=float  Upscale factor [1.0, 3.0] (default: 2.0, or first dataset ratio)",
 	                "NSS_FLAGS=0xHEX         Raw flags override; pair PRE/POST compute flags in this sample",
 	                "NSS_QUALITY=0|1|2       NSS quality mode: 0=Quality, 1=Balanced, 2=Performance (default: 1)",
 	                "NSS_USE_COMPUTE=0|1     Pre/postprocess path: 0=fragment, 1=compute (default: 0)",
@@ -71,6 +71,7 @@ void StartSample::list_samples(bool one_per_line) const
 	    {"nfru", {
 	                 "NFRU_DATASET_DIR=path   Path to EXR dataset directory (enables dataset mode)",
 	                 "NFRU_DATASET_SEQUENCE=N Dataset sequence ID (default: 0000)",
+	                 "NFRU_SCALE_FACTOR=float Dataset scale factor [1.0, 3.0] (default: 2.0, or first dataset ratio)",
 	                 "NFRU_SAVE_EXR=0|1       Save generated frames to EXR files (default: 0)",
 	                 "NFRU_ORBIT_SPEED=float  Camera rotation speed in degrees/frame (default: 0.5)",
 	                 "NFRU_USE_FRAGMENT=0|1   Selectable-stage path: 0=compute, 1=fragment (default: 1)",

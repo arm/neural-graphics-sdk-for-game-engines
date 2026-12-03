@@ -37,6 +37,12 @@ android {
 			minifyEnabled false
 			proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
 			signingConfig debug.signingConfig
+			externalNativeBuild {
+				cmake {
+					// Gradle defaults this variant to RelWithDebInfo; build.py produces Release SDK archives.
+					arguments '-DNGSDK_ANDROID_USE_RELEASE_PREBUILT=ON'
+				}
+			}
 		}
 		applicationVariants.all{variant ->
 			variant.outputs.each{output->

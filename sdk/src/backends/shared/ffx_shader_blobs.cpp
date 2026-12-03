@@ -79,6 +79,24 @@ FfxErrorCode ffxGetPermutationBlobByIndex(
     return FFX_OK;
 }
 
+FfxShaderSpecialization ffxGetShaderSpecialization(FfxEffect effectId, uint32_t permutationOptions)
+{
+    (void)permutationOptions;
+    switch (effectId)
+    {
+#if defined(FFX_FI) || defined(FFX_ALL)
+    case ARM_EFFECT_FRAMEINTERPOLATION:
+        return frameInterpolationGetShaderSpecialization(permutationOptions);
+#endif
+#if defined(FFX_NSS) || defined(FFX_ALL)
+    case FFX_EFFECT_NSS:
+        return nssGetShaderSpecialization(permutationOptions);
+#endif
+    default:
+        return {};
+    }
+}
+
 FfxErrorCode ffxIsWave64(FfxEffect effectId, uint32_t permutationOptions, bool& isWave64)
 {
     switch (effectId)

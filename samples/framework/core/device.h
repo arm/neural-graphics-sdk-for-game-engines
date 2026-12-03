@@ -622,7 +622,7 @@ vkb::core::HPPQueue const &Device<bindingType>::get_queue_by_flags_impl(vk::Queu
 template <vkb::BindingType bindingType>
 inline void Device<bindingType>::init(std::unordered_map<const char *, bool> const &requested_extensions)
 {
-	LOGI("Selected GPU: {}", *gpu.get_properties().deviceName);
+	LOGI("Selected GPU: {}", gpu.get_properties().deviceName.data());
 
 	// Prepare the device queues
 	std::vector<vk::QueueFamilyProperties> queue_family_properties = gpu.get_queue_family_properties();
@@ -747,7 +747,7 @@ inline void Device<bindingType>::init(std::unordered_map<const char *, bool> con
 	{
 		const vk::QueueFamilyProperties &queue_family_property = gpu.get_queue_family_properties()[queue_family_index];
 
-		vk::Bool32 present_supported = gpu.get_handle().getSurfaceSupportKHR(queue_family_index, surface);
+		vk::Bool32 present_supported = surface ? gpu.get_handle().getSurfaceSupportKHR(queue_family_index, surface) : VK_FALSE;
 
 		for (uint32_t queue_index = 0U; queue_index < queue_family_property.queueCount; ++queue_index)
 		{

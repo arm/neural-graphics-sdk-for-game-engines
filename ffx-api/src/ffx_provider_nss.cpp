@@ -30,6 +30,7 @@
 #include "capture/neuralssuperresolution.h"
 #endif
 #include "backends.h"
+#include "ffx_optional_shader_stages.h"
 #include "validation.h"
 #include <ffx_api/ffx_nss.hpp>
 #ifdef FFX_BACKEND_VK
@@ -38,6 +39,7 @@
 #include <ffx_heap_tracker.hpp>
 #include <FidelityFX/host/ffx_nss.h>
 
+#include <memory>
 #include <new>
 #include <stdlib.h>
 #include <cstdint>
@@ -162,10 +164,23 @@ ffxReturnCode_t ffxProvider_Nss::CreateContext(ffxContext* context, ffxCreateCon
 
     if (auto desc = ffx::DynamicCast<ffxApiCreateContextDescNss>(header))
     {
+        const uint32_t flags = ConvertContextFlagsNss(desc->flags);
+        if (const char* reason = ffxValidateNssComputeStages(flags, NSS_ENABLE_COMPUTE_JOB_STAGES))
+        {
+            ffxProviderLogMessage(desc->fpMessage, FFX_API_MESSAGE_TYPE_ERROR, reason);
+            return FFX_API_RETURN_ERROR_PARAMETER;
+        }
+
         if (desc->fpMessage)
         {
 #ifdef FFX_BACKEND_VK
-            Validator{desc->fpMessage, header}.AcceptExtensions({FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, FFX_API_DESC_TYPE_OVERRIDE_VERSION});
+            Validator{desc->fpMessage, header}.AcceptExtensions({
+                FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK,
+                FFX_API_DESC_TYPE_OVERRIDE_VERSION,
+#ifdef FFX_UNIT_TEST
+                FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_TEST,
+#endif
+            });
 #endif  // FFX_BACKEND_VK
         }
         InternalNssContext* internal_context = alloc.construct<InternalNssContext>();
@@ -179,10 +194,19 @@ ffxReturnCode_t ffxProvider_Nss::CreateContext(ffxContext* context, ffxCreateCon
 #endif
         internal_context->header.provider = this;
 
+        bool nssCreated = false;
+        auto rollback   = [&](InternalNssContext* owned) {
+            if (nssCreated)
+            {
+                (void)ffxNssContextDestroy(&owned->context);
+            }
+            FreeInternalNssContext(owned, alloc);
+        };
+        std::unique_ptr<InternalNssContext, decltype(rollback)> owner(internal_context, rollback);
+
         const ffxReturnCode_t backendResult = MustCreateBackend(header, &internal_context->backendInterface, 1, trackedAlloc);
         if (backendResult != FFX_API_RETURN_OK)
         {
-            FreeInternalNssContext(internal_context, alloc);
             return backendResult;
         }
 
@@ -201,7 +225,7 @@ ffxReturnCode_t ffxProvider_Nss::CreateContext(ffxContext* context, ffxCreateCon
                 ? desc->qualityMode
                 : FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED;
         initializationParameters.qualityMode = ConvertEnum<FfxNssShaderQualityMode>(qualityMode);
-        initializationParameters.flags       = ConvertContextFlagsNss(desc->flags);
+        initializationParameters.flags       = flags;
         // Calling this casted function is undefined behaviour, but it's probably safe.
         initializationParameters.fpMessage = reinterpret_cast<FfxNssMessage>(desc->fpMessage);
 
@@ -212,9 +236,9 @@ ffxReturnCode_t ffxProvider_Nss::CreateContext(ffxContext* context, ffxCreateCon
         const FfxErrorCode createResult = ffxNssContextCreate(&internal_context->context, &initializationParameters);
         if (createResult != FFX_OK)
         {
-            FreeInternalNssContext(internal_context, alloc);
             return createResult == FFX_ERROR_INVALID_ARGUMENT ? FFX_API_RETURN_ERROR_PARAMETER : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
         }
+        nssCreated = true;
 
 #if FFX_CAPTURE_ENABLED
         // A successfully created provider context owns a capture controller when
@@ -223,13 +247,11 @@ ffxReturnCode_t ffxProvider_Nss::CreateContext(ffxContext* context, ffxCreateCon
             arm::capture::MakeCaptureController<CaptureController>(trackedAlloc, internal_context->backendInterface.device, desc->flags);
         if (!internal_context->controller)
         {
-            ffxNssContextDestroy(&internal_context->context);
-            FreeInternalNssContext(internal_context, alloc);
             return FFX_API_RETURN_ERROR_MEMORY;
         }
 #endif
 
-        *context = internal_context;
+        *context = owner.release();
         return FFX_API_RETURN_OK;
     }
     else
@@ -387,16 +409,21 @@ ffxReturnCode_t ffxProvider_Nss::Dispatch(ffxContext* context, const ffxDispatch
     VERIFY(header, FFX_API_RETURN_ERROR_PARAMETER);
 
     InternalNssContext* internal_context = reinterpret_cast<InternalNssContext*>(*context);
-    if (internal_context->fpMessage)
-    {
-        Validator{internal_context->fpMessage, header}.NoExtensions();
-    }
 
     switch (header->type)
     {
     case FFX_API_DISPATCH_DESC_TYPE_NSS:
     {
         auto desc = reinterpret_cast<const ffxApiDispatchDescNss*>(header);
+#if !NSS_ENABLE_DEBUG_VIEW
+        if ((desc->flags & FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0)
+        {
+            FfxNssDispatchDescription dispatchParameters = {};
+            dispatchParameters.flags                     = ConvertDispatchFlagsNss(desc->flags);
+            const FfxErrorCode result                    = ffxNssContextDispatch(&internal_context->context, &dispatchParameters);
+            return result == FFX_ERROR_INVALID_ARGUMENT ? FFX_API_RETURN_ERROR_PARAMETER : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        }
+#endif
 
 #if FFX_CAPTURE_ENABLED
         const bool captureActive = internal_context->controller->BeginDispatchCapture(*desc, internal_context->context);

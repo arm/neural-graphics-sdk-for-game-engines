@@ -268,6 +268,20 @@ ffxReturnCode_t NfruDiagnostics::LogRuntimeError(uint64_t        frameId,
     return returnCode;
 }
 
+void NfruDiagnostics::LogDebugViewIgnored(uint64_t frameId) noexcept
+{
+    if (debugViewWarningLogged_ || ffxLogIsSuppressed())
+    {
+        return;
+    }
+    debugViewWarningLogged_ = true;
+    PrintFrameMessage(frameId,
+                      FFX_MESSAGE_TYPE_WARNING,
+                      "event=debug_view_ignored reason_code=debug_view_disabled "
+                      "reason=\"FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW ignored because FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=OFF\" "
+                      "action=ignore_debug_view");
+}
+
 ffxReturnCode_t NfruDiagnostics::LogOpticalFlowError(uint64_t frameId, FfxNfruOfStage stage, FfxErrorCode errorCode, bool verbose) noexcept
 {
     const bool validationFailure = stage == FfxNfruOfStage::Validation;
@@ -344,7 +358,11 @@ void NfruDiagnostics::LogContextCreated(const ffxApiCreateContextDescFrameGenera
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE) ? "compute" : "fragment",
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE) ? "compute" : "fragment",
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE) ? "compute" : "fragment",
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE) ? "compute" : "fragment",
+#else
+                  "disabled",
+#endif
                   static_cast<unsigned>((info.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS) != 0),
                   info.fp16Supported ? "fp16" : "fp32",
                   info.fp16Supported ? "none" : "required_features_unsupported",
@@ -372,16 +390,16 @@ void NfruDiagnostics::LogFrameGenerationDisabledOnDestroy() const noexcept
     PrintMessage(FFX_MESSAGE_TYPE_INFO, "event=frame_generation_state state=disabled reason=context_destroy");
 }
 
-void NfruDiagnostics::LogFrameGenerationState(const ffxApiConfigureDescFrameGeneration& desc, bool enabled) const noexcept
+void NfruDiagnostics::LogFrameGenerationState(const ffxApiConfigureDescFrameGeneration& desc, bool enabled, uint32_t effectiveFlags) const noexcept
 {
     char message[NFRU_LOG_MESSAGE_CAPACITY];
     std::snprintf(message,
                   sizeof(message),
                   "event=frame_generation_state state=%s mode=%s reason=configure debug_view=%u debug_logging=%u async=%u",
                   enabled ? "enabled" : "disabled",
-                  (desc.flags & FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY) ? "manual" : "swapchain",
-                  static_cast<unsigned>((desc.flags & FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0),
-                  static_cast<unsigned>((desc.flags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0),
+                  (effectiveFlags & FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY) ? "manual" : "swapchain",
+                  static_cast<unsigned>((effectiveFlags & FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0),
+                  static_cast<unsigned>((effectiveFlags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0),
                   static_cast<unsigned>(desc.allowAsyncWorkloads));
     PrintFrameMessage(desc.frameID, FFX_MESSAGE_TYPE_INFO, message);
 }

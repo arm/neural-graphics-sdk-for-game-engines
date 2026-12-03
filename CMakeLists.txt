@@ -116,19 +116,24 @@ else()
     message(FATAL_ERROR "Unknown or unsupported platform")
 endif()
 
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_compile_definitions(_DEBUG)
-endif()
+add_compile_definitions("$<$<CONFIG:Debug>:_DEBUG>")
 
-set(FFX_DEBUG_DEFAULT OFF)
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(FFX_DEBUG_DEFAULT ON)
-endif()
+get_property(_ffx_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(_ffx_multi_config AND NOT DEFINED FFX_DEBUG)
+    # Do not cache an automatic value that would mask a later explicit override.
+    message(STATUS "FFX_DEBUG follows the build configuration (ON for Debug)")
+    add_compile_definitions("$<$<CONFIG:Debug>:FFX_DEBUG>")
+else()
+    set(FFX_DEBUG_DEFAULT OFF)
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(FFX_DEBUG_DEFAULT ON)
+    endif()
 
-option(FFX_DEBUG "Enable FidelityFX debug code paths guarded by #ifdef FFX_DEBUG" ${FFX_DEBUG_DEFAULT})
-if(FFX_DEBUG)
-    message(STATUS "FFX_DEBUG=ON (adding compile definition FFX_DEBUG)")
-    add_compile_definitions(FFX_DEBUG)
+    option(FFX_DEBUG "Enable FidelityFX debug code paths guarded by #ifdef FFX_DEBUG" ${FFX_DEBUG_DEFAULT})
+    if(FFX_DEBUG)
+        message(STATUS "FFX_DEBUG=ON (adding compile definition FFX_DEBUG)")
+        add_compile_definitions(FFX_DEBUG)
+    endif()
 endif()
 
 option(FFX_ENABLE_CPU_HEAP_TRACKING "Track CPU heap allocations owned by effect contexts" OFF)
@@ -166,8 +171,19 @@ set(FFX_NSS ON)
 set(FFX_FI ON)
 set(FFX_OF ON)
 
+include("${CMAKE_CURRENT_LIST_DIR}/sdk/cmake/optional_shader_stages.cmake")
+
 option(UNIT_TEST "Build unit tests." OFF)
 option(FFX_CAPTURE_ENABLED "Enable runtime capture integration" ON)
+option(FFX_ENABLE_SPDLOG "Enable the SDK's bundled local logging sink" ON)
+message(STATUS "NSS_ENABLE_DEBUG_VIEW=${NSS_ENABLE_DEBUG_VIEW}")
+message(STATUS "FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=${FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW}")
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/sdk/cmake/ffx_output_root.cmake")
+ffx_set_output_root("${CMAKE_HOME_DIRECTORY}")
+
+# Select ARM-enabled headers before any Vulkan imported targets are created.
+set(Vulkan_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sdk/include/vulkan-headers")
 
 if(UNIT_TEST)
     add_subdirectory(unit_test)
@@ -177,9 +193,12 @@ add_subdirectory(./ffx-api)
 
 option(FFX_BUILD_SAMPLES "Build the Sample code (samples/)" OFF)
 if(FFX_BUILD_SAMPLES)
+    enable_testing()
     add_subdirectory(samples)
 endif()
 
 # Build the NG-feature Vulkan layer (VkLayer_arm_NG) alongside the SDK.
-set(FFX_BUILD_NGLAYER ON)
-add_subdirectory(layer)
+option(FFX_BUILD_NGLAYER "Build the NG-feature Vulkan layer alongside the SDK." ON)
+if(FFX_BUILD_NGLAYER)
+    add_subdirectory(layer)
+endif()

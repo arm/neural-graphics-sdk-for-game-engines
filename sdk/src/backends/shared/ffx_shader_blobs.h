@@ -19,13 +19,14 @@
 // SOFTWARE.
 //
 /*
- * SPDX-FileCopyrightText: Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
  * SPDX-License-Identifier: MIT
  */
 
 #pragma once
 
 #include <FidelityFX/host/ffx_interface.h>
+#include "../../shared/ffx_shader_specialization.h"
 #include <stdint.h>
 
 #if defined(__cplusplus)
@@ -41,6 +42,12 @@ FfxErrorCode ffxGetPermutationBlobByIndex(FfxEffect         effectId,
                                           FfxShaderBlob*    outBlob,
                                           FfxShaderBlob*    outVertBlob      = nullptr,
                                           FfxDataGraphBlob* outDataGraphBlob = nullptr);
+
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+FfxShaderSpecialization
+ffxGetShaderSpecialization(FfxEffect effectId, uint32_t permutationOptions);
 
 // Check is Wave64 is requested on this permutation
 FfxErrorCode ffxIsWave64(FfxEffect effectId, uint32_t permutationOptions, bool& isWave64);

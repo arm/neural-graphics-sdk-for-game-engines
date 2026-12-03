@@ -15,6 +15,7 @@ Upstream examples, tests, benchmarks, documentation, CI configuration, and
 packaging files are intentionally excluded.
 
 The private `ffx_spdlog` target compiles this snapshot with the `spdlog`
-namespace renamed to `ffx_sdk_spdlog`. This build-time isolation permits the
-unmodified samples' spdlog revision to coexist in the same executable without
-altering any upstream source file.
+namespace renamed to `ffx_sdk_spdlog`. This build-time isolation allows hosts
+and samples (which share these headers in header-only mode with external `fmt`,
+or bring their own `spdlog` configuration) to coexist in the same executable
+without altering any upstream source file.

@@ -31,9 +31,34 @@
 #include <FidelityFX/host/ffx_types.h>
 #include <ffx_api/ffx_api.h>
 
+#include <cstddef>
+
 static constexpr const char* ffxLogComponentName()
 {
     return "API";
+}
+
+static bool IsExtensionChainValid(const ffxApiHeader* header)
+{
+    constexpr std::size_t maxChainLength = 64;
+    std::size_t           count          = 0;
+    bool                  versionSeen    = false;
+    for (const auto* it = header; it; it = it->pNext)
+    {
+        if (++count > maxChainLength)
+        {
+            return false;
+        }
+        if (it->type == FFX_API_DESC_TYPE_OVERRIDE_VERSION)
+        {
+            if (versionSeen)
+            {
+                return false;
+            }
+            versionSeen = true;
+        }
+    }
+    return true;
 }
 
 static uint64_t GetVersionOverride(const ffxApiHeader* header)
@@ -55,6 +80,14 @@ FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateCon
     VERIFY(context != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
 
     *context = nullptr;
+
+    VERIFY(IsExtensionChainValid(desc), FFX_API_RETURN_ERROR_PARAMETER);
+
+    const ffxReturnCode_t backendResult = ValidateBackendChain(desc, false);
+    if (backendResult != FFX_API_RETURN_OK)
+    {
+        return backendResult;
+    }
 
     const ffxProvider* provider = GetffxProvider(desc->type, GetVersionOverride(desc), GetDevice(desc));
     VERIFY(provider != nullptr, FFX_API_RETURN_NO_PROVIDER);
@@ -78,12 +111,19 @@ FFX_API_ENTRY ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigu
     VERIFY(context != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
     VERIFY(*context != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
 
+    if (!IsExtensionChainValid(desc))
+    {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
+
     return GetAssociatedProvider(context)->Configure(context, desc);
 }
 
 FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* header)
 {
     VERIFY(header != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+
+    VERIFY(IsExtensionChainValid(header), FFX_API_RETURN_ERROR_PARAMETER);
 
     if (context == nullptr)
     {
@@ -124,6 +164,11 @@ FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatch
     VERIFY(desc != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
     VERIFY(context != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
     VERIFY(*context != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+
+    if (!IsExtensionChainValid(desc))
+    {
+        return FFX_API_RETURN_ERROR_PARAMETER;
+    }
 
     return GetAssociatedProvider(context)->Dispatch(context, desc);
 }

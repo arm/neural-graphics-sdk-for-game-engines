@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
+include_guard(DIRECTORY)
+
+option(NSS_ENABLE_COMPUTE_JOB_STAGES "Build optional NSS compute shader stages" OFF)
+option(FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES "Build optional Frame Interpolation compute shader stages" OFF)
+option(OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES "Build optional Optical Flow compute shader stages" OFF)
+option(NSS_ENABLE_DEBUG_VIEW "Compile the NSS debug view shaders into this build" ON)
+option(FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW "Compile the frame-interpolation debug view shaders into this build" ON)
+
+set(FFX_NSS_SHADER_STAGE_DEFINITIONS
+    NSS_ENABLE_COMPUTE_JOB_STAGES=$<BOOL:${NSS_ENABLE_COMPUTE_JOB_STAGES}>
+    NSS_ENABLE_DEBUG_VIEW=$<BOOL:${NSS_ENABLE_DEBUG_VIEW}>)
+set(FFX_FI_SHADER_STAGE_DEFINITIONS
+    FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=$<BOOL:${FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES}>
+    FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=$<BOOL:${FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW}>)
+set(FFX_OF_SHADER_STAGE_DEFINITIONS
+    OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=$<BOOL:${OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES}>)

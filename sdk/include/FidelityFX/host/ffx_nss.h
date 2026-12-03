@@ -121,6 +121,8 @@ typedef enum FfxNssShaderQualityMode
 
 /// An enumeration of bit flags used when creating a
 /// <c><i>FfxNssContext</i></c>. See <c><i>FfxNssContextDescription</i></c>.
+/// Either compute flag requires NSS_ENABLE_COMPUTE_JOB_STAGES=ON. Context creation
+/// returns FFX_ERROR_INVALID_ARGUMENT if a requested compute stage was not built.
 ///
 /// @ingroup ffxNss
 typedef enum FfxNssInitializationFlagBits
@@ -180,8 +182,9 @@ typedef struct FfxNssContextDescription
 typedef enum FfxNssDispatchFlags
 {
     FFX_NSS_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING = (1 << 0),  ///< Enables verbose dispatch diagnostics; required validation remains active when unset.
-    FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW =
-        (1 << 1),  ///< A bit indicating that the debug view pass should run, writing intermediate resources into the debugViews resource.
+    /// Write intermediate results to debugViews. Requires NSS_ENABLE_DEBUG_VIEW=ON;
+    /// dispatch returns FFX_ERROR_INVALID_ARGUMENT if debug view was not built.
+    FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW = (1 << 1),
 } FfxNssDispatchFlags;
 
 /// A structure encapsulating the parameters for dispatching the various passes

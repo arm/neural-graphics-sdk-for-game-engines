@@ -16,6 +16,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "platform.h"
 
 #include <algorithm>
@@ -127,7 +132,7 @@ ExitCode Platform::initialize(const std::vector<Plugin *> &plugins_)
 			return ExitCode::Help;
 		}
 		auto optionIt = option_map.find(argumentDeque[0].substr(2));
-		if (commandIt == command_map.end())
+		if (optionIt == option_map.end())
 		{
 			LOGE("Option \"{}\" is unknown!", argumentDeque[0]);
 			return ExitCode::Help;
@@ -154,6 +159,21 @@ ExitCode Platform::initialize(const std::vector<Plugin *> &plugins_)
 	if (!app_requested())
 	{
 		return ExitCode::NoSample;
+	}
+
+	if (window_properties.mode == Window::Mode::Offscreen)
+	{
+		if (window_properties.extent.width == 0 || window_properties.extent.height == 0)
+		{
+			LOGE("Offscreen width and height must be greater than zero");
+			return ExitCode::Help;
+		}
+		window_properties.resizable = false;
+	}
+	else
+	{
+		window_properties.extent.width  = std::max(window_properties.extent.width, MIN_WINDOW_WIDTH);
+		window_properties.extent.height = std::max(window_properties.extent.height, MIN_WINDOW_HEIGHT);
 	}
 
 	create_window(window_properties);
@@ -529,9 +549,14 @@ void Platform::input_event(const InputEvent &input_event)
 
 void Platform::resize(uint32_t width, uint32_t height)
 {
-	auto extent = Window::Extent{std::max<uint32_t>(width, MIN_WINDOW_WIDTH), std::max<uint32_t>(height, MIN_WINDOW_HEIGHT)};
 	if ((window) && (width > 0) && (height > 0))
 	{
+		auto extent = Window::Extent{width, height};
+		if (window->get_window_mode() != Window::Mode::Offscreen)
+		{
+			extent.width  = std::max(extent.width, MIN_WINDOW_WIDTH);
+			extent.height = std::max(extent.height, MIN_WINDOW_HEIGHT);
+		}
 		auto actual_extent = window->resize(extent);
 
 		if (active_app)

@@ -34,6 +34,7 @@
 #include <FidelityFX/host/backends/vk/vk_wrapper.h>
 
 #include "ffx_logging.h"
+#include "ffx_surface_format_utils.h"
 
 #define ENABLE_EXR_EXPORT
 #ifdef ENABLE_EXR_EXPORT
@@ -41,6 +42,13 @@
 #endif
 #include <vector>
 #include <mutex>
+#include <cstring>
+#include <limits>
+#include <cmath>
+#include <array>
+
+#define FFX_CPU
+#include <FidelityFX/gpu/ffx_core.h>
 
 static constexpr const char* ffxLogComponentName()
 {
@@ -3578,6 +3586,16 @@ VkImageMemoryBarrier FrameInterpolationSwapChainVK::copyUiResource(VkCommandBuff
 
 static void convertAndExportRGBImageToExr(const char* filename, const uint32_t width, const uint32_t height, const float* rgbData)
 {
+    constexpr size_t rgbaChannelCount = 4;
+    const uint64_t   pixelCount64     = static_cast<uint64_t>(width) * height;
+    if (rgbData == nullptr || pixelCount64 == 0 || width > static_cast<uint32_t>((std::numeric_limits<int>::max)()) ||
+        height > static_cast<uint32_t>((std::numeric_limits<int>::max)()) ||
+        pixelCount64 > (std::numeric_limits<size_t>::max)() / rgbaChannelCount / sizeof(float))
+    {
+        ffxLogError(FFX_ERROR_INVALID_SIZE, "Invalid swapchain EXR image dimensions or data");
+        return;
+    }
+    const size_t pixelCount = static_cast<size_t>(pixelCount64);
 #ifdef ENABLE_EXR_EXPORT
     EXRHeader header;
     InitEXRHeader(&header);
@@ -3587,39 +3605,37 @@ static void convertAndExportRGBImageToExr(const char* filename, const uint32_t w
     image.num_channels = 3;
 
     std::vector<float> images[3];
-    images[0].resize(width * height);
-    images[1].resize(width * height);
-    images[2].resize(width * height);
+    images[0].resize(pixelCount);
+    images[1].resize(pixelCount);
+    images[2].resize(pixelCount);
 
     // Split RGBRGBRGB... into R, G and B layer
-    for (uint32_t i = 0; i < width * height; i++)
+    for (size_t i = 0; i < pixelCount; ++i)
     {
-        images[0][i] = rgbData[4 * i + 0];
-        images[1][i] = rgbData[4 * i + 1];
-        images[2][i] = rgbData[4 * i + 2];
+        images[0][i] = rgbData[rgbaChannelCount * i + 0];
+        images[1][i] = rgbData[rgbaChannelCount * i + 1];
+        images[2][i] = rgbData[rgbaChannelCount * i + 2];
     }
 
-    float* image_ptr[3];
-    image_ptr[0] = &(images[2].at(0));  // B
-    image_ptr[1] = &(images[1].at(0));  // G
-    image_ptr[2] = &(images[0].at(0));  // R
+    float* image_ptr[3] = {images[2].data(), images[1].data(), images[0].data()};
 
-    image.images = (unsigned char**)image_ptr;
-    image.width  = width;
-    image.height = height;
+    // TinyEXR borrows the channel pointers and metadata for the synchronous save.
+    image.images = reinterpret_cast<unsigned char**>(image_ptr);
+    image.width  = static_cast<int>(width);
+    image.height = static_cast<int>(height);
 
+    EXRChannelInfo channels[3]{};
+    int            pixelTypes[3];
+    int            requestedPixelTypes[3];
     header.num_channels = 3;
-    header.channels     = (EXRChannelInfo*)malloc(sizeof(EXRChannelInfo) * header.num_channels);
+    header.channels     = channels;
     // Must be (A)BGR order, since most of EXR viewers expect this channel order.
-    strncpy(header.channels[0].name, "B", 255);
-    header.channels[0].name[strlen("B")] = '\0';
-    strncpy(header.channels[1].name, "G", 255);
-    header.channels[1].name[strlen("G")] = '\0';
-    strncpy(header.channels[2].name, "R", 255);
-    header.channels[2].name[strlen("R")] = '\0';
+    header.channels[0].name[0] = 'B';
+    header.channels[1].name[0] = 'G';
+    header.channels[2].name[0] = 'R';
 
-    header.pixel_types           = (int*)malloc(sizeof(int) * header.num_channels);
-    header.requested_pixel_types = (int*)malloc(sizeof(int) * header.num_channels);
+    header.pixel_types           = pixelTypes;
+    header.requested_pixel_types = requestedPixelTypes;
     for (int i = 0; i < header.num_channels; i++)
     {
         header.pixel_types[i]           = TINYEXR_PIXELTYPE_FLOAT;
@@ -3630,21 +3646,22 @@ static void convertAndExportRGBImageToExr(const char* filename, const uint32_t w
     int         ret = SaveEXRImageToFile(&image, &header, filename, &err);
     if (ret != TINYEXR_SUCCESS)
     {
-        fprintf(stderr, "Save EXR err: %s\n", err);
-        FreeEXRErrorMessage(err);  // free's buffer for an error message
+        ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, err ? err : "Failed to save swapchain EXR frame dump");
     }
-
-    free(header.channels);
-    free(header.pixel_types);
-    free(header.requested_pixel_types);
+    if (err)
+        FreeEXRErrorMessage(err);
 #else
     // Fallback: save as raw binary
     FILE* file = fopen(filename, "wb");
-    if (file)
+    if (!file)
     {
-        fwrite(rgbData, sizeof(float), width * height * 4, file);
-        fclose(file);
+        ffxLogError(FFX_ERROR_INVALID_PATH, "Failed to open swapchain raw frame dump");
+        return;
     }
+    const size_t written = fwrite(rgbData, sizeof(float), pixelCount * rgbaChannelCount, file);
+    const int closed = fclose(file);
+    if (written != pixelCount * rgbaChannelCount || closed != 0)
+        ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "Failed to write swapchain raw frame dump");
 #endif
 }
 
@@ -3871,11 +3888,46 @@ static void processAsyncDumpOperations(VkDevice device, uint64_t currentFrameCou
         if (result == VK_SUCCESS)
         {
             // Operation completed, process the image data
-            void* data;
-            VulkanWrapper().vkMapMemory(device, it->stagingBufferMemory, 0, it->imageSize, 0, &data);
+            void*          data      = nullptr;
+            const VkResult mapResult = VulkanWrapper().vkMapMemory(device, it->stagingBufferMemory, 0, it->imageSize, 0, &data);
 
             // Process image data based on format and save to file
-            if (it->resourceDesc.format == FFX_SURFACE_FORMAT_B8G8R8A8_UNORM || it->resourceDesc.format == FFX_SURFACE_FORMAT_R8G8B8A8_UNORM)
+            if (mapResult != VK_SUCCESS)
+            {
+                ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "Failed to map swapchain frame dump memory");
+            }
+            else if (it->resourceDesc.format == FFX_SURFACE_FORMAT_R10G10B10A2_UNORM || it->resourceDesc.format == FFX_SURFACE_FORMAT_B10G10R10A2_UNORM)
+            {
+                constexpr size_t        rgbaChannelCount = 4;
+                const uint64_t          pixelCount64     = static_cast<uint64_t>(it->width) * it->height;
+                std::array<uint32_t, 4> channelOrder;
+                if (pixelCount64 == 0 || pixelCount64 > (std::numeric_limits<size_t>::max)() / rgbaChannelCount / sizeof(float) ||
+                    pixelCount64 > it->imageSize / sizeof(uint32_t))
+                {
+                    ffxLogError(FFX_ERROR_INVALID_SIZE, "Invalid packed 10-bit swapchain frame dump size");
+                }
+                else if (!ffx::internal::tryGetPacked10RgbaChannelOrder(it->resourceDesc.format, channelOrder))
+                {
+                    ffxLogError(FFX_ERROR_INVALID_ENUM, "Unsupported packed 10-bit swapchain frame dump channel order");
+                }
+                else
+                {
+                    const size_t       pixelCount = static_cast<size_t>(pixelCount64);
+                    const auto*        bytes      = static_cast<const uint8_t*>(data);
+                    std::vector<float> floatData(pixelCount * rgbaChannelCount);
+                    for (size_t i = 0; i < pixelCount; ++i)
+                    {
+                        uint32_t pixel;
+                        std::memcpy(&pixel, bytes + i * sizeof(pixel), sizeof(pixel));
+                        FfxFloat32x4 components;
+                        ffxUnpackUnorm3x10_1x2(pixel, components);
+                        for (size_t channel = 0; channel < channelOrder.size(); ++channel)
+                            floatData[i * rgbaChannelCount + channel] = components[channelOrder[channel]];
+                    }
+                    convertAndExportRGBImageToExr(it->filename.c_str(), it->width, it->height, floatData.data());
+                }
+            }
+            else if (it->resourceDesc.format == FFX_SURFACE_FORMAT_B8G8R8A8_UNORM || it->resourceDesc.format == FFX_SURFACE_FORMAT_R8G8B8A8_UNORM)
             {
                 // Convert uint8 data to float
                 uint8_t*           uint8Data = static_cast<uint8_t*>(data);
@@ -3922,7 +3974,8 @@ static void processAsyncDumpOperations(VkDevice device, uint64_t currentFrameCou
                 convertAndExportRGBImageToExr(it->filename.c_str(), it->width, it->height, static_cast<float*>(data));
             }
 
-            VulkanWrapper().vkUnmapMemory(device, it->stagingBufferMemory);
+            if (mapResult == VK_SUCCESS)
+                VulkanWrapper().vkUnmapMemory(device, it->stagingBufferMemory);
 
             // Cleanup resources
             VulkanWrapper().vkDestroyFence(device, it->completionFence, nullptr);

@@ -329,6 +329,7 @@ namespace
         context.queueFamilyIndex    = 0;
         context.commandPool         = VK_NULL_HANDLE;
         context.memoryProperties    = {};
+        context.enabledFeatures     = {};
         context.getInstanceProcAddr = nullptr;
         context.getDeviceProcAddr   = nullptr;
     }
@@ -582,7 +583,7 @@ namespace unit_test::vk
         }
 
         std::vector<const char*> enabledDeviceExtensions;
-        enabledDeviceExtensions.reserve(8);
+        enabledDeviceExtensions.reserve(9);
         AddExtensionIfAvailable(availableDeviceExtensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME, enabledDeviceExtensions);
         AddExtensionIfAvailable(availableDeviceExtensions, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, enabledDeviceExtensions);
         AddExtensionIfAvailable(availableDeviceExtensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME, enabledDeviceExtensions);
@@ -590,6 +591,7 @@ namespace unit_test::vk
         AddExtensionIfAvailable(availableDeviceExtensions, VK_ARM_TENSORS_EXTENSION_NAME, enabledDeviceExtensions);
         AddExtensionIfAvailable(availableDeviceExtensions, VK_ARM_DATA_GRAPH_EXTENSION_NAME, enabledDeviceExtensions);
         AddExtensionIfAvailable(availableDeviceExtensions, VK_ARM_DATA_GRAPH_OPTICAL_FLOW_EXTENSION_NAME, enabledDeviceExtensions);
+        AddExtensionIfAvailable(availableDeviceExtensions, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME, enabledDeviceExtensions);
 
         const bool tensorExtensionEnabled    = std::any_of(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [](const char* extensionName) {
             return std::strcmp(extensionName, VK_ARM_TENSORS_EXTENSION_NAME) == 0;
@@ -600,6 +602,10 @@ namespace unit_test::vk
         const bool dataGraphOpticalFlowExtensionEnabled =
             std::any_of(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [](const char* extensionName) {
                 return std::strcmp(extensionName, VK_ARM_DATA_GRAPH_OPTICAL_FLOW_EXTENSION_NAME) == 0;
+            });
+        const bool shaderReplicatedCompositesExtensionEnabled =
+            std::any_of(enabledDeviceExtensions.begin(), enabledDeviceExtensions.end(), [](const char* extensionName) {
+                return std::strcmp(extensionName, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME) == 0;
             });
 
         VkPhysicalDeviceFeatures2 supportedFeatures{};
@@ -623,6 +629,9 @@ namespace unit_test::vk
         VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM supportedDataGraphOpticalFlowFeatures{};
         supportedDataGraphOpticalFlowFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_OPTICAL_FLOW_FEATURES_ARM;
 
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT supportedShaderReplicatedCompositesFeatures{};
+        supportedShaderReplicatedCompositesFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+
         void** supportedFeatureChainTail = reinterpret_cast<void**>(&supportedFeatures.pNext);
         auto   appendSupportedFeature    = [&supportedFeatureChainTail](auto* featureStruct) {
             *supportedFeatureChainTail = featureStruct;
@@ -642,6 +651,10 @@ namespace unit_test::vk
         if (dataGraphOpticalFlowExtensionEnabled)
         {
             appendSupportedFeature(&supportedDataGraphOpticalFlowFeatures);
+        }
+        if (shaderReplicatedCompositesExtensionEnabled)
+        {
+            appendSupportedFeature(&supportedShaderReplicatedCompositesFeatures);
         }
         *supportedFeatureChainTail = nullptr;
 
@@ -668,6 +681,9 @@ namespace unit_test::vk
         VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM enabledDataGraphOpticalFlowFeatures{};
         enabledDataGraphOpticalFlowFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_OPTICAL_FLOW_FEATURES_ARM;
 
+        VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT enabledShaderReplicatedCompositesFeatures{};
+        enabledShaderReplicatedCompositesFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+
         void** enabledFeatureChainTail = reinterpret_cast<void**>(&enabledFeatures.pNext);
         auto   appendEnabledFeature    = [&enabledFeatureChainTail](auto* featureStruct) {
             *enabledFeatureChainTail = featureStruct;
@@ -688,30 +704,70 @@ namespace unit_test::vk
         {
             appendEnabledFeature(&enabledDataGraphOpticalFlowFeatures);
         }
+        if (shaderReplicatedCompositesExtensionEnabled)
+        {
+            appendEnabledFeature(&enabledShaderReplicatedCompositesFeatures);
+        }
         *enabledFeatureChainTail = nullptr;
 
         enabledVulkan11Features.storageBuffer16BitAccess           = supportedVulkan11Features.storageBuffer16BitAccess;
         enabledVulkan11Features.uniformAndStorageBuffer16BitAccess = supportedVulkan11Features.uniformAndStorageBuffer16BitAccess;
+        enabledVulkan12Features.storageBuffer8BitAccess            = supportedVulkan12Features.storageBuffer8BitAccess;
         enabledVulkan12Features.shaderInt8                         = supportedVulkan12Features.shaderInt8;
         enabledVulkan12Features.shaderFloat16                      = supportedVulkan12Features.shaderFloat16;
+        enabledVulkan12Features.vulkanMemoryModel                  = supportedVulkan12Features.vulkanMemoryModel;
+        enabledVulkan12Features.vulkanMemoryModelDeviceScope       = supportedVulkan12Features.vulkanMemoryModelDeviceScope;
+        enabledFeatures.features.shaderInt16                       = supportedFeatures.features.shaderInt16;
         enabledFeatures.features.fragmentStoresAndAtomics          = supportedFeatures.features.fragmentStoresAndAtomics;
         enabledFeatures.features.shaderStorageImageExtendedFormats = supportedFeatures.features.shaderStorageImageExtendedFormats;
         enabledVulkan13Features.synchronization2                   = supportedVulkan13Features.synchronization2;
         enabledVulkan13Features.dynamicRendering                   = supportedVulkan13Features.dynamicRendering;
 
+        VkShaderStageFlags shaderTensorSupportedStages = 0;
         if (tensorExtensionEnabled)
         {
             enabledTensorFeatures.shaderTensorAccess = supportedTensorFeatures.shaderTensorAccess;
             enabledTensorFeatures.tensors            = supportedTensorFeatures.tensors;
+
+            VkPhysicalDeviceTensorPropertiesARM tensorProperties{};
+            tensorProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_PROPERTIES_ARM;
+
+            VkPhysicalDeviceProperties2 deviceProperties2{};
+            deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            deviceProperties2.pNext = &tensorProperties;
+            vkGetPhysicalDeviceProperties2(context.physicalDevice, &deviceProperties2);
+            shaderTensorSupportedStages = tensorProperties.shaderTensorSupportedStages;
         }
         if (dataGraphExtensionEnabled)
         {
-            enabledDataGraphFeatures.dataGraph = supportedDataGraphFeatures.dataGraph;
+            enabledDataGraphFeatures.dataGraph             = supportedDataGraphFeatures.dataGraph;
+            enabledDataGraphFeatures.dataGraphShaderModule = supportedDataGraphFeatures.dataGraphShaderModule;
         }
         if (dataGraphOpticalFlowExtensionEnabled)
         {
             enabledDataGraphOpticalFlowFeatures.dataGraphOpticalFlow = supportedDataGraphOpticalFlowFeatures.dataGraphOpticalFlow;
         }
+        if (shaderReplicatedCompositesExtensionEnabled)
+        {
+            enabledShaderReplicatedCompositesFeatures.shaderReplicatedComposites = supportedShaderReplicatedCompositesFeatures.shaderReplicatedComposites;
+        }
+
+        context.enabledFeatures.shaderInt16                       = enabledFeatures.features.shaderInt16 == VK_TRUE;
+        context.enabledFeatures.fragmentStoresAndAtomics          = enabledFeatures.features.fragmentStoresAndAtomics == VK_TRUE;
+        context.enabledFeatures.shaderStorageImageExtendedFormats = enabledFeatures.features.shaderStorageImageExtendedFormats == VK_TRUE;
+        context.enabledFeatures.storageBuffer8BitAccess           = enabledVulkan12Features.storageBuffer8BitAccess == VK_TRUE;
+        context.enabledFeatures.shaderInt8                        = enabledVulkan12Features.shaderInt8 == VK_TRUE;
+        context.enabledFeatures.fp16Supported                     = enabledVulkan12Features.shaderFloat16 == VK_TRUE &&
+                                                enabledVulkan11Features.storageBuffer16BitAccess == VK_TRUE &&
+                                                enabledVulkan11Features.uniformAndStorageBuffer16BitAccess == VK_TRUE;
+        context.enabledFeatures.synchronization2            = enabledVulkan13Features.synchronization2 == VK_TRUE;
+        context.enabledFeatures.tensors                     = enabledTensorFeatures.tensors == VK_TRUE;
+        context.enabledFeatures.shaderTensorAccess          = enabledTensorFeatures.shaderTensorAccess == VK_TRUE;
+        context.enabledFeatures.computeStageSupportsTensor  = (shaderTensorSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        context.enabledFeatures.fragmentStageSupportsTensor = (shaderTensorSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0;
+        context.enabledFeatures.dataGraph                   = enabledDataGraphFeatures.dataGraph == VK_TRUE;
+        context.enabledFeatures.dataGraphShaderModule       = enabledDataGraphFeatures.dataGraphShaderModule == VK_TRUE;
+        context.enabledFeatures.dataGraphOpticalFlow        = enabledDataGraphOpticalFlowFeatures.dataGraphOpticalFlow == VK_TRUE;
 
         deviceCreateInfo.enabledExtensionCount   = static_cast<uint32_t>(enabledDeviceExtensions.size());
         deviceCreateInfo.ppEnabledExtensionNames = enabledDeviceExtensions.empty() ? nullptr : enabledDeviceExtensions.data();
@@ -769,8 +825,58 @@ namespace unit_test::vk
             vkDestroyInstance(context.instance, nullptr);
             context.instance = VK_NULL_HANDLE;
         }
-        context.physicalDevice = VK_NULL_HANDLE;
-        context.queue          = VK_NULL_HANDLE;
+        context.physicalDevice  = VK_NULL_HANDLE;
+        context.queue           = VK_NULL_HANDLE;
+        context.enabledFeatures = {};
+    }
+
+    bool SupportsR11G11B10StorageImage(const VulkanContext& context)
+    {
+        if (context.physicalDevice == VK_NULL_HANDLE || !context.enabledFeatures.shaderStorageImageExtendedFormats)
+        {
+            return false;
+        }
+
+        VkFormatProperties r11g11b10Properties{};
+        vkGetPhysicalDeviceFormatProperties(context.physicalDevice, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &r11g11b10Properties);
+        return (r11g11b10Properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    }
+
+    bool CheckCommonNeuralShaderCapabilities(const VulkanContext& context,
+                                             const bool           firstStageUsesCompute,
+                                             const bool           secondStageUsesCompute,
+                                             std::string&         unavailableReason)
+    {
+        const auto& features = context.enabledFeatures;
+        if (!features.dataGraphShaderModule)
+        {
+            unavailableReason = "dataGraphShaderModule is unavailable on the selected Vulkan device";
+            return false;
+        }
+        if (!features.synchronization2)
+        {
+            unavailableReason = "synchronization2 is unavailable on the selected Vulkan device";
+            return false;
+        }
+        if (!features.shaderInt8)
+        {
+            unavailableReason = "shaderInt8 is unavailable on the selected Vulkan device";
+            return false;
+        }
+
+        const bool firstStageNativeTensor  = firstStageUsesCompute ? features.computeStageSupportsTensor : features.fragmentStageSupportsTensor;
+        const bool secondStageNativeTensor = secondStageUsesCompute ? features.computeStageSupportsTensor : features.fragmentStageSupportsTensor;
+        if ((firstStageNativeTensor || secondStageNativeTensor) && !features.shaderTensorAccess)
+        {
+            unavailableReason = "shaderTensorAccess is unavailable on the selected Vulkan device";
+            return false;
+        }
+        if ((!firstStageNativeTensor || !secondStageNativeTensor) && !features.storageBuffer8BitAccess)
+        {
+            unavailableReason = "storageBuffer8BitAccess is unavailable on the selected Vulkan device";
+            return false;
+        }
+        return true;
     }
 
     bool BeginCommandBuffer(VulkanContext& context, VkCommandBuffer& commandBuffer, std::string* errorMessage)
@@ -1366,6 +1472,12 @@ namespace unit_test::vk
         return backendDesc;
     }
 
+    VkImageUsageFlags GetOutputImageUsageFlags(const bool usesCompute)
+    {
+        return (usesCompute ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+
     FfxApiResource MakeApiImageResource(const Image& image, const uint32_t additionalUsage, const uint32_t state)
     {
         FfxApiResource resource{};
@@ -1373,6 +1485,29 @@ namespace unit_test::vk
         resource.description = ffxApiGetImageResourceDescriptionVK(image.image, image.createInfo, additionalUsage);
         resource.state       = state;
         return resource;
+    }
+
+    FfxApiResource PrepareApiInputImageResource(VkCommandBuffer commandBuffer, Image& image)
+    {
+        if (image.image != VK_NULL_HANDLE && image.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        {
+            TransitionImage(commandBuffer, image.image, GetImageAspectMask(image.createInfo.format), image.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        return MakeApiImageResource(image, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    }
+
+    FfxApiResource PrepareApiOutputImageResource(VkCommandBuffer commandBuffer, Image& image, const bool usesCompute)
+    {
+        const VkImageLayout layout = usesCompute ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const uint32_t      usage  = usesCompute ? FFX_API_RESOURCE_USAGE_UAV : FFX_API_RESOURCE_USAGE_RENDERTARGET;
+        const uint32_t      state  = usesCompute ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        if (image.image != VK_NULL_HANDLE && image.layout != layout)
+        {
+            TransitionImage(commandBuffer, image.image, GetImageAspectMask(image.createInfo.format), image.layout, layout);
+            image.layout = layout;
+        }
+        return MakeApiImageResource(image, usage, state);
     }
 
     FfxResource MakeFfxImageResource(const Image& image, const FfxResourceUsage additionalUsage, const FfxResourceStates state, const char* name)

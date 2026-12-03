@@ -51,10 +51,34 @@ Follow this order so that a later stage does not hide an earlier input error:
 2. Inspect individual frames as well as playback. A single invalid generated frame can be difficult to notice at presentation rate.
 3. Confirm pipeline placement and make sure the artifact is not already present in the input colour.
 4. Validate raw colour, depth, motion vectors, jitter, camera parameters, formats, dimensions, and context flags.
-5. Enable the component debug view and inspect temporal alignment.
+5. Enable the component debug view and inspect temporal alignment. If it was
+   omitted, rebuild with the [corresponding debug-view option](user_guide.md#optional-shader-stages)
+   enabled or skip the tile-specific checks.
 6. Inspect model inputs and outputs only after the raw input contract passes.
 
 Do not compensate for an invalid input by tuning model or dynamic-mask thresholds. That can hide the original integration error and make behavior content-dependent.
+
+For read-only capture checks, use the [dataset validator](../tools/dataset_validator/README.md).
+Zero per-frame jitter offsets describe an unjittered capture even if
+`Samples.Sequence` still names a generator such as `TiledHalton`. Depth
+convention verification compares independent projection/motion evidence with
+the sequence's `ReverseZ` declaration: a demonstrated mismatch is an error,
+while insufficient evidence is explicitly inconclusive, not proof of validity.
+Do not infer the convention from a depth histogram alone.
+
+The [replay runner](../tools/dataset_replay/README.md) defaults to all source
+frames with four jitter sign directions. Request other sweep axes explicitly;
+the runner does not add the default jitter sweep to those axes. `ReverseZ`
+(effective SDK depth-inverted state) and `FlipDepth` (`1.0 - depth` pixel
+transform on upload) are independent overrides under the validator's
+projection/depth recommendations.
+Generated replay configs replace, rather than merge, a dataset-root config.
+The runner warns when the root config is bypassed; request any intended
+Exposure/Tonemap settings explicitly so the comparison's configuration is clear.
+Automatic video tonemapping follows the corresponding source frame's Exposure
+when metadata exposure varies. An explicit CLI or variant Exposure override
+remains fixed; already-tonemapped NFRU frames are not exposed a second time.
+The video manifest records any per-frame display exposures.
 
 ## Integration Check
 
@@ -299,6 +323,14 @@ The NFRU debug view exposes motion-vector-warped and optical-flow-warped candida
 **Failure signature:** foreground edges or the background remain offset between candidates.
 
 For motion-vector candidates, check direction, scale, and frame pairing. For optical-flow candidates, also confirm that optical flow was computed from the same colour frames supplied to interpolation.
+
+The [dataset validator](../tools/dataset_validator/README.md#optical-flow-pairing-warning)
+can flag captured OF when the older TP1/TM3 colour pair has higher RGB warp
+PSNR than the intended TP1/TM1 pair. For SDK midpoint `0005`, these pairs are
+`0006/0002` and `0006/0004`. This is warning-only, with no confidence-gap
+threshold; it is not proof that a Vulkan barrier caused stale input. Inspect
+the recorded frame references and synchronization without rescaling or
+relabelling the source OF to hide the difference.
 
 ### Incorrect Disocclusion Regions
 

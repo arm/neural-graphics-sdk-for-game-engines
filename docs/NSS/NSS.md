@@ -83,7 +83,7 @@ The table below summarizes each pass size, what it does, and when it is used.
 | `DataGraph` | Padded `dataGraphSize`; width and height are rounded up to `FFX_NSS_RESOURCE_ALIGNMENT` (8) pixels, and the KPN tensor is `dataGraphSize / 4`. | Executes the neural network graph (HQ or Mid/Low variant) on the padded input tensor to produce KPN coefficients and temporal feedback tensor. | Always runs. Graph variant is selected by quality mode; see [Quality Presets](#quality-presets) for the per-mode VGF mapping. |
 | `GenerateOffsetLut` | `offsetLutSize = (groupsPerTile * Hr_x, Hr_y)`, where `(Hr_x, Hr_y)` are reduced output/input numerators and `groupsPerTile = 3` (**Quality**) or `1` (**Balanced/Performance**). | Generates ratio-specific packed offset LUT for non-2x scaling used by postprocess. | Runs only for non-2x upscaling ratios; skipped for exact 2x. Compute path. |
 | `Postprocess` | `upscaleSize` (output resolution). | Applies KPN filtering, temporal resolve, and writes final upscaled output (and optional managed history). | Always runs. Fragment by default; compute when `FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE` is enabled. |
-| `DebugView` | `upscaleSize` (same size as `Postprocess`). | Produces debug visualization tiles for internal NSS signals/resources. | Runs only when `FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW` is set. Uses the same backend choice as postprocess. |
+| `DebugView` | `upscaleSize` (same size as `Postprocess`). | Produces debug visualization tiles for internal NSS signals/resources. | Requires `NSS_ENABLE_DEBUG_VIEW=ON` and `FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW`. Uses the same stage as postprocess. |
 
 ### Quality Presets
 NSS API provides a number of shader quality presets, that can be used to select a more efficient version of the technique that applies some reasonable quality/performance tradeoffs:
@@ -191,7 +191,10 @@ When doing the integration of the Arm NSS shaders there are some defines you nee
 - **FFX_GPU**. Needs to be defined globally when including the shader headers.
 - **FFX_GLSL**. Needs to be defined globally when including the shader headers. The logic will fallback to use the **GLSL** specific syntax (i.e types, resource declaration ...).
 
-The following table shows the list of the different shader mutators that can be used. All of them must be defined with a valid value. Which shader variant to use is guided internally by **getPipelinePermutationFlags(...)** based on things like user's flags and shader quality.
+The following table shows the shader mutators. Define them with valid values,
+except for the specialization constants described below. Shader selection is
+guided internally by **getPipelinePermutationFlags(...)** based on user flags
+and shader quality.
 | Define | Type | Description |
 | -------- | -----|  ------- |
 | REVERSE_Z | Bool | Whether the depth is reversed. |
@@ -199,11 +202,19 @@ The following table shows the list of the different shader mutators that can be 
 | MANAGE_HISTORY | Bool | Whether to manage history textures by the SDK internally. |
 | USE_EXPOSURE_TEXTURE | Bool | When `1`, the pre/post-process shaders read `.x` from texel `(0, 0)` at mip level `0` of the user-provided exposure texture instead of the scalar value in the constant buffer. Selected internally when `FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE` is set. |
 | NSS_JITTER_MOTION_VECTORS | Bool | Cancel camera jitter from input motion vectors after conversion to render-pixel space. Selected by the context flag; defaults to `0`. |
+| NSS_LDR_MODE | Bool | Enable low-dynamic-range input and output handling. |
 | NSS_DEPTH_SCATTER_QUARTER_RES_INPUT | Bool | `1` for Balanced/Performance — scatter depth at quarter render resolution instead of half. |
 | NSS_PREPROCESS_HALF_RES_INPUT | Bool | `1` for Balanced/Performance — run preprocess at half input resolution. |
 | NSS_PACKED_NEAREST_OFFSET_QUAD | Bool | `1` for Balanced/Performance — pack four nearest-depth offsets into `rg8` instead of a single `r8` value. |
 | NSS_USE_SPARSE_2X2_FILTER | Bool | `1` for Balanced/Performance — use the 16-channel sparse 2x2 KPN filter; `0` for Quality uses the 36-channel full 6x6 kernel. |
 | NSS_USE_HISTORY_CATMULL | Bool | `1` for Quality/Balanced — use Catmull-Rom resampling for history; `0` for Performance uses bilinear history resampling. |
+
+The SDK's precompiled Vulkan shaders use specialization constants for
+`NSS_JITTER_MOTION_VECTORS`, `NSS_LDR_MODE`, and `USE_EXPOSURE_TEXTURE`.
+The built-in backend supplies their values when creating pipelines. Shader
+integrators may still define these names explicitly for compile-time variants.
+Custom backends using the SDK's precompiled blobs must provide the values as
+described in the [migration note](../migration_note.md#common-changes-since-111).
 
 
 ### Placement in the frame
@@ -418,23 +429,33 @@ Use `low_res_color` and `unjittered_color` to inspect temporal alignment. Visibl
 
 ### Offline dataset integration diagnostics
 
-For captured NSS inputs, use the
-[NSS integration debug tool](../../tools/nss_integration_debug/README.md) to
-generate jittered/unjittered comparisons, exposure-aware luminance histograms,
-and motion-vector warp error maps without adding SDK runtime work:
+The [dataset-spec-check](../../.agents/skills/dataset-spec-check/SKILL.md),
+[jitter-analysis](../../.agents/skills/jitter-analysis/SKILL.md),
+[exposure-analysis](../../.agents/skills/exposure-analysis/SKILL.md),
+[motion-analysis](../../.agents/skills/motion-analysis/SKILL.md),
+[depth-analysis](../../.agents/skills/depth-analysis/SKILL.md), and
+[dataset-integration-debug](../../.agents/skills/dataset-integration-debug/SKILL.md)
+workflows focus on the repository replay profile and SDK input contracts by
+default. A public NSS Dataset Specification comparison is an additional, explicit
+user request, not part of routine validation or end-to-end replay. Its
+conformance findings are reported separately from replay validation.
+
+For captured NSS inputs, run individual subcommands of the
+[dataset validator](../../tools/dataset_validator/README.md#nss-offline-pixel-diagnostics)
+for quick Markdown/JSON reports, or run
+[integration debug](../../tools/integration_debug/README.md) to execute all
+offline analyses, generate `variant-plan.json`, and build an interactive
+`<workspace>/index.html` report (pass `--replay` when end-to-end variant replay
+is also desired):
 
 ```text
-python tools/nss_integration_debug/diagnose_nss.py DATASET_PATH \
-  --profile nss-replay-v1 --sequence 0000 --scale x2 --frames auto \
-  --output-dir OUTPUT_DIRECTORY
+python tools/integration_debug/run_integration_debug.py DATASET_PATH \
+  --technique nss --sequence 0000 --scale x2 [--replay]
 ```
 
-The command validates the dataset first and writes PNG evidence plus a JSON
-report. Its histogram is a public preprocessing approximation rather than a
-decoded quantized tensor. Its motion mask combines valid reprojection coverage
-with a robust depth-consistency heuristic; it is not the exact runtime
-disocclusion mask. Treat aggregate metrics and polarity results as investigation
-leads that require visual confirmation.
+Offline exposure histograms approximate public FP16 Karis preprocessing on raw
+tonemapped input rather than a decoded quantized tensor. Treat heuristic metrics
+as investigation leads that require visual confirmation.
 
 ### Debug View Tile Reference
 
@@ -471,7 +492,7 @@ Mode selection:
 Per-tile contents and visualization:
 - **history_color** (`r_prev_upscaled_color`): previous-frame upscaled history color sampled at output resolution.
 - **input_depth** (`r_input_depth`): current-frame render-resolution depth (R32 float). Visualised with a sqrt-based tone curve to emphasise mid-range depths.
-- **prev_depth** (`r_prev_depth` / reconstructed prev depth): reconstructed previous-frame depth produced by the depth-scatter pass (stored as R32_UINT and reinterpreted as float). Visualised like `input_depth`.
+- **prev_depth** (`r_prev_depth` / reconstructed prev depth): reconstructed previous-frame depth produced by the depth-scatter pass (stored as fixed-point R32_UINT and decoded by converting to float and multiplying by `1.0 / 2147483647.0`, as in preprocessing). Visualised like `input_depth`.
 - **nearest_offset** (`r_input_nearest_depth_coord`): nearest-depth offsets used by preprocess (R8 for Quality; packed RG8 for Balanced/Performance). The tile visualizes the first channel as grayscale, not the complete decoded packed offsets.
 - **low_res_color** (`r_input_color_jittered`): the render-resolution jittered input colour (HDR, not clamped).
 - **motion_vector** (`r_input_motion_vectors`): the render-resolution motion vectors, remapped per channel ([-1,1] → [0,1], B=0).
@@ -490,6 +511,7 @@ Per-tile contents and visualization:
 
 Notes for integrators:
 - The `debugViews` resource must be provided in `ffxApiDispatchDescNss.debugViews` when the draw-debug flag is set. The SDK expects the `debugViews` surface to match the output presentation size/format (see `ffxApiDispatchDescNss.output`).
+- Build-time stripping (`NSS_ENABLE_DEBUG_VIEW`): The CMake option `NSS_ENABLE_DEBUG_VIEW` defaults to `ON`. Setting `-DNSS_ENABLE_DEBUG_VIEW=OFF` omits NSS debug-view shaders and pipeline creation from the build while keeping public ABI structures and constant-buffer layouts unchanged. In an `OFF` build, passing `FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW` to `ffxDispatch` returns `FFX_API_RETURN_ERROR_PARAMETER` (and `FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW` in `ffxNssContextDispatch` returns `FFX_ERROR_INVALID_ARGUMENT`) with a diagnostic error message via `fpMessage`.
 - Individual tiles are guarded by shader `#if defined(...)` checks — if a particular SRV is not present or bound, that tile may render black. Texture-backed tiles use resources like `r_prev_upscaled_color`, `r_input_depth`, `r_prev_depth`, `r_input_nearest_depth_coord`, `r_input_color_jittered`, `r_input_motion_vectors`, `r_prev_luma_deriv`, `r_temporal_feedback_tensor`, and `r_luma_deriv` (current-frame luma derivative). Tensor-backed tiles decode the preprocess input tensor resource (`rw_preprocessed_tensor` / `PreprocessInputTensorBuffer`).
 - The sample uses `samples/src/nss/nss.cpp` to allocate and transition a separate debug image when debug view is active; consult that file for backend-specific handling of image layouts and transitions.
 
@@ -588,9 +610,14 @@ flags: These flags are defined in "enum [`FfxApiCreateContextNssFlags`](../../ff
 | FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT | Disable 16-bit resources and use FP32 shader permutations. When unset, NSS uses FP16 by default on devices that support it and otherwise falls back to FP32. `fp16Supported` reports physical-device support only; on Vulkan, the application must enable `shaderFloat16`, `storageBuffer16BitAccess`, and `uniformAndStorageBuffer16BitAccess` when creating `VkDevice`, or set this flag. |
 | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY | The SDK allocates and manages previous upscaled color (`outputTm1`) ping-pong textures internally. When this flag is **not** set, the caller must supply `outputTm1` on every dispatch, and is responsible for ping-ponging them (i.e. pass frame N's `output` as frame N+1's `outputTm1`). |
 | FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | Use the compute path for preprocess and the disocclusion mask. When unset, these passes use the fragment path by default. |
-| FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE | Use the compute path for postprocess and debug view. When unset, these passes use the fragment path by default. The compute path requires physical R11G11B10 optimal-tiling storage-image support and enabled Vulkan `shaderStorageImageExtendedFormats`; context creation rejects devices without the physical support. |
+| FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE | Use the compute path for postprocess and, if built, debug view. When unset, these passes use the fragment path by default. Compute postprocess requires physical R11G11B10 optimal-tiling storage-image support and enabled Vulkan `shaderStorageImageExtendedFormats`; context creation rejects devices without the physical support. |
 | FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE | Read exposure from the caller-provided floating-point `exposureTexture` instead of scalar `exposure`. A 1x1 texture is recommended; larger textures are supported, but only mip `0`, texel `(0, 0)`, channel `.x` is read. The texture must be supplied each dispatch. |
 | FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION | Select the shader variant that cancels camera jitter from motion vectors. Leave unset for motion vectors that already exclude jitter. |
+
+The preprocess and postprocess compute flags can be set independently. Either
+flag requires a library built with `NSS_ENABLE_COMPUTE_JOB_STAGES=ON`; context
+creation rejects compute flags in the [default build](../user_guide.md#optional-shader-stages).
+Disabling debug view does not disable compute postprocess.
 
 The FP16 path uses 16-bit resources and FP16 shader permutations for internal NSS processing, reducing precision in intermediate values relative to FP32. This can change output rounding; bit-exact equivalence is not guaranteed. Applications with stricter precision requirements can set `FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT` to select FP32.
 
@@ -747,7 +774,18 @@ and shutdown requirements, see [Dataset Capture](../Capture/Capture.md).
 
 NSS runtime logs identify SDK and NSS versions, describe context creation and destruction, summarize dispatch inputs and resources, report CPU-side scheduling and command-recording time, and provide the failure stage, reason, and error code. Detailed per-dispatch records are emitted only when debug checking is enabled.
 
-INFO records are hidden by default; set `FFX_SDK_LOG_LEVEL=info` before the first SDK call to display them. The `cpu_*_us` fields measure CPU work only, not GPU or neural execution. `result=recorded` means command recording succeeded, while `fallback=application_required` means the application must select and execute any fallback. After a backend-stage dispatch failure, discard the affected command list and recreate the NSS context.
+In Debug builds, `fpMessage` receives warnings for unexpected NSS create
+extensions and unexpected extensions on context-bound NSS queries. These
+warnings do not themselves alter the return code. Callback warnings are not
+emitted for dispatches or context-free queries.
+
+In all builds, descriptor chains must be null-terminated and contain at most
+64 structures, including the root. Cyclic or overlong chains and repeated
+version overrides return `FFX_API_RETURN_ERROR_PARAMETER` before provider
+processing. Repeated or conflicting backend descriptors in a create chain
+return `FFX_API_RETURN_ERROR`.
+
+The [built-in sink](../user_guide.md#diagnostics-and-memory) hides INFO records by default; set `FFX_SDK_LOG_LEVEL=info` before the first SDK call to display them there. This does not affect the `fpMessage` callback, which still works when `FFX_ENABLE_SPDLOG=OFF`. The `cpu_*_us` fields measure CPU work only, not GPU or neural execution. `result=recorded` means command recording succeeded, while `fallback=application_required` means the application must select and execute any fallback. After a backend-stage dispatch failure, discard the affected command list and recreate the NSS context.
 
 ## Limitations
 

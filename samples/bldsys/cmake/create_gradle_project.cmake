@@ -1,6 +1,9 @@
 #[[
  Copyright (c) 2019-2023,2026, Arm Limited and Contributors
 
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
  SPDX-License-Identifier: Apache-2.0
 
  Licensed under the Apache License, Version 2.0 the "License";
@@ -33,6 +36,7 @@ set(GRADLE_WRAPPER_SCRIPT_WIN ${SCRIPT_DIR}/template/gradle/gradlew.bat)
 set(VALID_ABI "armeabi" "armeabi-v7a" "arm64-v8a" "x86" "x86_64")
 
 include(${SCRIPT_DIR}/utils.cmake)
+include("${ROOT_DIR}/../sdk/cmake/ffx_output_root.cmake")
 
 # script parameters
 set(ANDROID_API 30 CACHE STRING "")
@@ -180,16 +184,30 @@ if(EXISTS ${NATIVE_SCRIPT})
 endif()
 
 # cmake.arguments
-set(ARGS_LIST)
+function(append_gradle_cmake_arg LIST_VAR RAW_ARG)
+	set(_gradle_arg "${RAW_ARG}")
+	string(REPLACE "\\" "\\\\" _gradle_arg "${_gradle_arg}")
+	string(REPLACE "'" "\\'" _gradle_arg "${_gradle_arg}")
+	string(REPLACE "\r" "\\r" _gradle_arg "${_gradle_arg}")
+	string(REPLACE "\n" "\\n" _gradle_arg "${_gradle_arg}")
+	if("${${LIST_VAR}}" STREQUAL "")
+		set(${LIST_VAR} "'-D${_gradle_arg}'" PARENT_SCOPE)
+	else()
+		set(${LIST_VAR} "${${LIST_VAR}}, '-D${_gradle_arg}'" PARENT_SCOPE)
+	endif()
+endfunction()
 
-foreach(NATIVE_ARG ${NATIVE_ARGUMENTS})
-	list(APPEND ARGS_LIST "-D${NATIVE_ARG}")
+set(ARGS_LIST "")
+foreach(NATIVE_ARG IN LISTS NATIVE_ARGUMENTS)
+	append_gradle_cmake_arg(ARGS_LIST "${NATIVE_ARG}")
 endforeach()
+if(DEFINED FFX_OUTPUT_ROOT AND NOT "${FFX_OUTPUT_ROOT}" STREQUAL "")
+	ffx_validate_output_root("${FFX_OUTPUT_ROOT}")
+	append_gradle_cmake_arg(ARGS_LIST "FFX_OUTPUT_ROOT=${FFX_OUTPUT_ROOT}")
+endif()
 
-list(JOIN ARGS_LIST "', '" ARGS_LIST)
-
-if(NOT ${ARGS_LIST} AND EXISTS ${NATIVE_SCRIPT})
-	set(CMAKE_ARGUMENTS "cmake {\n\t\t\t\t${NDK_ABI_FILTERS}\n\t\t\t\targuments '${ARGS_LIST}'\n\t\t\t}")
+if(NOT "${ARGS_LIST}" STREQUAL "" AND EXISTS ${NATIVE_SCRIPT})
+	set(CMAKE_ARGUMENTS "cmake {\n\t\t\t\t${NDK_ABI_FILTERS}\n\t\t\t\targuments ${ARGS_LIST}\n\t\t\t}")
 endif()
 
 file(MAKE_DIRECTORY ${OUTPUT_DIR}/gradle/wrapper)

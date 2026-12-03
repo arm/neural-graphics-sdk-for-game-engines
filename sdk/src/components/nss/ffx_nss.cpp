@@ -40,6 +40,7 @@
 
 #include "FidelityFX/gpu/ffx_core.h"
 #include "ffx_object_management.h"
+#include "ffx_optional_shader_stages.h"
 
 #include "FidelityFX/host/ffx_util.h"
 
@@ -197,6 +198,11 @@ static const ResourceBinding uavTensorBindingTable[] = {
 
 #define FFX_LENGTH(x, y) (sqrt((x) * (x) + (y) * (y)))
 
+static bool nssUsesFragmentStage(uint32_t pipelineFlags, uint32_t computeFlag)
+{
+    return !NSS_ENABLE_COMPUTE_JOB_STAGES || (pipelineFlags & computeFlag) == 0;
+}
+
 static void printMessage(const FfxNssContext_Private* context, const FfxMsgType type, const char* message)
 {
     char        contextualMessage[NSS_LOG_MESSAGE_CAPACITY];
@@ -316,10 +322,12 @@ static void logDispatchBegin(const FfxNssContext_Private* context, const FfxNssD
         logDispatchResource(context, "history", "application", params->outputTm1.description, params->outputTm1.resource != nullptr);
     }
     logDispatchResource(context, "output", "application", params->output.description, params->output.resource != nullptr);
+#if NSS_ENABLE_DEBUG_VIEW
     if ((params->flags & FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0)
     {
         logDispatchResource(context, "debug_views", "application", params->debugViews.description, params->debugViews.resource != nullptr);
     }
+#endif
 }
 
 static void resetJitterAnalyzer(FfxNssContext_Private* context)
@@ -485,6 +493,7 @@ static void nssDebugCheckDispatch(FfxNssContext_Private* context, const FfxNssDi
             printMessage(context, FFX_MESSAGE_TYPE_ERROR, "No valid history provided when FFX_NSS_CONTEXT_FLAG_MANAGE_HISTORY is not set.");
         }
 
+#if NSS_ENABLE_DEBUG_VIEW
         const bool hasDebugView = (params->flags & FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) == FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
         if (hasDebugView)
         {
@@ -496,6 +505,7 @@ static void nssDebugCheckDispatch(FfxNssContext_Private* context, const FfxNssDi
                              "FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW is set.");
             }
         }
+#endif
     }
 
     const bool useExposureTexture = (context->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE) != 0;
@@ -601,8 +611,10 @@ static uint32_t getPipelinePermutationFlags(FfxNssContext_Private* context)
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_RESAMPLE_BICUBIC) ? NSS_SHADER_PERMUTATION_RESAMPLE_BICUBIC : 0;
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) ? NSS_SHADER_PERMUTATION_JITTER_MOTION_VECTORS : 0;
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_MANAGE_HISTORY) ? NSS_SHADER_PERMUTATION_MANAGE_HISTORY : 0;
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE) ? NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE : 0;
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) ? NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE : 0;
+#endif
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE) ? NSS_SHADER_PERMUTATION_EXPOSURE_TEXTURE : 0;
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE) ? NSS_SHADER_PERMUTATION_LDR_MODE : 0;
     flags |= (computeSupportTensor) ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : 0;
@@ -768,8 +780,8 @@ static FfxErrorCode createPipelineStates(FfxNssContext_Private* context, const F
         return FFX_OK;
     };
 
-    const bool preProcessUseFragment  = (context->pipelineFlags & NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
-    const bool postProcessUseFragment = (context->pipelineFlags & NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE) == 0;
+    const bool preProcessUseFragment  = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
+    const bool postProcessUseFragment = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE);
 
     FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_DEPTH_SCATTER, "NSS-DepthScatter", &context->pipelineNssDepthScatter, false));
     if (context->useDisocclusionMaskPass)
@@ -782,7 +794,9 @@ static FfxErrorCode createPipelineStates(FfxNssContext_Private* context, const F
         FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_GENERATE_OFFSET_LUT, "NSS-GenerateOffsetLut", &context->pipelineNssGenerateOffsetLut, false));
     }
     FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_POSTPROCESS, "NSS-Postprocess", &context->pipelineNssPostprocess, postProcessUseFragment));
+#if NSS_ENABLE_DEBUG_VIEW
     FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_DEBUG_VIEW, "NSS-DebugView", &context->pipelineNssDebugView, postProcessUseFragment));
+#endif
 
     // DATA GRAPH
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssDataGraph, context->effectContextId);
@@ -904,6 +918,13 @@ static void nssLogContextCreate(const FfxNssContext_Private* context)
         printMessage(context, FFX_MESSAGE_TYPE_WARNING, "It's recommanded to use upscale ratio less than x2.");
     }
 
+    if (context->useDynamicOffsetLut)
+    {
+        printMessage(context,
+                     FFX_MESSAGE_TYPE_WARNING,
+                     "A dynamic offset LUT is used for non-2x upscale ratios; see the SDK NSS documentation for performance implications.");
+    }
+
     if (!manageHistory)
     {
         printMessage(
@@ -965,6 +986,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
         return FFX_ERROR_NULL_DEVICE;
     }
 
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
     if ((contextDescription->flags & FFX_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) && !capabilities.r11g11b10StorageImageSupported)
     {
         context->unsupportedDevice = true;
@@ -974,6 +996,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
                      "select the fragment postprocess or use a compatible Vulkan device.");
         return FFX_ERROR_INVALID_ARGUMENT;
     }
+#endif
 
     // set defaults
     context->firstExecution     = true;
@@ -994,8 +1017,8 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
                                                      ? FFX_SURFACE_FORMAT_R8_SINT
                                                      : FFX_SURFACE_FORMAT_R32_FLOAT;
 
-    const bool                 preProcessUseFragment            = (context->pipelineFlags & NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
-    const bool                 postProcessUseFragment           = (context->pipelineFlags & NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE) == 0;
+    const bool                 preProcessUseFragment            = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
+    const bool                 postProcessUseFragment           = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE);
     const FfxResourceUsage     preProcessOutputImageUsage       = preProcessUseFragment ? FFX_RESOURCE_USAGE_RENDERTARGET : FFX_RESOURCE_USAGE_UAV;
     const FfxResourceUsage     disocclusionMaskOutputImageUsage = preProcessUseFragment ? FFX_RESOURCE_USAGE_RENDERTARGET : FFX_RESOURCE_USAGE_UAV;
     const FfxResourceUsage     postProcessOutputImageUsage      = postProcessUseFragment ? FFX_RESOURCE_USAGE_RENDERTARGET : FFX_RESOURCE_USAGE_UAV;
@@ -1269,6 +1292,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
         errorCode = createPipelineStates(context, dataGraphTensorInfo, dataGraphTensorInfoCount);
         FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
     }
+
     return FFX_OK;
 }
 
@@ -1290,7 +1314,9 @@ static FfxErrorCode nssRelease(FfxNssContext_Private* context)
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssGenerateOffsetLut, context->effectContextId);
     }
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssPostprocess, context->effectContextId);
+#if NSS_ENABLE_DEBUG_VIEW
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssDebugView, context->effectContextId);
+#endif
 
     // unregister resources not created internally
     for (uint32_t i = 0; i < FFX_COUNTOF(externalCommonResources); ++i)
@@ -1309,7 +1335,7 @@ static FfxErrorCode nssRelease(FfxNssContext_Private* context)
         }
     }
 
-    // INPUT_EXPOSURE is caller-owned and must not be released as an internal resource.
+    // INPUT_EXPOSURE refers to a caller-owned texture, either exposure or color.
     context->srvResources[FFX_NSS_RESOURCE_IDENTIFIER_INPUT_EXPOSURE] = {FFX_NSS_RESOURCE_IDENTIFIER_NULL};
 
     // release internal resources
@@ -1504,8 +1530,12 @@ static FfxErrorCode setupConstantBuffer(FfxNssContext_Private* context, const Ff
     constants._KpnScale[0] = (float)context->kpnDimension.width / (float)context->dataGraphSize.width;
     constants._KpnScale[1] = (float)context->kpnDimension.height / (float)context->dataGraphSize.height;
 
+#if NSS_ENABLE_DEBUG_VIEW
     constants._DebugViewMode =
         std::clamp(params->debugViewMode, static_cast<uint32_t>(NSS_DEBUG_VIEW_MODE_ALL), static_cast<uint32_t>(NSS_DEBUG_VIEW_MODE_TENSOR_WARP_FEEDBACK));
+#else
+    constants._DebugViewMode = 0;
+#endif
 
     const float noHistoryReset = needResetHistory ? 0.0f : 1.0f;
     const float exposure       = (params->exposure <= 0.0f) ? float(std::exp(2.0)) : params->exposure;
@@ -1843,11 +1873,13 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
     FFX_RETURN_ON_ERROR(params->depth.resource != NULL, FFX_ERROR_INVALID_POINTER);
     FFX_RETURN_ON_ERROR(params->motionVectors.resource != NULL, FFX_ERROR_INVALID_POINTER);
     FFX_RETURN_ON_ERROR(params->output.resource != NULL, FFX_ERROR_INVALID_POINTER);
+#if NSS_ENABLE_DEBUG_VIEW
     const bool hasDebugView = (params->flags & FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) == FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
     if (hasDebugView)
     {
         FFX_RETURN_ON_ERROR(params->debugViews.resource != NULL, FFX_ERROR_INVALID_POINTER);
     }
+#endif
 
     const bool manageHistory = (context->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_MANAGE_HISTORY) != 0;
     if (!manageHistory)
@@ -1909,7 +1941,7 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
     const uint32_t lumaDerivUavResourceIndex = isOddFrame ? FFX_NSS_RESOURCE_IDENTIFIER_LUMA_DERIV_1 : FFX_NSS_RESOURCE_IDENTIFIER_LUMA_DERIV_2;
     const uint32_t uavHistoryResourceIndex   = isOddFrame ? FFX_NSS_RESOURCE_IDENTIFIER_HISTORY_1 : FFX_NSS_RESOURCE_IDENTIFIER_HISTORY_2;
     const uint32_t srvHistoryResourceIndex   = isOddFrame ? FFX_NSS_RESOURCE_IDENTIFIER_HISTORY_2 : FFX_NSS_RESOURCE_IDENTIFIER_HISTORY_1;
-    const bool     preProcessUseFragment     = (context->pipelineFlags & NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE) == 0;
+    const bool     preProcessUseFragment     = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
 
     // Setup the resources for pre-process stage
     trace.stage = "resources";
@@ -1957,6 +1989,11 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
                                                                                          &params->exposureTexture,
                                                                                          context->effectContextId,
                                                                                          &context->srvResources[FFX_NSS_RESOURCE_IDENTIFIER_INPUT_EXPOSURE]));
+        }
+        else
+        {
+            // The texture branch is disabled, but its descriptor still needs a valid image.
+            context->srvResources[FFX_NSS_RESOURCE_IDENTIFIER_INPUT_EXPOSURE] = context->srvResources[FFX_NSS_RESOURCE_IDENTIFIER_INPUT_COLOR];
         }
         // Input: Feedback tm1
         // This is already setup in nssCreate(), nothing to do here.
@@ -2103,7 +2140,7 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
         FFX_VALIDATE(scheduleDispatch(context, params, &context->pipelineNssGenerateOffsetLut, dispatchLutX, 1, "GenerateOffsetLut"));
     }
 
-    const bool postProcessUseFragment = (context->pipelineFlags & NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE) == 0;
+    const bool postProcessUseFragment = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE);
     if (postProcessUseFragment)
     {
         FFX_VALIDATE(scheduleFragment(context, params, &context->pipelineNssPostprocess, params->upscaleSize.width, params->upscaleSize.height, "Postprocess"));
@@ -2120,6 +2157,7 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
         trace.timings.postScheduleUs = elapsedMicroseconds(stageStart, NssCpuClock::now());
     }
 
+#if NSS_ENABLE_DEBUG_VIEW
     if (hasDebugView)
     {
         trace.stage = "debug_view";
@@ -2141,6 +2179,7 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
             FFX_VALIDATE(scheduleDispatch(context, params, &context->pipelineNssDebugView, dispatchDbgX, dispatchDbgY, "DebugView"));
         }
     }
+#endif
 
     trace.stage = "record_commands";
     FFX_VALIDATE(
@@ -2172,9 +2211,13 @@ FfxErrorCode ffxNssContextCreate(FfxNssContext* context, const FfxNssContextDesc
         return ffxLogError(FFX_ERROR_INVALID_POINTER, "context creation requires a description");
     }
 
-    const FfxInterface& backend          = contextDescription->backendInterface;
-    constexpr uint32_t  allComputeFlags  = FFX_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE;
-    const bool          requiresGraphics = (contextDescription->flags & allComputeFlags) != allComputeFlags;
+    if (const char* reason = ffxValidateNssComputeStages(contextDescription->flags, NSS_ENABLE_COMPUTE_JOB_STAGES))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, reason, contextDescription->fpMessage);
+    }
+
+    const FfxInterface& backend = contextDescription->backendInterface;
+    const bool requiresGraphics = !NSS_ENABLE_COMPUTE_JOB_STAGES || (contextDescription->flags & FFX_NSS_COMPUTE_STAGE_FLAGS) != FFX_NSS_COMPUTE_STAGE_FLAGS;
     const struct
     {
         bool        present;
@@ -2354,6 +2397,12 @@ FfxErrorCode ffxNssContextDispatch(FfxNssContext* context, const FfxNssDispatchD
     {
         return reportError(FFX_ERROR_BACKEND_API_ERROR, "context requires recreation after a backend dispatch failure", "context_state");
     }
+#if !NSS_ENABLE_DEBUG_VIEW
+    if ((dispatchParams->flags & FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) != 0)
+    {
+        return reportError(FFX_ERROR_INVALID_ARGUMENT, "FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW is not supported because NSS_ENABLE_DEBUG_VIEW=OFF");
+    }
+#endif
     if (verbose)
     {
         logDispatchBegin(contextPrivate, dispatchParams);
@@ -2418,10 +2467,12 @@ FfxErrorCode ffxNssContextDispatch(FfxNssContext* context, const FfxNssDispatchD
     {
         return reportError(FFX_ERROR_INVALID_POINTER, "dispatch requires an output resource");
     }
+#if NSS_ENABLE_DEBUG_VIEW
     if ((dispatchParams->flags & FFX_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW) && !dispatchParams->debugViews.resource)
     {
         return reportError(FFX_ERROR_INVALID_POINTER, "dispatch requires debug views");
     }
+#endif
     if ((contextPrivate->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_MANAGE_HISTORY) == 0 && !dispatchParams->outputTm1.resource)
     {
         return reportError(FFX_ERROR_INVALID_POINTER, "dispatch requires output history");

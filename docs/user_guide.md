@@ -31,6 +31,8 @@ See also: [Useful resources](#useful-resources)
 - [Project layout](#project-layout)
 - [Build the SDK](#build-the-sdk)
   - [Native builds](#native-builds)
+    - [Build directories and migration](#build-directories-and-migration)
+  - [Optional shader stages](#optional-shader-stages)
   - [Docker builds](#docker-builds)
 - [Integrate the SDK](#integrate-the-sdk)
   - [Add the SDK to your project](#add-the-sdk-to-your-project)
@@ -93,7 +95,7 @@ git submodule foreach --recursive git lfs pull
 
 | Path | Purpose |
 |------|---------|
-| `ffx-api/include/ffx_api/` | Public C and C++ API headers, component descriptors, and Vulkan backend descriptor. |
+| `ffx-api/include/ffx_api/` | Public API headers for C++ integration, with C-linkage entry points. Direct inclusion from C translation units is not supported. |
 | `sdk/include/FidelityFX/` | SDK host and GPU headers. |
 | `sdk/src/backends/vk/` | Vulkan backend implementation and data graphs. |
 | `sdk/src/components/` | NSS, frame interpolation, and optical-flow implementations. |
@@ -109,7 +111,57 @@ Inspect all supported targets and options before selecting a build:
 python build.py -h
 ```
 
-Successful builds place SDK libraries and Vulkan layer artifacts in `bin/`. `build.py` selects shared SDK libraries by default; `--build-samples` selects static libraries and cannot be combined with `-DFFX_BUILD_AS_DLL=ON`. Direct CMake builds default to static libraries. Reuse of a build directory retains cached options; use `--clean` when changing configuration and verify the effective CMake settings.
+Successful builds place SDK libraries in `bin/` by default (`FFX_OUTPUT_ROOT`, defaulting to `${CMAKE_HOME_DIRECTORY}/bin`). Pass `-DFFX_OUTPUT_ROOT=<path>` (for example via `--cmake-args="-DFFX_OUTPUT_ROOT=<path>"`) to redirect `ngsdk_<platform>`, `ffx_sdk/<platform>/*` archives, and `VkLayer_arm_NG` plus its manifest staging to a custom directory; `unit_test` and build tools remain under `bin/`. In `build.py --docker`, a custom `FFX_OUTPUT_ROOT` outside the repository checkout is bind-mounted into the container so artifacts persist on the host. Standalone `layer/` and `samples/` builds also honor `-DFFX_OUTPUT_ROOT=<path>`. Because `NGLayer` and Android `ngsdk_<platform>` (`DEBUG_POSTFIX ""`, `RELWITHDEBINFO_POSTFIX ""`) do not use per-configuration filename suffixes, building distinct configurations side by side requires separate `FFX_OUTPUT_ROOT` paths. Vulkan layer libraries and manifests are staged there when `FFX_BUILD_NGLAYER=ON` (the default); pass `--cmake-args="-DFFX_BUILD_NGLAYER=OFF"` to omit the layer target and staging without removing older output files. `build.py` selects shared SDK libraries by default; `--build-samples` selects static libraries and cannot be combined with `-DFFX_BUILD_AS_DLL=ON`. Direct CMake builds default to static libraries. Reuse of a build directory retains cached options; use `--clean` to reset them and verify the effective CMake settings.
+
+SDK targets use the bundled ARM-enabled Vulkan headers from the first CMake
+configuration. The Vulkan loader library is still located through the installed
+Vulkan SDK or system libraries. Repeating an unchanged build after a clean
+build does not require an extra rebuild to switch header paths.
+
+On Windows, `build.py` uses a single Visual Studio build tree at `build`. It
+selects the configuration with `cmake --build build --config <configuration>`.
+The configurations share CMake cache options, but their generated Vulkan
+shader and data-graph headers are separate:
+
+| Platform | Build tree | Generated headers |
+|----------|------------|-------------------|
+| Windows Debug | `build` | `build\Debug\ffx_shaders` and `build\Debug\ffx_graphs` |
+| Windows Release | `build` | `build\Release\ffx_shaders` and `build\Release\ffx_graphs` |
+| Linux x64 Debug | `build_linux_x64/Debug` | `ffx_shaders` and `ffx_graphs` in the build tree |
+| Linux Arm64 Debug | `build_linux_aarch64/Debug` | `ffx_shaders` and `ffx_graphs` in the build tree |
+| Android Debug | `build_android_aarch64/Debug` | `ffx_shaders` and `ffx_graphs` in the build tree |
+
+Visual Studio creates the generated-header directories only when a
+configuration builds them. Switching from Debug to Release does not require
+`--clean`. On Windows, `--clean` resets the shared CMake cache and cleans
+the selected configuration without deleting the entire `build` directory.
+If `build` contains older per-configuration Visual Studio projects, rename
+the directory before the first build to start with a clean layout. SDK
+library, layer and unit-test output paths under `bin/` are unchanged.
+
+Windows shared-library unit-test builds copy the SDK DLL beside
+`bin/sdk_unit_test.exe`, including when `FFX_OUTPUT_ROOT` points elsewhere,
+so running the tests does not require adding that output root to `PATH`.
+
+Relative `FFX_OUTPUT_ROOT` paths in SDK and standalone sample builds are resolved
+against the SDK checkout. Native builds use CMake's cached output root when the
+option is omitted; `--clean` discards the cached setting. Docker builds default
+to `<repo>/bin` on each invocation, so repeat any custom host output root with
+`--cmake-arg="-DFFX_OUTPUT_ROOT=<host-path>"`. An empty output-root value selects
+the default `bin/` directory. `FFX_OUTPUT_ROOT` paths must not contain `;`
+because CMake treats semicolons as list separators. On Linux, Docker builds run
+with the current user's
+UID, primary GID, and supplementary groups. The output directory must be writable
+by that user; fix its permissions or choose another output root if the preflight
+check reports an error. CMake source and toolchain paths must match the current
+environment; if they change, use `--clean`. When switching from Docker to a
+native build, specify a native output root or use `--clean` to avoid reusing a
+container-only path from the CMake cache.
+
+Use the repeatable `--cmake-arg` option for values containing spaces, for example
+`--cmake-arg="-DFFX_OUTPUT_ROOT=output with spaces"`. Each occurrence is one
+exact CMake argument and is appended after the whitespace-separated
+`--cmake-args` options. Docker forwarding preserves these argument boundaries.
 
 Release builds omit debug information from SDK and NG layer libraries and
 remove the checkout prefix from embedded source paths. Use Debug or
@@ -128,15 +180,119 @@ Run one command from the repository root:
 | Android Arm64 release | `python build.py -t Release -b vk_android_arm` |
 | Android Arm64 debug | `python build.py -t Debug -b vk_android_arm --android-api 33` |
 
-For Linux AArch64, `--vulkan-lib` is forwarded to `CMAKE_PREFIX_PATH`: provide an AArch64 Vulkan installation directory containing the headers and libraries.
+For Linux AArch64, `--vulkan-lib` is forwarded to `CMAKE_PREFIX_PATH`: provide an AArch64 Vulkan installation directory containing the loader library. SDK targets use the bundled Vulkan headers.
 
 For supported sample targets, fetch the sample dependencies before adding `--build-samples`. The [sample guide](../samples/README.md) explains platform prerequisites, Android APK restrictions, dependency setup, and execution.
 
-`FFX_DEBUG` enables debug-only backend and component paths. It defaults to `ON` for Debug builds and `OFF` for Release and RelWithDebInfo builds. Override it when necessary:
+For display-free sample rendering, use `--offscreen`. This creates no Vulkan
+surface or swapchain and preserves positive `--width` and `--height` values,
+including sizes below the window minimum of 420 by 320 pixels. The extent must
+fit the selected device's image, framebuffer, and viewport limits. The separate
+`--headless-surface` option still creates a surface and swapchain using
+`VK_EXT_headless_surface`; it is not equivalent to offscreen rendering.
+
+Samples automatically prefer a compatible discrete GPU, then another compatible
+device. Selection checks the sample's required Vulkan API, extensions and
+features, a shared graphics/compute queue, and presentation support when a
+surface is used. An explicit `--gpu <index>` must identify a compatible device;
+it is never silently replaced. See the [sample command-line guide](../samples/README.md#general-options)
+for the accepted index range, capability details, and bounded execution options.
+
+### Build directories and migration
+
+`build.py` uses one shared Visual Studio tree at `build` for Windows.
+Linux and Android native and Docker SDK build trees use
+`build_<target-os>_<target-architecture>/<Config>`. `<Config>` is `Debug`,
+`Release`, or `RelWithDebInfo`. The target, not the host running the build,
+selects the layout:
+
+| Backend | Build tree | Previous build tree |
+|---------|------------|---------------------|
+| `vk_windows_x64` | `build` (shared across configurations) | `build_windows_x64/<Config>` or `build/<Config>` |
+| `vk_linux_x64` | `build_linux_x64/<Config>` | `build_x64/<Config>` |
+| `vk_linux_arm` | `build_linux_aarch64/<Config>` | `build_aarch64/<Config>` |
+| `vk_android_arm` | `build_android_aarch64/<Config>` | `build_android/<Config>` |
+
+For example, Windows Debug and Release both use `build`, selected with
+`--build-type` and forwarded to `cmake --build build --config <Config>`.
+Their sample executables are under
+`build/samples/app/bin/<lowercase-config>/AMD64/`. Linux x64 Debug uses
+`build_linux_x64/Debug`; Linux and Android configurations have separate CMake
+trees. Backend option names and SDK library names are unchanged: `aarch64`
+in a directory name does not rename the `arm` backend or change its ABI.
+These paths describe `build.py`; direct CMake builds, including CI builds,
+can select a different tree with `-B`.
+
+To migrate Linux and Android builds, leave existing trees in place and rerun
+the same `build.py` command to configure a fresh tree at the new location.
+On Windows, if `build` contains older per-configuration Visual Studio projects,
+rename it before the first build; an old `build_windows_x64` tree can remain
+in place. Do not move or copy an old CMake cache into the new tree: caches and
+generated projects contain absolute paths. Update local launch configurations,
+scripts, and IDE build directory settings to the new layout.
+
+On Windows, `--clean` resets the shared CMake cache and cleans the selected
+configuration without deleting `build` or the other configurations' output
+directories. On Linux and Android, it removes only the selected
+target/configuration build tree. It does not migrate or remove old trees.
+Before manually removing an old tree, inspect its exact path and preserve any
+hand-edited files, downloaded dependencies, or unrelated outputs stored there.
+Do not delete the repository, source files, submodules, `deps/`, `bin/`, or
+`samples/build/` as a migration step. No automatic cleanup of legacy roots is
+performed.
+
+These changes affect build-tree layout, not SDK artifact names/ABI, artifact
+destinations within `bin/`, or published package layouts. Android samples still
+use `samples/build/android_gradle`, with APKs under
+`app/build/outputs/apk/` in that Gradle tree.
+
+`FFX_DEBUG` enables debug-only backend and component paths. It defaults to `ON` for Debug builds (or the `Debug` configuration in multi-config generators) and `OFF` for Release and RelWithDebInfo builds. Debug configurations also compile generated SDK shaders without optimization (`-Od` instead of `-Os`), trading runtime shader performance for unoptimized SPIR-V inspection. Override `FFX_DEBUG` across configurations when necessary:
 
 ```bash
 python build.py -t Debug -b vk_linux_x64 --build-samples --cmake-args="-DFFX_DEBUG=OFF"
 ```
+
+## Optional shader stages
+
+The default SDK build and shipped prebuilt libraries use fragment shaders for
+selectable stages. Build the corresponding compute variants before requesting
+them with runtime flags.
+
+| CMake option | Default | What it enables |
+|--------------|---------|-----------------|
+| `NSS_ENABLE_COMPUTE_JOB_STAGES` | `OFF` | Compute preprocess, low-quality disocclusion mask, and postprocess, plus compute debug view if built. |
+| `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES` | `OFF` | Compute warp, fill holes, preprocess, and postprocess, plus compute debug view if built. |
+| `OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES` | `OFF` | Compute motion-vector hints for Optical Flow, independently of Frame Interpolation. |
+| `NSS_ENABLE_DEBUG_VIEW` | `ON` | NSS fragment debug view and, if NSS compute stages are enabled, its compute variant. |
+| `FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW` | `ON` | Frame Interpolation fragment debug view and, if its compute stages are enabled, its compute variant. |
+
+For example, to build all selectable compute variants on Windows:
+
+```powershell
+python build.py --clean -t Release -b vk_windows_x64 --cmake-args="-DNSS_ENABLE_COMPUTE_JOB_STAGES=ON -DFRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON -DOPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=ON"
+```
+
+Enabling variants at build time does not select them at runtime. Requesting a
+variant that was not built returns `FFX_API_RETURN_ERROR_PARAMETER` in the
+public API (`FFX_ERROR_INVALID_ARGUMENT` in the host API), without falling back
+to another stage. Required compute-only passes, Vulkan data graphs, capture,
+and debug checking are unaffected.
+
+When Frame Interpolation debug view is disabled, its compute selection bit is
+ignored at context creation. `FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE`
+therefore remains valid with Frame Interpolation compute stages enabled.
+Requests to draw the omitted view are ignored with one warning per context;
+normal frame generation continues, and unrelated errors are still returned.
+
+When calling the Vulkan backend's `fpGetPermutationBlobByIndex` directly, an
+omitted permutation returns `FFX_ERROR_INVALID_ARGUMENT`. Use the returned
+blobs only if the call returns `FFX_OK`.
+
+Joint and standalone samples expose the same debug controls and let the SDK
+handle requests according to its build options. `NSS_DEBUG_VIEW_MODE` requires
+NSS debug view; `NFRU_DEBUG_VIEW=1` is ignored with one warning per context when
+FI debug view was not built. Custom SDK archives do not require debug-view
+sidecar metadata.
 
 ## Docker builds
 
@@ -212,12 +368,15 @@ Enable the extensions required by the component during `VkDevice` creation:
 | `VK_KHR_synchronization2` | Required | Required |
 | `VK_ARM_tensors` | Required | Required |
 | `VK_ARM_data_graph` | Required | Required |
+| `VK_EXT_shader_replicated_composites` | Required | Required |
 | `VK_ARM_data_graph_optical_flow` | - | Required |
 
 You can enable the Arm ML extensions in either of the following ways:
 
-1. **Use `VK_LAYER_ARM_NG`:** a source build places its binary and manifest in
-   `bin/`. A prebuilt bundle provides a self-contained directory under
+1. **Use `VK_LAYER_ARM_NG`:** a source build with `FFX_BUILD_NGLAYER=ON` (the
+   default) places its binary and manifest in `bin/`. If the layer was disabled,
+   rebuild with this option enabled or use a prebuilt bundle. A prebuilt bundle
+   provides a self-contained directory under
    `prebuilt_binaries/layers/`: `windows_x64/`, `linux_x64/`, or
    `android_arm64/`. Keep the selected manifest beside its matching library.
    On desktop, set `VK_ADD_LAYER_PATH` to that platform directory (or `bin/`
@@ -235,8 +394,7 @@ You can enable the Arm ML extensions in either of the following ways:
    support and injection conditions, the layer adds Arm ML extensions, feature
    structures, and dependency extensions. It does not provide missing device
    capabilities or override application-provided Arm feature structures.
-   See the [layer guide](../layer/README.md) for its gates and mutation of
-   application-provided synchronization2 structures.
+   See the [layer guide](../layer/README.md) for its injection gates and limits.
 2. **Enable extensions in code:** enumerate extension support, enable the required extension names and their dependencies, then enable the required feature bits in the `pNext` chain. Synchronization2 is core in Vulkan 1.3, so its extension name is needed only when using the extension path; its feature must still be enabled.
 
 The following partial pattern checks the component features. It assumes that the application has already selected a Vulkan 1.3 device, enumerated supported extension names, added the data-graph dependencies (`VK_KHR_deferred_host_operations` and either `VK_KHR_maintenance5` or `VK_KHR_extended_flags`) to `applicationExtensions`, and prepared valid queue creation information. Preserve the application's other feature structures. Set `requiresNativeTensorAccess` according to the selected shader path: native access requires `shaderTensorAccess` and suitable `shaderTensorSupportedStages`; buffer-alias paths instead have storage-feature requirements described in the [compatibility matrix](compatibility_matrix.md#device-features). Include optical flow only when creating an NFRU context:
@@ -245,6 +403,7 @@ The following partial pattern checks the component features. It assumes that the
 std::vector<const char*> extensions = applicationExtensions;
 extensions.push_back(VK_ARM_TENSORS_EXTENSION_NAME);
 extensions.push_back(VK_ARM_DATA_GRAPH_EXTENSION_NAME);
+extensions.push_back(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
 
 if (usingNfru) {
     extensions.push_back(VK_ARM_DATA_GRAPH_OPTICAL_FLOW_EXTENSION_NAME);
@@ -256,6 +415,8 @@ VkPhysicalDeviceTensorFeaturesARM tensor{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_FEATURES_ARM};
 VkPhysicalDeviceDataGraphFeaturesARM dataGraph{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM};
+VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicatedComposites{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT};
 VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM opticalFlow{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_OPTICAL_FLOW_FEATURES_ARM};
 
@@ -263,8 +424,9 @@ VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
 supported.pNext = &synchronization2;
 synchronization2.pNext = &tensor;
 tensor.pNext = &dataGraph;
+dataGraph.pNext = &replicatedComposites;
 if (usingNfru) {
-    dataGraph.pNext = &opticalFlow;
+    replicatedComposites.pNext = &opticalFlow;
 }
 vkGetPhysicalDeviceFeatures2(physicalDevice, &supported);
 
@@ -323,7 +485,9 @@ You need to recreate a context when its maximum render or display resolution, or
 
 ## Diagnostics and memory
 
-SDK diagnostics use stderr, or Android Logcat with tag `FFX`. `FFX_SDK_LOG_LEVEL` defaults to `warn`; set it to `info` before the first SDK call for informational records. On Android, the `debug.arm.logging.level` system property takes precedence over `FFX_SDK_LOG_LEVEL` because Android integrations use system properties as their supported runtime configuration channel. The optional `fpMessage` callback is independent of this sink filter. See [NSS runtime logging](NSS/NSS.md#runtime-logging) and [NFRU runtime logging](NFRU/NFRU.md#runtime-logging) for per-frame logs and CPU timings.
+By default, the SDK's built-in spdlog sink writes to stderr or to Android Logcat with tag `FFX`. Its `FFX_SDK_LOG_LEVEL` setting defaults to `warn`; set it to `info` before the first SDK call to show informational records. On Android, the `debug.arm.logging.level` system property takes precedence over `FFX_SDK_LOG_LEVEL`.
+
+Build with `-DFFX_ENABLE_SPDLOG=OFF` to omit the local sink and its bundled spdlog and fmt. Both runtime settings then have no effect. Set the host's `fpMessage` callback to receive diagnostics delivered through that channel; messages without a callback are not redirected. Callback delivery is unchanged and is independent of the local sink's level. See [NSS runtime logging](NSS/NSS.md#runtime-logging) and [NFRU runtime logging](NFRU/NFRU.md#runtime-logging) for per-frame logs and CPU timings.
 
 The component-specific GPU-memory and CPU-heap query descriptors are available after context creation or a successful dispatch. You could use the GPU-memory descriptors after a successful dispatch to query current-frame allocations. The reported GPU-memory values include resources tracked by the effect and backend, but exclude application-owned resources, swapchain allocations, and driver residency. The CPU-heap query reports current and peak CPU heap allocations owned by the effect context. More details can be found in the [NSS queries](NSS/NSS.md#ffxquery) and [NFRU queries](NFRU/NFRU.md#ffxquery).
 
@@ -376,7 +540,7 @@ On Linux:
 
 ```bash
 emulation_layer="$(pwd)/deps/emulation_layer/Linux_x86_64"
-export VK_ADD_LAYER_PATH="$emulation_layer/lib:$emulation_layer/share/vulkan/explicit_layer.d"
+export VK_ADD_LAYER_PATH="$emulation_layer/share/vulkan/explicit_layer.d"
 export LD_LIBRARY_PATH="$emulation_layer/lib:${LD_LIBRARY_PATH}"
 export VK_INSTANCE_LAYERS="VK_LAYER_ML_Graph_Emulation:VK_LAYER_ML_Tensor_Emulation"
 ```
@@ -394,7 +558,7 @@ export VK_INSTANCE_LAYERS="VK_LAYER_ARM_NG:VK_LAYER_ML_Graph_Emulation:VK_LAYER_
 2. Confirm that the Vulkan validation layers report no resource-state or synchronization errors.
 3. Create the component context and check its return code before dispatching.
 4. Start with the component guide's recommended resource formats and integration checklist.
-5. Enable the component debug view when diagnosing input, jitter, motion-vector, or interpolation problems, then follow the [integration troubleshooting guide](integration_troubleshooting.md).
+5. Follow the [integration troubleshooting guide](integration_troubleshooting.md). For its tile-specific checks, use a build with the [component debug view enabled](#optional-shader-stages).
 
 # Detailed technical documentation
 

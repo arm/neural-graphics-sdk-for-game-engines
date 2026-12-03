@@ -30,6 +30,11 @@
 #if defined(FFX_GPU)
 #include "ffx_core.h"
 #include "ffx_frameinterpolation_common.h"
+#include "ffx_frameinterpolation_shader_specialization.h"
+
+#ifndef FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS
+layout(constant_id = FFX_FI_SPEC_ID_JITTER_MOTION_VECTORS) const uint FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS = 0u;
+#endif
 
 #define COUNTER_SPD                          0
 #define COUNTER_FRAME_INDEX_SINCE_LAST_RESET 1
@@ -109,11 +114,9 @@ FFX_MIN16_F2 MotionVectorScale()
 
 FfxFloat32x2 CancelMotionVectorJitter(FfxFloat32x2 scaledMotion)
 {
-#if FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS
-    return scaledMotion - cbFI._JitterCancellation;
-#else
+    if (FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS != 0u)
+        return scaledMotion - cbFI._JitterCancellation;
     return scaledMotion;
-#endif
 }
 
 FFX_MIN16_F MvSimilarityThreshold()
@@ -273,12 +276,12 @@ FFX_MIN16_F2 LoadInputMotionTp1Raw(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
 }
 FFX_MIN16_F2 LoadInputMotionTp1(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
 {
-#if FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS
-    FfxFloat32x2 motion = texelFetch(r_motion_tp1, ClampTexelCoord(iPxPos, r_motion_tp1), 0).xy * FfxFloat32x2(MotionVectorScale());
-    return FFX_MIN16_F2(CancelMotionVectorJitter(motion));
-#else
+    if (FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS != 0u)
+    {
+        FfxFloat32x2 motion = texelFetch(r_motion_tp1, ClampTexelCoord(iPxPos, r_motion_tp1), 0).xy * FfxFloat32x2(MotionVectorScale());
+        return FFX_MIN16_F2(CancelMotionVectorJitter(motion));
+    }
     return LoadInputMotionTp1Raw(iPxPos) * MotionVectorScale();
-#endif
 }
 
 FFX_MIN16_F2 LoadInputMotionTp1(FFX_PARAMETER_IN FfxFloat32x2 fUvPos)

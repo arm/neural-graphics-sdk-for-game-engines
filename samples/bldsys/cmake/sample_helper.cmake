@@ -19,6 +19,9 @@
 
  ]]
 
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
 set(SCRIPT_DIR ${CMAKE_CURRENT_LIST_DIR})
 
 function(add_sample)
@@ -307,6 +310,12 @@ endif()
         endforeach()
         add_custom_target(${GLSL_TARGET_NAME} DEPENDS ${OUTPUT_FILES})
         set_property(TARGET ${GLSL_TARGET_NAME} PROPERTY FOLDER "Shaders-GLSL")
+        # GLSL targets copy outputs into the same sample shader tree.
+        get_property(PREVIOUS_GLSL_TARGET GLOBAL PROPERTY VKB_PREVIOUS_GLSL_TARGET)
+        if(PREVIOUS_GLSL_TARGET)
+            add_dependencies(${GLSL_TARGET_NAME} ${PREVIOUS_GLSL_TARGET})
+        endif()
+        set_property(GLOBAL PROPERTY VKB_PREVIOUS_GLSL_TARGET ${GLSL_TARGET_NAME})
         add_dependencies(${PROJECT_NAME} ${GLSL_TARGET_NAME})
     endif()
 

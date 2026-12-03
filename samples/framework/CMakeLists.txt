@@ -1,5 +1,7 @@
 # Copyright (c) 2019-2026, Arm Limited and Contributors
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# SPDX-FileCopyrightText: Copyright 2019-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
 #
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -466,6 +468,10 @@ if(${VKB_VULKAN_DEBUG})
     target_compile_definitions(${PROJECT_NAME} PUBLIC VKB_VULKAN_DEBUG)
 endif()
 
+if(${VKB_RENDERDOC_CAPTURE_LAYER})
+    target_compile_definitions(${PROJECT_NAME} PUBLIC VKB_RENDERDOC_CAPTURE_LAYER)
+endif()
+
 if(${VKB_ENABLE_PORTABILITY})
     message(STATUS "Vulkan Portability Enumeration and Portability Subset extensions are enabled")
     target_compile_definitions(${PROJECT_NAME} PUBLIC VKB_ENABLE_PORTABILITY)
@@ -486,6 +492,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC $<TARGET_PROPERTY:plugins,INCL
 # Put them on the framework target so every sample (which links against framework)
 # inherits them without per-sample CMake tweaks.
 get_filename_component(NGSDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+include("${NGSDK_ROOT}/sdk/cmake/ffx_output_root.cmake")
 target_include_directories(${PROJECT_NAME} SYSTEM PUBLIC
     ${NGSDK_ROOT}/sdk/include
     ${NGSDK_ROOT}/ffx-api/include/ffx_api)
@@ -504,7 +511,8 @@ if(DEFINED FFX_PLATFORM_NAME AND TARGET ${SDK_LIB_NAME})
         SPIRV-Tools-opt
         SPIRV-Tools)
 else()
-    message(STATUS "NSS SDK: standalone build — linking framework against prebuilt binaries in bin/")
+    ffx_set_output_root("${NGSDK_ROOT}")
+    message(STATUS "NSS SDK: standalone build — linking framework against prebuilt binaries in ${FFX_OUTPUT_ROOT}")
 
     # Derive FFX_PLATFORM_NAME for standalone builds (not set by root CMakeLists)
     if(NOT DEFINED FFX_PLATFORM_NAME)
@@ -530,29 +538,67 @@ else()
         set(_lib_ext    ".a")
     endif()
 
-    # Prebuilt binaries are shipped as Debug ("d" postfix) and Release (no postfix).
-    set(_cfg_postfix "$<$<CONFIG:Debug>:d>")
-    set(NGSDK_FFX_SDK_LIB_DIR "${NGSDK_ROOT}/bin/ffx_sdk/${FFX_PLATFORM_NAME}")
-
-    target_link_libraries(${PROJECT_NAME} PUBLIC
-        "${NGSDK_ROOT}/bin/${_lib_prefix}ngsdk_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}")
-
-    if(EXISTS "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}arm_capture_${FFX_PLATFORM_NAME}${_lib_ext}"
-       OR EXISTS "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}arm_capture_${FFX_PLATFORM_NAME}d${_lib_ext}")
-        target_link_libraries(${PROJECT_NAME} PUBLIC
-            "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}arm_capture_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}")
+    get_property(_sample_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    set(_sample_configs Release)
+    if(_sample_multi_config)
+        set(_sample_configs ${CMAKE_CONFIGURATION_TYPES})
+    elseif(CMAKE_BUILD_TYPE)
+        set(_sample_configs "${CMAKE_BUILD_TYPE}")
     endif()
 
-    target_link_libraries(${PROJECT_NAME} PUBLIC
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_logging${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_spdlog${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_backend_vk_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_nss_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_frameinterpolation_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_opticalflow_${FFX_PLATFORM_NAME}${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}ffx_tinyexr${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}SPIRV-Tools-opt${_cfg_postfix}${_lib_ext}"
-        "${NGSDK_FFX_SDK_LIB_DIR}/${_lib_prefix}SPIRV-Tools${_cfg_postfix}${_lib_ext}")
+    set(_sdk_lib_prefix "${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/${_lib_prefix}")
+    foreach(_sample_config IN LISTS _sample_configs)
+        string(TOUPPER "${_sample_config}" _sdk_config)
+        if(ANDROID AND NGSDK_ANDROID_USE_RELEASE_PREBUILT)
+            set(_sdk_config RELEASE)
+        endif()
+
+        set(_lib_suffix "${_lib_ext}")
+        if(_sdk_config STREQUAL "DEBUG")
+            set(_lib_suffix "d${_lib_ext}")
+        elseif(_sdk_config STREQUAL "RELWITHDEBINFO")
+            set(_lib_suffix "drel${_lib_ext}")
+        endif()
+
+        set(_sdk_archive "${FFX_OUTPUT_ROOT}/${_lib_prefix}ngsdk_${FFX_PLATFORM_NAME}${_lib_suffix}")
+        set(_sdk_archives "${_sdk_archive}")
+        set(_capture_archive "${_sdk_lib_prefix}arm_capture_${FFX_PLATFORM_NAME}${_lib_suffix}")
+        if(EXISTS "${_capture_archive}")
+            list(APPEND _sdk_archives "${_capture_archive}")
+        endif()
+
+        set(_logging_archive "${_sdk_lib_prefix}ffx_logging${_lib_suffix}")
+        list(APPEND _sdk_archives "${_logging_archive}")
+        set(_spdlog_marker "${_logging_archive}.spdlog")
+        # Older SDK archives have no marker and always require spdlog.
+        set(_sdk_spdlog_enabled 1)
+        if(EXISTS "${_spdlog_marker}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_spdlog_marker}")
+            file(READ "${_spdlog_marker}" _sdk_spdlog_enabled)
+            string(STRIP "${_sdk_spdlog_enabled}" _sdk_spdlog_enabled)
+            if(NOT _sdk_spdlog_enabled MATCHES "^[01]$")
+                message(FATAL_ERROR "Invalid SDK spdlog setting in ${_spdlog_marker}; expected 0 or 1.")
+            endif()
+        endif()
+        if(_sdk_spdlog_enabled)
+            list(APPEND _sdk_archives "${_sdk_lib_prefix}ffx_spdlog${_lib_suffix}")
+        endif()
+
+        list(APPEND _sdk_archives
+            "${_sdk_lib_prefix}ffx_backend_vk_${FFX_PLATFORM_NAME}${_lib_suffix}"
+            "${_sdk_lib_prefix}ffx_nss_${FFX_PLATFORM_NAME}${_lib_suffix}"
+            "${_sdk_lib_prefix}ffx_frameinterpolation_${FFX_PLATFORM_NAME}${_lib_suffix}"
+            "${_sdk_lib_prefix}ffx_opticalflow_${FFX_PLATFORM_NAME}${_lib_suffix}"
+            "${_sdk_lib_prefix}ffx_tinyexr${_lib_suffix}"
+            "${_sdk_lib_prefix}SPIRV-Tools-opt${_lib_suffix}"
+            "${_sdk_lib_prefix}SPIRV-Tools${_lib_suffix}")
+
+        if(_sample_multi_config)
+            target_link_libraries(${PROJECT_NAME} PUBLIC "$<$<CONFIG:${_sample_config}>:${_sdk_archives}>")
+        else()
+            target_link_libraries(${PROJECT_NAME} PUBLIC ${_sdk_archives})
+        endif()
+    endforeach()
 endif()
 
 # Link third party libraries

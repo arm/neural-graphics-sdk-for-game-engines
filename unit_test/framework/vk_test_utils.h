@@ -17,6 +17,24 @@ namespace unit_test::vk
 {
     void SetShaderDirectory(const std::string& shaderDirectory);
 
+    struct VulkanDeviceFeatures
+    {
+        bool shaderInt16                       = false;
+        bool fragmentStoresAndAtomics          = false;
+        bool shaderStorageImageExtendedFormats = false;
+        bool storageBuffer8BitAccess           = false;
+        bool shaderInt8                        = false;
+        bool fp16Supported                     = false;
+        bool synchronization2                  = false;
+        bool tensors                           = false;
+        bool shaderTensorAccess                = false;
+        bool computeStageSupportsTensor        = false;
+        bool fragmentStageSupportsTensor       = false;
+        bool dataGraph                         = false;
+        bool dataGraphShaderModule             = false;
+        bool dataGraphOpticalFlow              = false;
+    };
+
     struct VulkanContext
     {
         VkInstance                       instance         = VK_NULL_HANDLE;
@@ -26,6 +44,7 @@ namespace unit_test::vk
         uint32_t                         queueFamilyIndex = 0;
         VkCommandPool                    commandPool      = VK_NULL_HANDLE;
         VkPhysicalDeviceMemoryProperties memoryProperties{};
+        VulkanDeviceFeatures             enabledFeatures{};
         PFN_vkGetInstanceProcAddr        getInstanceProcAddr = nullptr;
         PFN_vkGetDeviceProcAddr          getDeviceProcAddr   = nullptr;
     };
@@ -61,6 +80,11 @@ namespace unit_test::vk
     bool        EnumerateVulkanDevices(std::vector<VulkanPhysicalDeviceInfo>& devices, std::string* errorMessage);
     bool        InitializeVulkanContext(VulkanContext& context, std::string* errorMessage);
     void        DestroyVulkanContext(VulkanContext& context);
+    bool        SupportsR11G11B10StorageImage(const VulkanContext& context);
+    bool        CheckCommonNeuralShaderCapabilities(const VulkanContext& context,
+                                                    bool                 firstStageUsesCompute,
+                                                    bool                 secondStageUsesCompute,
+                                                    std::string&         unavailableReason);
 
     bool BeginCommandBuffer(VulkanContext& context, VkCommandBuffer& commandBuffer, std::string* errorMessage);
     bool SubmitCommandBuffer(VulkanContext& context, VkCommandBuffer commandBuffer, std::string* errorMessage);
@@ -82,7 +106,10 @@ namespace unit_test::vk
     bool ReadbackRgba8Image(VulkanContext& context, Image& image, std::vector<uint8_t>& rgbaData, std::string* errorMessage);
 
     ffxCreateBackendVKDesc BuildBackendDesc(const VulkanContext& context);
+    VkImageUsageFlags      GetOutputImageUsageFlags(bool usesCompute);
     FfxApiResource         MakeApiImageResource(const Image& image, uint32_t additionalUsage, uint32_t state);
+    FfxApiResource         PrepareApiInputImageResource(VkCommandBuffer commandBuffer, Image& image);
+    FfxApiResource         PrepareApiOutputImageResource(VkCommandBuffer commandBuffer, Image& image, bool usesCompute);
     FfxResource            MakeFfxImageResource(const Image& image, FfxResourceUsage additionalUsage, FfxResourceStates state, const char* name);
 
     bool PixelHasColor(const std::vector<uint8_t>& rgbaData, uint32_t width, uint32_t x, uint32_t y, uint8_t minRed, uint8_t maxBlue);

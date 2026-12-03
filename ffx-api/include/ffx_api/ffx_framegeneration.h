@@ -37,6 +37,9 @@
 extern "C" {
 #endif
 
+/// Compute flags for enabled Frame Interpolation stages require FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON.
+/// The compute selector for an omitted debug view is ignored.
+/// Other requests for unbuilt compute stages return FFX_API_RETURN_ERROR_PARAMETER.
 /// @ingroup ffxFrameGeneration
 enum FfxApiCreateContextFramegenerationFlags
 {
@@ -50,19 +53,19 @@ enum FfxApiCreateContextFramegenerationFlags
         (1 << 4),  ///< A bit indicating if the input color data provided to all inputs is using a high-dynamic range.
     FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE =
         (1 << 5),  ///< A bit indicating that warp stages (MV TP1 + flow TM1) should run as compute jobs. When unset, fragment jobs are used.
-    FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE =
-        (1 << 6),  ///< A bit indicating that fill holes stages (TP1 + TM1) should run as compute jobs. When unset, fragment jobs are used.
+    FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE = (1 << 6),  ///< Use a compute job to fill holes in TM1. When unset, the fragment job is used.
     FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE =
         (1 << 7),  ///< A bit indicating that the pre-process stage should run as a compute job. When unset, the fragment job is used.
     FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE =
         (1 << 8),  ///< A bit indicating that the postprocess stage should run as a compute job. When unset, the fragment job is used.
-    FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE =
-        (1 << 9),  ///< A bit indicating that the debug view stage should run as a compute job. When unset, the fragment job is used.
+    FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE = (1 << 9),  ///< Select compute debug view; ignored when debug view was not built.
+    /// Select all Frame Interpolation compute stages; an omitted debug view is ignored.
     FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE = FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE | FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE |
                                                  FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE |
                                                  FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE,  ///< All selectable stages run as compute jobs.
-    FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE =
-        (1 << 11),  ///< A bit indicating that motion vector hints should be generated in a compute shader. When unset, the fragment shader is used.
+    /// Select compute for enabled motion-vector hints. Requires OPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=ON
+    /// even without ENABLE_MV_HINTS; the selector itself does not enable hints.
+    FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE      = (1 << 11),
     FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS       = (1 << 19),  ///< A bit indicating that optical flow motion vector hints are enabled
     FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH = (1 << 17),  ///< A bit indicating that the SDK manages the previous depth internally.
     FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR = (1 << 18),  ///< A bit indicating that the SDK manages the previous color internally.
@@ -71,8 +74,9 @@ enum FfxApiCreateContextFramegenerationFlags
 /// @ingroup ffxFrameGeneration
 enum FfxApiDispatchFramegenerationFlags
 {
-    FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW =
-        (1 << 0),  ///< A bit indicating that the generated output resource will contain debug views with relevant information.
+    /// Draw debug information into the generated output. If debug view was not built,
+    /// this flag is ignored with one warning per context; normal frame generation continues.
+    FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW = (1 << 0),
     FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY =
         (1 << 1),  ///< A bit indicating that the context should only run frame interpolation and not modify the swapchain.
     FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME  = (1 << 2),  ///< A bit indicating that the generated frame will be dumped to disk.

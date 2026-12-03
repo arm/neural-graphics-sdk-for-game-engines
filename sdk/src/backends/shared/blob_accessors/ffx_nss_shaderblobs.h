@@ -37,6 +37,12 @@ extern "C" {
 FfxErrorCode nssGetPermutationBlobByIndex(
     FfxNssPass passId, uint32_t permutationOptions, FfxShaderBlob* outShaderBlob, FfxShaderBlob* outVertBlob, FfxDataGraphBlob* outDataGraphBlob);
 
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+FfxShaderSpecialization
+nssGetShaderSpecialization(uint32_t permutationOptions);
+
 #if defined(__cplusplus)
 }
 #endif  // #if defined(__cplusplus)

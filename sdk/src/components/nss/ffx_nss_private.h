@@ -40,12 +40,11 @@ enum NssScalePresetMode
 static constexpr uint32_t NSS_SHADER_QUALITY_MODE_MASK              = 3;
 static constexpr uint32_t NSS_SHADER_PERMUTATION_QUALITY_MODE_SHIFT = 10;
 
-/// An enumeration of all the permutations that can be passed to the NSS algorithm.
+/// Options for NSS shader blob selection and pipeline specialization.
 ///
-/// NSS features are organized through a set of pre-defined compile
-/// permutation options that need to be specified. Which shader blob
-/// is returned for pipeline creation will be determined by what combination
-/// of shader permutations are enabled.
+/// JITTER_MOTION_VECTORS, LDR_MODE, and EXPOSURE_TEXTURE are supplied as
+/// Vulkan specialization constants at pipeline creation and do not select
+/// distinct shader blobs.
 ///
 /// @ingroup ffxNss
 typedef enum NssShaderPermutationOptions : uint32_t

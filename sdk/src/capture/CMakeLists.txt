@@ -14,6 +14,7 @@ target_include_directories(arm_capture_${FFX_PLATFORM_NAME}
         # VK_ARM_data_graph) instead of a host engine's stock Vulkan headers.
         ${FFX_INCLUDE_PATH}/vulkan-headers
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+        ${FFX_SHARED_PATH}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../ffx-api/include)
 
 find_package(Vulkan REQUIRED)

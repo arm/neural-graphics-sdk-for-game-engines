@@ -40,10 +40,7 @@ if(WIN32)
         -DRESAMPLE_BICUBIC={0,1}
         -DSCALE_PRESET_MODE={0,1}
         -DMANAGE_HISTORY={0,1}
-        -DUSE_EXPOSURE_TEXTURE={0,1}
-        -DNSS_JITTER_MOTION_VECTORS={0,1}
         -DNSS_SHADER_QUALITY_MODE={0,1,2}
-        -DNSS_LDR_MODE={0,1}
         -DNSS_SUPPORT_TENSOR={0,1})
 
 else()
@@ -54,10 +51,7 @@ else()
         -DRESAMPLE_BICUBIC="{0,1}"
         -DSCALE_PRESET_MODE="{0,1}"
         -DMANAGE_HISTORY="{0,1}"
-        -DUSE_EXPOSURE_TEXTURE="{0,1}"
-        -DNSS_JITTER_MOTION_VECTORS="{0,1}"
         -DNSS_SHADER_QUALITY_MODE="{0,1,2}"
-        -DNSS_LDR_MODE="{0,1}"
         -DNSS_SUPPORT_TENSOR="{0,1}"
         )
 endif()
@@ -65,6 +59,7 @@ endif()
 set(NSS_INCLUDE_ARGS
     "${FFX_GPU_PATH}"
     "${FFX_GPU_PATH}/nss")
+set(NSS_SPECIALIZATION_HEADER "${FFX_GPU_PATH}/nss/ffx_nss_shader_specialization.h")
 
 # =============================================================================
 #      Build compute shader
@@ -76,11 +71,18 @@ file(GLOB NSS_SHADERS_COMP
     "shaders/nss/*.glsl")
 list(FILTER NSS_SHADERS_COMP EXCLUDE REGEX ".*_fs\\.glsl$")
 list(FILTER NSS_SHADERS_COMP EXCLUDE REGEX ".*_vs\\.glsl$")
+if(NOT NSS_ENABLE_COMPUTE_JOB_STAGES)
+    list(FILTER NSS_SHADERS_COMP EXCLUDE REGEX ".*/ffx_nss_(pre_process|post_process|disocclusion_mask_lq|debug_view)\\.glsl$")
+endif()
+if(NOT NSS_ENABLE_DEBUG_VIEW)
+    message(STATUS "NSS_ENABLE_DEBUG_VIEW=OFF: excluding compute debug view shader (ffx_nss_debug_view.glsl)")
+    list(FILTER NSS_SHADERS_COMP EXCLUDE REGEX ".*/ffx_nss_debug_view\\.glsl$")
+endif()
 
 compile_shaders_with_depfile(
     "${FFX_SC_EXECUTABLE}"
     "${NSS_BASE_ARGS}" "${NSS_API_BASE_ARGS_COMP}" "${NSS_PERMUTATION_ARGS}" "${NSS_INCLUDE_ARGS}"
-    "${NSS_SHADERS_COMP}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_COMP)
+    "${NSS_SHADERS_COMP}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_COMP "${NSS_SPECIALIZATION_HEADER}")
 
 add_shader_output("${NSS_PERMUTATION_OUTPUTS_COMP}")
 
@@ -92,11 +94,15 @@ set(NSS_API_BASE_ARGS_FRAG
 
 file(GLOB NSS_SHADERS_FRAG
     "shaders/nss/*_fs.glsl")
+if(NOT NSS_ENABLE_DEBUG_VIEW)
+    message(STATUS "NSS_ENABLE_DEBUG_VIEW=OFF: excluding fragment debug view shader (ffx_nss_debug_view_fs.glsl)")
+    list(FILTER NSS_SHADERS_FRAG EXCLUDE REGEX ".*/ffx_nss_debug_view_fs\\.glsl$")
+endif()
 
 compile_shaders_with_depfile(
     "${FFX_SC_EXECUTABLE}"
     "${NSS_BASE_ARGS}" "${NSS_API_BASE_ARGS_FRAG}" "${NSS_PERMUTATION_ARGS}" "${NSS_INCLUDE_ARGS}"
-    "${NSS_SHADERS_FRAG}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_FRAG)
+    "${NSS_SHADERS_FRAG}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_FRAG "${NSS_SPECIALIZATION_HEADER}")
 
 add_shader_output("${NSS_PERMUTATION_OUTPUTS_FRAG}")
 
@@ -112,7 +118,7 @@ file(GLOB NSS_SHADERS_VERT
 compile_shaders_with_depfile(
     "${FFX_SC_EXECUTABLE}"
     "${NSS_BASE_ARGS}" "${NSS_API_BASE_ARGS_VERT}" "${NSS_PERMUTATION_ARGS}" "${NSS_INCLUDE_ARGS}"
-    "${NSS_SHADERS_VERT}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_VERT)
+    "${NSS_SHADERS_VERT}" "${FFX_PASS_SHADER_OUTPUT_PATH}" NSS_PERMUTATION_OUTPUTS_VERT "${NSS_SPECIALIZATION_HEADER}")
 
 add_shader_output("${NSS_PERMUTATION_OUTPUTS_VERT}")
 

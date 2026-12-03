@@ -26,11 +26,14 @@
  */
 
 #include "ffx_provider_framegenerationswapchain_vk.h"
+#include "../backends.h"
 #include <FidelityFX/host/backends/vk/ffx_vk.h>
 #include <ffx_api/ffx_framegeneration.hpp>
 #include <ffx_api/vk/ffx_api_vk.hpp>
 #include <FidelityFX/host/backends/vk/vk_wrapper.h>
 
+#include <memory>
+#include <new>
 #include <stdlib.h>
 
 static constexpr const char* ffxLogComponentName()
@@ -122,21 +125,56 @@ inline VkQueueInfoFFX convertQueueInfo(VkQueueInfoFFXAPI queueInfo)
     return info;
 }
 
+static ffxReturnCode_t CreateContextAfterVulkanInitialization(
+    const ffxProvider_FrameGenerationSwapChain_VK*  provider,
+    ffxContext*                                     context,
+    ffxCreateContextDescFrameGenerationSwapChainVK* desc,
+    Allocator&                                      alloc,
+    FfxErrorCode (*getReplacementFunctions)(FfxDevice, FfxSwapchainReplacementFunctions*),
+    FfxErrorCode (*replaceSwapchain)(FfxCommandQueue, FfxSwapchain&, const VkSwapchainCreateInfoKHR*, const VkFrameInterpolationInfoFFX*))
+{
+    void* storage = alloc.alloc(sizeof(InternalFgScContext));
+    VERIFY(storage, FFX_API_RETURN_ERROR_MEMORY);
+    InternalFgScContext* internal_context = ::new (storage) InternalFgScContext{};
+    auto                 rollback         = [&](InternalFgScContext* owned) {
+        owned->~InternalFgScContext();
+        alloc.dealloc(owned, sizeof(InternalFgScContext));
+    };
+    std::unique_ptr<InternalFgScContext, decltype(rollback)> owner(internal_context, rollback);
+    internal_context->header.provider = provider;
+
+    internal_context->frameInterpolationInfo.physicalDevice    = desc->physicalDevice;
+    internal_context->frameInterpolationInfo.device            = desc->device;
+    internal_context->frameInterpolationInfo.gameQueue         = convertQueueInfo(desc->gameQueue);
+    internal_context->frameInterpolationInfo.asyncComputeQueue = convertQueueInfo(desc->asyncComputeQueue);
+    internal_context->frameInterpolationInfo.presentQueue      = convertQueueInfo(desc->presentQueue);
+    internal_context->frameInterpolationInfo.imageAcquireQueue = convertQueueInfo(desc->imageAcquireQueue);
+    internal_context->frameInterpolationInfo.pAllocator        = desc->allocator;
+
+    TRY2(getReplacementFunctions(internal_context->frameInterpolationInfo.device, &internal_context->replacementFunctions));
+
+    FfxSwapchain       swapChain     = ffxGetSwapchainVK(*desc->swapchain);
+    const FfxErrorCode replaceResult = replaceSwapchain(desc->gameQueue.queue, swapChain, &desc->createInfo, &internal_context->frameInterpolationInfo);
+    *desc->swapchain                 = ffxGetVKSwapchain(swapChain);
+    TRY2(replaceResult);
+    internal_context->fiSwapChain = *desc->swapchain = ffxGetVKSwapchain(swapChain);
+
+    *context = owner.release();
+    return FFX_API_RETURN_OK;
+}
+
 ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::CreateContext(ffxContext* context, ffxCreateContextDescHeader* header, Allocator& alloc) const
 {
+    VERIFY(context, FFX_API_RETURN_ERROR_PARAMETER);
+    VERIFY(header, FFX_API_RETURN_ERROR_PARAMETER);
+
     if (auto desc = ffx::DynamicCast<ffxCreateContextDescFrameGenerationSwapChainVK>(header))
     {
+        VERIFY(desc->swapchain, FFX_API_RETURN_ERROR_PARAMETER);
         {
-            ffxCreateContextDescHeader*   contextHeader = static_cast<ffxCreateContextDescHeader*>(header);
-            const ffxCreateBackendVKDesc* backendDesc   = nullptr;
-            for (const auto* it = contextHeader->pNext; it; it = it->pNext)
-            {
-                if (it->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK)
-                {
-                    backendDesc = reinterpret_cast<const ffxCreateBackendVKDesc*>(it);
-                }
-            }
-            FFX_ASSERT_MESSAGE(backendDesc != nullptr, "No backend descriptor provided!");
+            const ffxCreateBackendVKDesc* backendDesc = nullptr;
+            TRY(ValidateBackendChain(header, false, &backendDesc));
+            VERIFY(backendDesc, FFX_API_RETURN_ERROR_PARAMETER);
 
             VkDeviceContext deviceContext       = {};
             deviceContext.vkDevice              = desc->device;
@@ -146,31 +184,11 @@ ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::CreateContext(ffxContex
             deviceContext.vkGetInstanceProcAddr = backendDesc->vkGetInstanceProcAddr;
 
             const bool wrapper_init = InitVulkanWrapper(deviceContext);
-            FFX_ASSERT(wrapper_init);
+            VERIFY(wrapper_init, FFX_API_RETURN_ERROR_RUNTIME_ERROR);
         }
 
-        InternalFgScContext* internal_context = alloc.construct<InternalFgScContext>();
-        VERIFY(internal_context, FFX_API_RETURN_ERROR_MEMORY);
-        internal_context->header.provider = this;
-
-        internal_context->frameInterpolationInfo.physicalDevice    = desc->physicalDevice;
-        internal_context->frameInterpolationInfo.device            = desc->device;
-        internal_context->frameInterpolationInfo.gameQueue         = convertQueueInfo(desc->gameQueue);
-        internal_context->frameInterpolationInfo.asyncComputeQueue = convertQueueInfo(desc->asyncComputeQueue);
-        internal_context->frameInterpolationInfo.presentQueue      = convertQueueInfo(desc->presentQueue);
-        internal_context->frameInterpolationInfo.imageAcquireQueue = convertQueueInfo(desc->imageAcquireQueue);
-        internal_context->frameInterpolationInfo.pAllocator        = desc->allocator;
-
-        FfxSwapchain swapChain = ffxGetSwapchainVK(*desc->swapchain);
-        TRY2(ffxReplaceSwapchainForFrameinterpolationVK(desc->gameQueue.queue, swapChain, &desc->createInfo, &internal_context->frameInterpolationInfo));
-        internal_context->fiSwapChain = *desc->swapchain = ffxGetVKSwapchain(swapChain);
-
-        internal_context->replacementFunctions = {};
-        TRY2(ffxGetSwapchainReplacementFunctionsVK(internal_context->frameInterpolationInfo.device, &internal_context->replacementFunctions));
-
-        *context = internal_context;
-
-        return FFX_API_RETURN_OK;
+        return CreateContextAfterVulkanInitialization(
+            this, context, desc, alloc, ffxGetSwapchainReplacementFunctionsVK, ffxReplaceSwapchainForFrameinterpolationVK);
     }
     else
     {
@@ -186,13 +204,9 @@ ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::DestroyContext(ffxConte
 
     InternalFgScContext* internal_context = reinterpret_cast<InternalFgScContext*>(*context);
 
-    // call the correct function to release the frame interpolation swapchain
-    FfxSwapchainReplacementFunctions functions = {};
-    ffxGetSwapchainReplacementFunctionsVK(internal_context->frameInterpolationInfo.device, &functions);
-
-    if (functions.destroySwapchainKHR != nullptr)
+    if (internal_context->replacementFunctions.destroySwapchainKHR != nullptr)
     {
-        functions.destroySwapchainKHR(
+        internal_context->replacementFunctions.destroySwapchainKHR(
             internal_context->frameInterpolationInfo.device, internal_context->fiSwapChain, internal_context->frameInterpolationInfo.pAllocator);
         internal_context->fiSwapChain = VK_NULL_HANDLE;
     }
@@ -203,10 +217,30 @@ ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::DestroyContext(ffxConte
         internal_context->fiSwapChain = VK_NULL_HANDLE;
     }
 
+    internal_context->~InternalFgScContext();
     alloc.dealloc(internal_context, sizeof(InternalFgScContext));
+    *context = nullptr;
 
     return FFX_API_RETURN_OK;
 }
+
+#ifdef FFX_UNIT_TEST
+FFX_API_ENTRY ffxReturnCode_t ffxCreateFrameGenerationSwapChainContextForTesting(
+    ffxContext*                                     context,
+    ffxCreateContextDescFrameGenerationSwapChainVK* desc,
+    const ffxAllocationCallbacks*                   allocationCallbacks,
+    FfxErrorCode (*getReplacementFunctions)(FfxDevice, FfxSwapchainReplacementFunctions*),
+    FfxErrorCode (*replaceSwapchain)(FfxCommandQueue, FfxSwapchain&, const VkSwapchainCreateInfoKHR*, const VkFrameInterpolationInfoFFX*))
+{
+    VERIFY(context, FFX_API_RETURN_ERROR_PARAMETER);
+    VERIFY(desc, FFX_API_RETURN_ERROR_PARAMETER);
+    VERIFY(desc->swapchain, FFX_API_RETURN_ERROR_PARAMETER);
+    *context = nullptr;
+    Allocator alloc{allocationCallbacks};
+    return CreateContextAfterVulkanInitialization(
+        &ffxProvider_FrameGenerationSwapChain_VK::Instance, context, desc, alloc, getReplacementFunctions, replaceSwapchain);
+}
+#endif
 
 ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::Configure(ffxContext* context, const ffxConfigureDescHeader* header) const
 {

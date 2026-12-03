@@ -41,7 +41,7 @@ The following documentation is available:
 - [NSS and NFRU integration troubleshooting](docs/integration_troubleshooting.md) - symptom-based input validation, debug-view interpretation, and visual examples.
 - [Sample documentation](samples/README.md) - sample dependency setup, build, run, and configuration instructions.
 - [Unit test guide](unit_test/README.md) - build and run unit tests for backend + component validation on linux/windows.
-- [Agent workflows](.agents/README.md) **(Experimental)** - SDK build, sample execution, focused tests, and dataset validation.
+- [Agent workflows](.agents/README.md) **(Experimental)** - sample execution, focused tests, dataset diagnostics, replay, and integration debugging.
 
 ---
 

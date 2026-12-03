@@ -6,11 +6,14 @@
 #include "ffx_logging.h"
 
 #include <atomic>
-#include <cstring>
-#include <cstdlib>
 #include <cstdio>
-#include <mutex>
+#include <cstring>
 #include <string>
+
+#if FFX_ENABLE_SPDLOG
+#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 #ifdef __ANDROID__
@@ -20,22 +23,35 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #endif
 #include <spdlog/spdlog.h>
+#endif
 
 static constexpr const char* ffxLogComponentName()
 {
     return "SDK";
 }
 
-static constexpr const char* DEFAULT_NULL_MSG_WARNING   = "[SDK Warning]: the log message is nullptr!";
-static constexpr uint32_t    MAX_ERROR_LOG_SIZE         = 1024;
-static constexpr size_t      STACK_LOG_MESSAGE_CAPACITY = 240;
+static constexpr const char* DEFAULT_NULL_MSG_WARNING = "[SDK Warning]: the log message is nullptr!";
+static constexpr uint32_t    MAX_ERROR_LOG_SIZE       = 1024;
 
 namespace
 {
+    std::atomic<bool>     g_sdkVersionLogged{false};
+    thread_local uint32_t g_logSuppressionDepth = 0;
+
+    void invokeCallback(FfxLogMessageCallback callback, FfxMsgType type, const char* message) noexcept
+    {
+        if (callback == nullptr)
+        {
+            return;
+        }
+
+        callback(type, message);
+    }
+
+#if FFX_ENABLE_SPDLOG
+    constexpr size_t                STACK_LOG_MESSAGE_CAPACITY = 240;
     std::once_flag                  g_loggerInitialization;
     std::shared_ptr<spdlog::logger> g_logger;
-    std::atomic<bool>               g_sdkVersionLogged{false};
-    thread_local uint32_t           g_logSuppressionDepth = 0;
 
     spdlog::level::level_enum getLogLevel()
     {
@@ -102,24 +118,10 @@ namespace
         }
     }
 
-}  // namespace
-
-namespace
-{
     bool ensureLogger() noexcept
     {
         std::call_once(g_loggerInitialization, initializeLogger);
         return g_logger != nullptr;
-    }
-
-    void invokeCallback(FfxLogMessageCallback callback, FfxMsgType type, const char* message) noexcept
-    {
-        if (callback == nullptr)
-        {
-            return;
-        }
-
-        callback(type, message);
     }
 
     void logMessage(const char* component, FfxMsgType type, const char* message) noexcept
@@ -159,6 +161,11 @@ namespace
             g_logger->log(level, spdlog::string_view_t(formattedMessage.data(), formattedMessage.size()));
         }
     }
+#else
+    void logMessage(const char*, FfxMsgType, const char*) noexcept
+    {
+    }
+#endif
 }  // namespace
 
 FfxScopedLogSuppression::FfxScopedLogSuppression(bool enabled) noexcept
@@ -287,6 +294,7 @@ const char* ffxGetSurfaceFormatName(FfxSurfaceFormat format) noexcept
         FFX_FORMAT_NAME(R8_TYPELESS);
         FFX_FORMAT_NAME(R8G8_TYPELESS);
         FFX_FORMAT_NAME(R32_TYPELESS);
+        FFX_FORMAT_NAME(B10G10R10A2_UNORM);
 #undef FFX_FORMAT_NAME
     default:
         return "UNKNOWN";

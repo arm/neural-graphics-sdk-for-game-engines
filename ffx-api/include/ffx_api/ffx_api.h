@@ -61,6 +61,11 @@ typedef uint32_t ffxReturnCode_t;
 #define FFX_API_EFFECT_ID_GENERAL 0x00000000u
 
 // Base Descriptor types
+// Descriptor chains must terminate with null and contain at most 64 structures,
+// including the root. Cycles, overlong chains and repeated version overrides
+// return FFX_API_RETURN_ERROR_PARAMETER in all build configurations.
+// Repeated or conflicting backend descriptors in a create chain return
+// FFX_API_RETURN_ERROR.
 typedef uint64_t ffxStructType_t;
 typedef struct ffxApiHeader
 {

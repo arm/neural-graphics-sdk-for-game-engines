@@ -45,7 +45,7 @@ endif()
 # Pre-compile shaders
 set(FFX_AUTO_COMPILE_SHADERS ON CACHE BOOL "Compile shaders automatically as a prebuild step.")
 
-if(CMAKE_GENERATOR STREQUAL "Ninja")
+if(CMAKE_GENERATOR STREQUAL "Ninja" OR CMAKE_GENERATOR STREQUAL "Ninja Multi-Config")
     set(USE_DEPFILE TRUE)
 else()
     set(USE_DEPFILE FALSE)
@@ -69,19 +69,23 @@ if (NOT FFX_FSR3_AS_LIBRARY)
 		set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} /Z7 /Od")
 	endif()
 
-	# Write both debug and release versions of the static libs to the /bin folder as they are uniquely named
+	# Write both debug and release versions of the static libs to the output root as they are uniquely named
 	# Use platform-specific directory to avoid conflicts between different architectures
-	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY   ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
+	include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ffx_output_root.cmake")
+	ffx_set_output_root("${CMAKE_HOME_DIRECTORY}")
+	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY   ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_DEBUG   ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+	set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_MINSIZEREL ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
 
 	if (FFX_BUILD_AS_DLL)
-		# Write both debug and release versions of the dlls to the /bin folder as they are uniquely named
-		set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
-		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk/${FFX_PLATFORM_NAME}/)
+		# Write both debug and release versions of the dlls to the output root as they are uniquely named
+		set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG   ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
+		set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL ${FFX_OUTPUT_ROOT}/ffx_sdk/${FFX_PLATFORM_NAME}/)
 		set_property(DIRECTORY APPEND PROPERTY COMPILE_DEFINITIONS FFX_BUILD_AS_DLL)
 	endif()
 endif()
@@ -113,7 +117,6 @@ endif()
 
 set(FFX_INCLUDE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(FFX_LIB_PATH ${CMAKE_CURRENT_SOURCE_DIR}/libs)
-set(FFX_BIN_PATH ${CMAKE_CURRENT_SOURCE_DIR}/bin/ffx_sdk)
 set(FFX_SHARED_PATH ${CMAKE_CURRENT_SOURCE_DIR}/src/shared)
 set(FFX_HOST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/include/FidelityFX/host)
 set(FFX_GPU_PATH ${CMAKE_CURRENT_SOURCE_DIR}/include/FidelityFX/gpu)
@@ -125,7 +128,19 @@ add_subdirectory(third_party)
 
 add_library(ffx_logging STATIC "${FFX_SHARED_PATH}/ffx_logging.cpp" "${FFX_SHARED_PATH}/ffx_logging.h")
 target_include_directories(ffx_logging PUBLIC "${FFX_SHARED_PATH}" PRIVATE "${FFX_INCLUDE_PATH}")
-target_link_libraries(ffx_logging PRIVATE ffx::spdlog)
+target_compile_definitions(ffx_logging PRIVATE FFX_ENABLE_SPDLOG=$<BOOL:${FFX_ENABLE_SPDLOG}>)
+if(FFX_ENABLE_SPDLOG)
+    target_link_libraries(ffx_logging PRIVATE ffx::spdlog)
+endif()
+
+# Record the sink setting next to the archive only after that archive is built.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ffx_logging.spdlog"
+     CONTENT "$<BOOL:${FFX_ENABLE_SPDLOG}>\n")
+add_custom_command(TARGET ffx_logging POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_BINARY_DIR}/ffx_logging.spdlog" "$<TARGET_FILE:ffx_logging>.spdlog"
+    VERBATIM)
+
 if(MSVC)
     target_compile_options(ffx_logging PRIVATE /EHs-c-)
     target_compile_definitions(ffx_logging PRIVATE _HAS_EXCEPTIONS=0)
@@ -181,6 +196,8 @@ if(FFX_CAPTURE_ENABLED)
 	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/src/capture)
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/optional_shader_stages.cmake")
+
 if(FFX_NSS OR FFX_ALL)
 	message(STATUS "Component FFX_NSS=ON")
 	add_subdirectory(${FFX_COMPONENTS_PATH}/nss)
@@ -231,6 +248,11 @@ endif()
 option(BUILD_TOOLS "Build the tools" OFF)
 message(STATUS "Build tools: ${BUILD_TOOLS}")
 if(BUILD_TOOLS)
+	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_HOME_DIRECTORY}/bin")
+	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_HOME_DIRECTORY}/bin")
+	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_HOME_DIRECTORY}/bin")
+	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_HOME_DIRECTORY}/bin")
+	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_HOME_DIRECTORY}/bin")
 	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_shader_compiler)
 	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_model_parser)
 	if(NOT FFX_CAPTURE_ENABLED)

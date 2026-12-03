@@ -12,6 +12,8 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+#include "LayerPropertyEnumeration.h"
+
 #include <assert.h>
 #include <cstring>
 
@@ -141,12 +143,13 @@ static constexpr const char* kLayerName = "VK_LAYER_ARM_NG";
 //   - VK_KHR_deferred_host_operations
 struct NGFeatureChainNodes
 {
-    VkPhysicalDeviceFeatures2                       features2;
-    VkPhysicalDeviceTensorFeaturesARM               tensor;
-    VkPhysicalDeviceDataGraphFeaturesARM            graph;
-    VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM opticalFlow;
-    VkPhysicalDeviceSynchronization2Features        sync2;
-    VkPhysicalDeviceTimelineSemaphoreFeatures       timeline;
+    VkPhysicalDeviceFeatures2                             features2;
+    VkPhysicalDeviceTensorFeaturesARM                     tensor;
+    VkPhysicalDeviceDataGraphFeaturesARM                  graph;
+    VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM       opticalFlow;
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT replicatedComposites;
+    VkPhysicalDeviceSynchronization2Features              sync2;
+    VkPhysicalDeviceTimelineSemaphoreFeatures             timeline;
 
     NGFeatureChainNodes()
     {
@@ -166,6 +169,10 @@ struct NGFeatureChainNodes
         opticalFlow.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_OPTICAL_FLOW_FEATURES_ARM;
         opticalFlow.pNext = nullptr;
 
+        std::memset(&replicatedComposites, 0, sizeof(replicatedComposites));
+        replicatedComposites.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT;
+        replicatedComposites.pNext = nullptr;
+
         std::memset(&sync2, 0, sizeof(sync2));
         sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
         sync2.pNext = nullptr;
@@ -177,11 +184,12 @@ struct NGFeatureChainNodes
 
     void LinkForQuery()
     {
-        features2.pNext   = &tensor;
-        tensor.pNext      = &graph;
-        graph.pNext       = &opticalFlow;
-        opticalFlow.pNext = &sync2;
-        sync2.pNext       = &timeline;
+        features2.pNext            = &tensor;
+        tensor.pNext               = &graph;
+        graph.pNext                = &opticalFlow;
+        opticalFlow.pNext          = &replicatedComposites;
+        replicatedComposites.pNext = &sync2;
+        sync2.pNext                = &timeline;
     }
 };
 
@@ -212,7 +220,9 @@ struct ExtensionFlags
 {
     bool tensors;
     bool data_graph;
+    bool data_graph_shader_module;
     bool data_graph_optical_flow;
+    bool shader_replicated_composites;
     bool sync2;
     bool extended_flags;
     bool maintenance5;
@@ -225,7 +235,8 @@ struct ExtensionFlags
     }
     bool AnyMutation() const
     {
-        return tensors || data_graph || data_graph_optical_flow || sync2 || extended_flags || maintenance5 || deferred_host_operations || timeline_semaphore;
+        return tensors || data_graph || data_graph_optical_flow || shader_replicated_composites || sync2 || extended_flags || maintenance5 ||
+               deferred_host_operations || timeline_semaphore;
     }
 };
 
@@ -360,9 +371,12 @@ static ExtensionFlags AreExtensionsSupported(VkPhysicalDevice physicalDevice, co
     ExtensionFlags out{};
     out.tensors =
         HasExtension(extensions, VK_ARM_TENSORS_EXTENSION_NAME) && features.tensor.tensors == VK_TRUE && features.tensor.shaderTensorAccess == VK_TRUE;
-    out.data_graph = HasExtension(extensions, VK_ARM_DATA_GRAPH_EXTENSION_NAME) && features.graph.dataGraph == VK_TRUE;
+    out.data_graph               = HasExtension(extensions, VK_ARM_DATA_GRAPH_EXTENSION_NAME) && features.graph.dataGraph == VK_TRUE;
+    out.data_graph_shader_module = out.data_graph && features.graph.dataGraphShaderModule == VK_TRUE;
     out.data_graph_optical_flow =
         HasExtension(extensions, VK_ARM_DATA_GRAPH_OPTICAL_FLOW_EXTENSION_NAME) && features.opticalFlow.dataGraphOpticalFlow == VK_TRUE;
+    out.shader_replicated_composites =
+        HasExtension(extensions, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME) && features.replicatedComposites.shaderReplicatedComposites == VK_TRUE;
     out.sync2                    = (deviceApiVersion >= VK_API_VERSION_1_3) || HasExtension(extensions, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     out.extended_flags           = HasExtension(extensions, kExtendedFlagsExtName);
     out.maintenance5             = HasExtension(extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
@@ -396,13 +410,11 @@ static ExtensionFlags AreExtensionsProvidedByApp(const VkDeviceCreateInfo* pCrea
     out.tensors                 = FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TENSOR_FEATURES_ARM) != nullptr;
     out.data_graph              = FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_FEATURES_ARM) != nullptr;
     out.data_graph_optical_flow = FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DATA_GRAPH_OPTICAL_FLOW_FEATURES_ARM) != nullptr;
+    out.shader_replicated_composites =
+        FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT) != nullptr;
 
-    // Tracks mere CARRIER PRESENCE on purpose: when a carrier is present we
-    // cannot append a duplicate sType (single-sType rule + VUID-06532 forbidding
-    // Sync2Features alongside Vulkan13Features), so even a carrier with the bit
-    // set to VK_FALSE must be treated as "provided" by the inject decision.
-    // The actual bit is forced to VK_TRUE separately by ForceEnableSync2InAppChain.
-    // That's why we still mark it provided even when the carrier's bit is VK_FALSE.
+    // Either Sync2Features or Vulkan13Features satisfies carrier presence
+    // (single-sType rule + VUID-06532 forbidding both in the same chain).
     out.sync2 = FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES) != nullptr ||
                 FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) != nullptr;
     // Preserve app-owned timeline carriers and their values, including VK_FALSE.
@@ -417,31 +429,30 @@ static ExtensionFlags AreExtensionsProvidedByApp(const VkDeviceCreateInfo* pCrea
     return out;
 }
 
-// When the app already has a sync2 carrier struct in the pNext chain, ensure
-// its synchronization2 bit is VK_TRUE.
-//
-// Pre-condition: at least one sync2 carrier struct is in the chain.
-static void ForceEnableSync2InAppChain(const VkDeviceCreateInfo* pCreateInfo)
+static bool IsAppSync2Enabled(const VkDeviceCreateInfo* pCreateInfo)
 {
-    // The const cast here should be safe because we only mutate the synchronization2 bits of existing carrier structs.
-    // We also throw an warning later.
-    auto* sync2 = const_cast<VkPhysicalDeviceSynchronization2Features*>(reinterpret_cast<const VkPhysicalDeviceSynchronization2Features*>(
-        FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES)));
-    auto* v13   = const_cast<VkPhysicalDeviceVulkan13Features*>(reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(
-        FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)));
+    const auto* sync2 = reinterpret_cast<const VkPhysicalDeviceSynchronization2Features*>(
+        FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES));
+    const auto* v13 = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(
+        FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES));
 
     if (sync2 && sync2->synchronization2 != VK_TRUE)
     {
-        LAYER_LOGE("CreateDevice: app-provided VkPhysicalDeviceSynchronization2Features had synchronization2=VK_FALSE; forcing to VK_TRUE for ARM ML paths");
-        sync2->synchronization2 = VK_TRUE;
+        LAYER_LOGE(
+            "CreateDevice: Vulkan ML requires synchronization2, but app-provided VkPhysicalDeviceSynchronization2Features sets synchronization2=VK_FALSE; "
+            "Vulkan ML features are not enabled and may not work properly");
+        return false;
     }
 
-    // There should be only one path reached.
     if (v13 && v13->synchronization2 != VK_TRUE)
     {
-        LAYER_LOGE("CreateDevice: app-provided VkPhysicalDeviceVulkan13Features had synchronization2=VK_FALSE; forcing to VK_TRUE for ARM ML paths");
-        v13->synchronization2 = VK_TRUE;
+        LAYER_LOGE(
+            "CreateDevice: Vulkan ML requires synchronization2, but app-provided VkPhysicalDeviceVulkan13Features sets synchronization2=VK_FALSE; "
+            "Vulkan ML features are not enabled and may not work properly");
+        return false;
     }
+
+    return true;
 }
 
 /**
@@ -496,7 +507,6 @@ static ExtensionFlags DecideInjection(const VkDeviceCreateInfo*           pCreat
     }
 
     const ExtensionFlags supported = AreExtensionsSupported(physicalDevice, table, deviceApiVersion);
-    const ExtensionFlags provided  = AreExtensionsProvidedByApp(pCreateInfo);
 
     // Keep passthrough behavior on unsupported platforms: if either ARM feature
     // is unsupported, do not add any ARM extension/feature chain nodes.
@@ -505,14 +515,22 @@ static ExtensionFlags DecideInjection(const VkDeviceCreateInfo*           pCreat
         return out;
     }
 
+    const ExtensionFlags provided = AreExtensionsProvidedByApp(pCreateInfo);
+
     // Do not inject duplicates if the feature structs are already in the chain.
-    out.tensors    = !provided.tensors;
-    out.data_graph = !provided.data_graph;
+    out.tensors                  = !provided.tensors;
+    out.data_graph               = !provided.data_graph;
+    out.data_graph_shader_module = out.data_graph && supported.data_graph_shader_module;
 
     // Optional advanced ARM features: only inject when the device supports them
     // AND the app has not already supplied the feature struct. Not injecting
     // them does not affect the base tensor/data_graph path.
     out.data_graph_optical_flow = supported.data_graph_optical_flow && !provided.data_graph_optical_flow;
+
+    if (out.AnyArmFeature() && provided.sync2 && !IsAppSync2Enabled(pCreateInfo))
+    {
+        return {};
+    }
 
     // Complete the KHR path even when the app already supplies the feature carrier.
     if (supported.timeline_semaphore)
@@ -530,22 +548,8 @@ static ExtensionFlags DecideInjection(const VkDeviceCreateInfo*           pCreat
         return out;
     }
 
-    // Interaction feature: synchronization2.
-    // - No carrier struct in chain: ask BuildEnabledFeaturesChain to inject
-    //   a fresh VkPhysicalDeviceSynchronization2Features (bit=VK_TRUE).
-    // - Carrier struct already in chain: ensure
-    //   the existing bit is VK_TRUE in place (warn on flip).
-    if (supported.sync2)
-    {
-        if (provided.sync2)
-        {
-            ForceEnableSync2InAppChain(pCreateInfo);
-        }
-        else
-        {
-            out.sync2 = true;
-        }
-    }
+    out.shader_replicated_composites = supported.shader_replicated_composites && !provided.shader_replicated_composites;
+    out.sync2                        = supported.sync2 && !provided.sync2;
 
     // Spec-required dependency extension names. Prefer maintenance5 over
     // extended_flags (the spec allows either, maintenance5 is broader and more
@@ -628,7 +632,8 @@ static const void* BuildEnabledFeaturesChain(const void* originalPNext, const Ex
 
     if (inject.data_graph)
     {
-        nodes.graph.dataGraph = VK_TRUE;
+        nodes.graph.dataGraph             = VK_TRUE;
+        nodes.graph.dataGraphShaderModule = inject.data_graph_shader_module ? VK_TRUE : VK_FALSE;
         prepend(reinterpret_cast<VkBaseOutStructure*>(&nodes.graph));
         LAYER_LOGI("CreateDevice: injecting VkPhysicalDeviceDataGraphFeaturesARM");
     }
@@ -638,6 +643,13 @@ static const void* BuildEnabledFeaturesChain(const void* originalPNext, const Ex
         nodes.opticalFlow.dataGraphOpticalFlow = VK_TRUE;
         prepend(reinterpret_cast<VkBaseOutStructure*>(&nodes.opticalFlow));
         LAYER_LOGI("CreateDevice: injecting VkPhysicalDeviceDataGraphOpticalFlowFeaturesARM");
+    }
+
+    if (inject.shader_replicated_composites)
+    {
+        nodes.replicatedComposites.shaderReplicatedComposites = VK_TRUE;
+        prepend(reinterpret_cast<VkBaseOutStructure*>(&nodes.replicatedComposites));
+        LAYER_LOGI("CreateDevice: injecting VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT");
     }
 
     if (inject.sync2)
@@ -721,6 +733,7 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateDevice(VkPhysicalDevice       
     injectIt(inject.tensors, VK_ARM_TENSORS_EXTENSION_NAME, extensions);
     injectIt(inject.data_graph, VK_ARM_DATA_GRAPH_EXTENSION_NAME, extensions);
     injectIt(inject.data_graph_optical_flow, VK_ARM_DATA_GRAPH_OPTICAL_FLOW_EXTENSION_NAME, extensions);
+    injectIt(inject.shader_replicated_composites, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME, extensions);
     // Need not to inject VK_KHR_synchronization2 because we hard-gate to deviceApiVersion >= 1.3 above, where sync2 is core and does not require an extension name.
 
     // DecideInjection has already chosen at most one of the (extended_flags, maintenance5)
@@ -829,27 +842,7 @@ VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroyDevice(VkDevice device, const VkA
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_EnumerateInstanceLayerProperties(uint32_t* pPropertyCount, VkLayerProperties* pProperties)
 {
-    if (pPropertyCount)
-        *pPropertyCount = 1;
-
-    if (pProperties)
-    {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)  // 'strncpy': MSVC-only deprecation; usage here is bounded + explicitly null-terminated.
-#endif
-        std::strncpy(pProperties->layerName, kLayerName, sizeof(pProperties->layerName) - 1);
-        pProperties->layerName[sizeof(pProperties->layerName) - 1] = '\0';
-        std::strncpy(pProperties->description, "Arm Neural Graphics Vulkan layer", sizeof(pProperties->description) - 1);
-        pProperties->description[sizeof(pProperties->description) - 1] = '\0';
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        pProperties->implementationVersion = 1;
-        pProperties->specVersion           = VK_API_VERSION_1_0;
-    }
-
-    return VK_SUCCESS;
+    return EnumerateNGLayerProperties(kLayerName, pPropertyCount, pProperties);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_EnumerateDeviceLayerProperties(VkPhysicalDevice   physicalDevice,

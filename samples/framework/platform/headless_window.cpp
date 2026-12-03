@@ -15,6 +15,11 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "headless_window.h"
 
 namespace vkb
@@ -33,7 +38,7 @@ VkSurfaceKHR HeadlessWindow::create_surface(VkInstance instance, VkPhysicalDevic
 {
 	VkSurfaceKHR surface = VK_NULL_HANDLE;
 
-	if (instance)
+	if (instance && properties.mode != Mode::Offscreen)
 	{
 		VkHeadlessSurfaceCreateInfoEXT info{};
 		info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
@@ -62,6 +67,10 @@ float HeadlessWindow::get_dpi_factor() const
 
 std::vector<const char *> HeadlessWindow::get_required_surface_extensions() const
 {
+	if (properties.mode == Mode::Offscreen)
+	{
+		return {};
+	}
 	return {VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
 }
 }        // namespace vkb

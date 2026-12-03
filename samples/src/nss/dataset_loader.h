@@ -7,9 +7,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "common/dataset_metadata.h"
 #include "core/buffer.h"
 #include "core/device.h"
 
@@ -31,7 +33,8 @@ class NSSDatasetLoader
 {
   public:
 	bool init(vkb::core::DeviceC &device, const std::string &dataset_dir,
-	          const std::string &dataset_sequence, float scale_factor, VkFormat color_format, uint32_t swapchain_count);
+	          const std::string &dataset_sequence, std::optional<float> scale_factor, VkFormat color_format, uint32_t swapchain_count,
+	          const std::string &config_path = "");
 
 	bool load_frame(int frame_index, uint32_t swapchain_index, NSSFrameParams &frame_params);
 
@@ -46,14 +49,10 @@ class NSSDatasetLoader
 	const std::string &get_ratio_dir() const;
 	bool               uses_inverted_depth() const;
 	bool               uses_infinite_far() const;
+	bool               uses_motion_vectors_jitter_cancellation() const;
 
   private:
-	struct Config
-	{
-		bool  flip_depth{false};
-		bool  override_exposure{false};
-		float exposure{1.0f};
-	};
+	using Config = vkb::sample::dataset::Config;
 
 	struct FrameMetadata
 	{
@@ -83,6 +82,7 @@ class NSSDatasetLoader
 	float      frame_rate_hz_{60.0f};
 	bool       depth_inverted_{false};
 	bool       depth_infinite_{false};
+	bool       motion_vectors_jitter_cancellation_{false};
 	Config     config_{};
 
 	std::string ratio_dir_;

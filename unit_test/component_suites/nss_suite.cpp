@@ -13,6 +13,7 @@
 #include <ffx_api/ffx_nss.h>
 #include "ffx_nss_jitter_analysis.h"
 #include "ffx_nss_private.h"
+#include "../../ffx-api/src/backends.h"
 
 #include <array>
 #include <algorithm>
@@ -24,6 +25,11 @@
 #include <limits>
 #include <string>
 #include <vector>
+
+static constexpr const char* ffxLogComponentName()
+{
+    return "NSSUnitTest";
+}
 
 namespace
 {
@@ -90,16 +96,37 @@ namespace
         diagnosticMessages.emplace_back(message);
     }
 
-    bool SupportsNssComputePostProcess(const unit_test::vk::VulkanContext& vkContext)
+    bool CheckNssShaderCapabilities(const unit_test::vk::VulkanContext& vkContext,
+                                    const uint32_t                      flags,
+                                    const FfxApiNssShaderQualityMode    qualityMode,
+                                    std::string&                        unavailableReason)
     {
-        VkPhysicalDeviceFeatures2 physicalDeviceFeatures{};
-        physicalDeviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        vkGetPhysicalDeviceFeatures2(vkContext.physicalDevice, &physicalDeviceFeatures);
+        const auto& features = vkContext.enabledFeatures;
+        if (!features.tensors || !features.dataGraph)
+        {
+            return true;
+        }
 
-        VkFormatProperties r11g11b10Properties{};
-        vkGetPhysicalDeviceFormatProperties(vkContext.physicalDevice, VK_FORMAT_B10G11R11_UFLOAT_PACK32, &r11g11b10Properties);
-        return physicalDeviceFeatures.features.shaderStorageImageExtendedFormats &&
-               (r11g11b10Properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+        const bool preProcessUsesCompute  = (flags & FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE) != 0;
+        const bool postProcessUsesCompute = (flags & FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) != 0;
+        if (!unit_test::vk::CheckCommonNeuralShaderCapabilities(vkContext, preProcessUsesCompute, postProcessUsesCompute, unavailableReason))
+        {
+            return false;
+        }
+
+        const bool useFp16 = (flags & FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT) == 0 && features.fp16Supported;
+        // Balanced and Performance postprocess permutations emit OpCapability Int16 (i16vec4) even when FP16 is disabled.
+        if ((useFp16 || qualityMode != FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY) && !features.shaderInt16)
+        {
+            unavailableReason = "shaderInt16 is unavailable on the selected Vulkan device";
+            return false;
+        }
+        if (preProcessUsesCompute && !features.shaderStorageImageExtendedFormats)
+        {
+            unavailableReason = "shaderStorageImageExtendedFormats is unavailable on the selected Vulkan device";
+            return false;
+        }
+        return true;
     }
 
     ffxReturnCode_t CreateNssContext(unit_test::vk::VulkanContext&    vkContext,
@@ -164,7 +191,7 @@ namespace
         std::array<unit_test::vk::Image, 2> output{};
         unit_test::vk::Image                debugView{};
         std::string                         error;
-        bool                                useFragmentPath = false;
+        bool                                postProcessUsesCompute = false;
 
         explicit CancellationScene(unit_test::vk::VulkanContext& device)
             : vk(device)
@@ -184,36 +211,44 @@ namespace
 
         bool Initialize(uint32_t flags, FfxApiNssShaderQualityMode quality, FfxDimensions2D render, FfxDimensions2D upscale)
         {
-            constexpr uint32_t computeFlags = FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE;
-            useFragmentPath                 = (flags & computeFlags) == 0;
-            const auto result               = CreateNssContext(vk, flags, quality, render.width, render.height, upscale.width, upscale.height, context);
+            postProcessUsesCompute = (flags & FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) != 0;
+            const auto result      = CreateNssContext(vk, flags, quality, render.width, render.height, upscale.width, upscale.height, context);
             if (result != FFX_API_RETURN_OK)
             {
                 error = "NSS cancellation context creation failed: " + std::to_string(result);
                 return false;
             }
 
-            constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            if (!unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, usage, color, &error) ||
-                !unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_R32_SFLOAT, usage, depth, &error) ||
-                !unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_R16G16_SFLOAT, usage, motion, &error))
+            constexpr VkImageUsageFlags renderedInputUsage =
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            constexpr VkImageUsageFlags motionUsage      = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            const VkImageUsageFlags     outputImageUsage = unit_test::vk::GetOutputImageUsageFlags(postProcessUsesCompute);
+            if (!unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, renderedInputUsage, color, &error) ||
+                !unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_R32_SFLOAT, renderedInputUsage, depth, &error) ||
+                !unit_test::vk::CreateImage2D(vk, render.width, render.height, VK_FORMAT_R16G16_SFLOAT, motionUsage, motion, &error))
                 return false;
             for (auto& image : output)
             {
-                if (!unit_test::vk::CreateImage2D(vk, upscale.width, upscale.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, usage, image, &error) ||
+                if (!unit_test::vk::CreateImage2D(vk, upscale.width, upscale.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, outputImageUsage, image, &error) ||
                     !unit_test::vk::ClearImage(vk, image, {0, 0, 0, 0}, &error))
                     return false;
             }
-            if (!unit_test::vk::CreateImage2D(vk, upscale.width, upscale.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, usage, debugView, &error) ||
+            if (!unit_test::vk::CreateImage2D(vk, upscale.width, upscale.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, outputImageUsage, debugView, &error) ||
                 !unit_test::vk::ClearImage(vk, debugView, {0, 0, 0, 0}, &error))
                 return false;
             // The color edge and matching depth discontinuity exercise temporal/disocclusion paths.
             return unit_test::vk::RenderTriangle(vk, color, &error) && unit_test::vk::RenderTriangle(vk, depth, &error);
         }
 
-        bool Dispatch(
-            uint32_t frame, FfxFloatCoords2D jitter, FfxFloatCoords2D scale, const std::array<float, 2>& rawMotion, bool reset, std::vector<uint8_t>& pixels)
+        bool Dispatch(uint32_t                    frame,
+                      FfxFloatCoords2D            jitter,
+                      FfxFloatCoords2D            scale,
+                      const std::array<float, 2>& rawMotion,
+                      bool                        reset,
+                      std::vector<uint8_t>&       pixels,
+                      bool                        readOutput      = false,
+                      unit_test::vk::Image*       exposureTexture = nullptr,
+                      float                       scalarExposure  = 1.0f)
         {
             if (!unit_test::vk::ClearImage(vk, motion, {rawMotion[0], rawMotion[1], 0, 0}, &error))
                 return false;
@@ -221,19 +256,16 @@ namespace
             if (!unit_test::vk::BeginCommandBuffer(vk, commands, &error))
                 return false;
 
-            auto&                 current     = output[frame % 2];
-            auto&                 previous    = output[(frame + 1) % 2];
-            const uint32_t        inputState  = useFragmentPath ? FFX_API_RESOURCE_STATE_PIXEL_READ : FFX_API_RESOURCE_STATE_COMPUTE_READ;
-            const uint32_t        outputUsage = useFragmentPath ? FFX_API_RESOURCE_USAGE_RENDERTARGET : FFX_API_RESOURCE_USAGE_UAV;
-            const uint32_t        outputState = useFragmentPath ? FFX_API_RESOURCE_STATE_RENDER_TARGET : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+            auto&                 current  = output[frame % 2];
+            auto&                 previous = output[(frame + 1) % 2];
             ffxApiDispatchDescNss desc{};
             desc.header.type            = FFX_API_DISPATCH_DESC_TYPE_NSS;
             desc.commandList            = commands;
-            desc.color                  = unit_test::vk::MakeApiImageResource(color, FFX_API_RESOURCE_USAGE_READ_ONLY, inputState);
-            desc.depth                  = unit_test::vk::MakeApiImageResource(depth, FFX_API_RESOURCE_USAGE_READ_ONLY, inputState);
-            desc.motionVectors          = unit_test::vk::MakeApiImageResource(motion, FFX_API_RESOURCE_USAGE_READ_ONLY, inputState);
-            desc.output                 = unit_test::vk::MakeApiImageResource(current, outputUsage, outputState);
-            desc.outputTm1              = unit_test::vk::MakeApiImageResource(previous, FFX_API_RESOURCE_USAGE_READ_ONLY, inputState);
+            desc.color                  = unit_test::vk::PrepareApiInputImageResource(commands, color);
+            desc.depth                  = unit_test::vk::PrepareApiInputImageResource(commands, depth);
+            desc.motionVectors          = unit_test::vk::PrepareApiInputImageResource(commands, motion);
+            desc.output                 = unit_test::vk::PrepareApiOutputImageResource(commands, current, postProcessUsesCompute);
+            desc.outputTm1              = unit_test::vk::PrepareApiInputImageResource(commands, previous);
             desc.renderSize             = {color.createInfo.extent.width, color.createInfo.extent.height};
             desc.upscaleSize            = {current.createInfo.extent.width, current.createInfo.extent.height};
             desc.jitterOffset           = {jitter.x, jitter.y};
@@ -241,12 +273,14 @@ namespace
             desc.cameraNear             = 0.1f;
             desc.cameraFar              = 1000.0f;
             desc.cameraFovAngleVertical = 1.2f;
-            desc.exposure               = 1.0f;
-            desc.frameTimeDelta         = 16.6f;
-            desc.reset                  = reset;
-            // Compare the quantized motion feature, not implementation-dependent neural output pixels.
-            desc.flags           = FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
-            desc.debugViews      = unit_test::vk::MakeApiImageResource(debugView, outputUsage, outputState);
+            desc.exposure               = scalarExposure;
+            if (exposureTexture)
+                desc.exposureTexture = unit_test::vk::PrepareApiInputImageResource(commands, *exposureTexture);
+            desc.frameTimeDelta = 16.6f;
+            desc.reset          = reset;
+            // Jitter tests compare the quantized motion feature; exposure tests use the output.
+            desc.flags           = readOutput ? 0 : FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
+            desc.debugViews      = unit_test::vk::PrepareApiOutputImageResource(commands, debugView, postProcessUsesCompute);
             desc.debugViewMode   = NSS_DEBUG_VIEW_MODE_TENSOR_MOTION_DETECTOR;
             const auto result    = ffxDispatch(&context, &desc.header);
             const bool submitted = unit_test::vk::SubmitCommandBuffer(vk, commands, &error);
@@ -255,7 +289,7 @@ namespace
                 error = "NSS cancellation dispatch failed: " + std::to_string(result);
                 return false;
             }
-            return submitted && unit_test::vk::ReadbackRgba8Image(vk, debugView, pixels, &error);
+            return submitted && unit_test::vk::ReadbackRgba8Image(vk, readOutput ? current : debugView, pixels, &error);
         }
     };
 
@@ -269,7 +303,7 @@ namespace
                           (exponent == 0 ? -14 : static_cast<int>(exponent) - 15) - static_cast<int>(mantissaBits));
     }
 
-    bool CompareMotionDetectorPixels(const std::vector<uint8_t>& reference, const std::vector<uint8_t>& actual, bool& equivalent)
+    bool ComparePackedHdrPixels(const std::vector<uint8_t>& reference, const std::vector<uint8_t>& actual, bool& equivalent)
     {
         UNIT_TEST_CHECK(!reference.empty() && reference.size() == actual.size() && reference.size() % 4 == 0);
         equivalent = true;
@@ -352,6 +386,42 @@ UNIT_TEST_CASE(nss_api, entry_point_contracts)
     // Failed provider lookup must clear a previously non-null output handle.
     UNIT_TEST_CHECK(context == nullptr);
 
+    ffxApiHeader cycleExtension = MakeApiHeader(0xE0000006u);
+    createHeader                = MakeApiHeader(0xE0000007u);
+    createHeader.pNext          = &cycleExtension;
+    cycleExtension.pNext        = &cycleExtension;
+    context                     = reinterpret_cast<ffxContext>(static_cast<uintptr_t>(0x1));
+    UNIT_TEST_CHECK(ffxCreateContext(&context, &createHeader, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
+    UNIT_TEST_CHECK(context == nullptr);
+
+    ffxQueryDescHeader cyclicQuery = MakeApiHeader(0xE0000008u);
+    cyclicQuery.pNext              = &cycleExtension;
+    cycleExtension.pNext           = &cyclicQuery;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &cyclicQuery) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    std::array<ffxApiHeader, 65> chain{};
+    for (size_t index = 0; index < chain.size(); ++index)
+    {
+        chain[index] = MakeApiHeader(0xE0000010u);
+        if (index > 0)
+        {
+            chain[index - 1].pNext = &chain[index];
+        }
+    }
+    chain[63].pNext = nullptr;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &chain[0]) == FFX_API_RETURN_NO_PROVIDER);
+    chain[63].pNext = &chain[64];
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &chain[0]) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    std::array<ffxOverrideVersion, 2> overrides{};
+    overrides[0].header.type        = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    overrides[1].header.type        = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    ffxQueryDescHeader versionQuery = MakeApiHeader(0xE0000011u);
+    versionQuery.pNext              = &overrides[0].header;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &versionQuery) == FFX_API_RETURN_NO_PROVIDER);
+    overrides[0].header.pNext = &overrides[1].header;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &versionQuery) == FFX_API_RETURN_ERROR_PARAMETER);
+
     context = nullptr;
     // Destroy rejects a pointer to a null context handle.
     UNIT_TEST_CHECK(ffxDestroyContext(&context, nullptr) == FFX_API_RETURN_ERROR_PARAMETER);
@@ -376,40 +446,442 @@ UNIT_TEST_CASE(nss_api, entry_point_contracts)
     UNIT_TEST_CHECK(ffxQuery(nullptr, &queryHeader) == FFX_API_RETURN_NO_PROVIDER);
 
     // Track outstanding allocations made through the provider callbacks.
-    size_t                 liveAllocations = 0;
-    ffxAllocationCallbacks allocator{};
-    allocator.pUserData = &liveAllocations;
-    allocator.alloc     = [](void* userData, uint64_t size) -> void* {
-        if (size > std::numeric_limits<size_t>::max())
-        {
-            return nullptr;
-        }
-        void* memory = std::malloc(static_cast<size_t>(size));
-        if (memory)
-        {
-            ++*static_cast<size_t*>(userData);
-        }
-        return memory;
-    };
-    allocator.dealloc = [](void* userData, void* memory) {
-        if (memory)
-        {
-            --*static_cast<size_t*>(userData);
-        }
-        std::free(memory);
+    struct AllocationState
+    {
+        size_t live             = 0;
+        size_t total            = 0;
+        size_t failOnAllocation = 0;
     };
 
-    ffxApiCreateContextDescNss description{};
-    description.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_NSS;
-    description.flags          = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED;
-    description.maxRenderSize  = {96, 96};
-    description.maxUpscaleSize = {192, 192};
-    context                    = nullptr;
+    const auto makeCallbacks = [](AllocationState& state) {
+        ffxAllocationCallbacks callbacks{};
+        callbacks.pUserData = &state;
+        callbacks.alloc     = [](void* userData, uint64_t size) -> void* {
+            if (size > std::numeric_limits<size_t>::max())
+            {
+                return nullptr;
+            }
+            auto& allocState = *static_cast<AllocationState*>(userData);
+            if (allocState.failOnAllocation > 0 && allocState.total + 1 == allocState.failOnAllocation)
+            {
+                return nullptr;
+            }
+            void* memory = std::malloc(static_cast<size_t>(size));
+            if (memory)
+            {
+                ++allocState.live;
+                ++allocState.total;
+            }
+            return memory;
+        };
+        callbacks.dealloc = [](void* userData, void* memory) {
+            if (memory)
+            {
+                auto& allocState = *static_cast<AllocationState*>(userData);
+                if (allocState.live > 0)
+                {
+                    --allocState.live;
+                }
+            }
+            std::free(memory);
+        };
+        return callbacks;
+    };
 
-    // NSS creation without a backend must fail.
-    UNIT_TEST_CHECK(ffxCreateContext(&context, &description.header, &allocator) != FFX_API_RETURN_OK);
-    // Failed creation must not publish a context or leak callback allocations.
-    UNIT_TEST_CHECK(context == nullptr && liveAllocations == 0);
+    struct FakeNssBackend
+    {
+        FfxErrorCode             createBackendContextResult  = FFX_OK;
+        FfxErrorCode             getDeviceCapabilitiesResult = FFX_OK;
+        uint32_t                 failCreateResourceCall      = 0;
+        uint32_t                 failCreatePipelineCall      = 0;
+        uint32_t                 createResourceCalls         = 0;
+        uint32_t                 createPipelineCalls         = 0;
+        uint32_t                 activeBackendContexts       = 0;
+        uint32_t                 activeResources             = 0;
+        uint32_t                 activePipelines             = 0;
+        uint32_t                 nextEffectContextId         = 1;
+        FfxDeviceCapabilities    capabilities{};
+        std::vector<FfxResource> resources = {FfxResource{}};
+
+        FakeNssBackend()
+        {
+            capabilities.maximumSupportedShaderModel       = FFX_SHADER_MODEL_6_6;
+            capabilities.fp16Supported                     = true;
+            capabilities.tensorSupported                   = true;
+            capabilities.computeSupportTensor              = true;
+            capabilities.fragmentSupportTensor             = true;
+            capabilities.dataGraphSupported                = true;
+            capabilities.fragmentStoresAndAtomicsSupported = true;
+            capabilities.r11g11b10StorageImageSupported    = true;
+        }
+
+        static FakeNssBackend& From(FfxInterface* backendInterface)
+        {
+            return *static_cast<FakeNssBackend*>(backendInterface->device);
+        }
+
+        static FfxErrorCode CreateBackendContext(FfxInterface* backendInterface, FfxEffect, FfxEffectBindlessConfig*, FfxUInt32* effectContextId)
+        {
+            auto& backend = From(backendInterface);
+            if (backend.createBackendContextResult != FFX_OK)
+            {
+                return backend.createBackendContextResult;
+            }
+            if (!effectContextId)
+            {
+                return FFX_ERROR_INVALID_POINTER;
+            }
+            *effectContextId = backend.nextEffectContextId++;
+            ++backend.activeBackendContexts;
+            return FFX_OK;
+        }
+
+        static FfxErrorCode DestroyBackendContext(FfxInterface* backendInterface, FfxUInt32)
+        {
+            auto& backend = From(backendInterface);
+            if (backend.activeBackendContexts > 0)
+            {
+                --backend.activeBackendContexts;
+            }
+            return FFX_OK;
+        }
+
+        static FfxErrorCode GetDeviceCapabilities(FfxInterface* backendInterface, FfxDeviceCapabilities* capabilities)
+        {
+            auto& backend = From(backendInterface);
+            if (backend.getDeviceCapabilitiesResult != FFX_OK)
+            {
+                return backend.getDeviceCapabilitiesResult;
+            }
+            if (!capabilities)
+            {
+                return FFX_ERROR_INVALID_POINTER;
+            }
+            *capabilities                        = backend.capabilities;
+            backendInterface->deviceCapabilities = backend.capabilities;
+            backendInterface->devCapInitialized  = true;
+            return FFX_OK;
+        }
+
+        static FfxErrorCode SetMessageCallback(FfxInterface*, FfxLogMessageCallback)
+        {
+            return FFX_OK;
+        }
+
+        static FfxErrorCode CreateResource(FfxInterface*                       backendInterface,
+                                           const FfxCreateResourceDescription* description,
+                                           FfxUInt32,
+                                           FfxResourceInternal* outResource)
+        {
+            auto& backend = From(backendInterface);
+            ++backend.createResourceCalls;
+            if (backend.failCreateResourceCall > 0 && backend.createResourceCalls == backend.failCreateResourceCall)
+            {
+                return FFX_ERROR_BACKEND_API_ERROR;
+            }
+            if (!description || !outResource)
+            {
+                return FFX_ERROR_INVALID_POINTER;
+            }
+            FfxResource created{};
+            created.resource           = reinterpret_cast<void*>(static_cast<uintptr_t>(backend.resources.size()));
+            created.description        = description->resourceDescription;
+            created.state              = description->initialState;
+            outResource->internalIndex = static_cast<int32_t>(backend.resources.size());
+            backend.resources.push_back(created);
+            ++backend.activeResources;
+            return FFX_OK;
+        }
+
+        static FfxErrorCode DestroyResource(FfxInterface* backendInterface, FfxResourceInternal resource, FfxUInt32)
+        {
+            auto& backend = From(backendInterface);
+            if (resource.internalIndex > 0 && static_cast<size_t>(resource.internalIndex) < backend.resources.size() &&
+                backend.resources[resource.internalIndex].resource != nullptr)
+            {
+                backend.resources[resource.internalIndex].resource = nullptr;
+                if (backend.activeResources > 0)
+                {
+                    --backend.activeResources;
+                }
+            }
+            return FFX_OK;
+        }
+
+        static FfxErrorCode CreatePipeline(FfxInterface* backendInterface, FfxPipelineState* outPipeline)
+        {
+            auto& backend = From(backendInterface);
+            ++backend.createPipelineCalls;
+            if (backend.failCreatePipelineCall > 0 && backend.createPipelineCalls == backend.failCreatePipelineCall)
+            {
+                return FFX_ERROR_BACKEND_API_ERROR;
+            }
+            if (!outPipeline)
+            {
+                return FFX_ERROR_INVALID_POINTER;
+            }
+            *outPipeline          = {};
+            outPipeline->pipeline = reinterpret_cast<FfxPipeline>(static_cast<uintptr_t>(backend.createPipelineCalls));
+            ++backend.activePipelines;
+            return FFX_OK;
+        }
+
+        static FfxErrorCode CreateComputePipeline(
+            FfxInterface* backendInterface, FfxEffect, FfxPass, uint32_t, const FfxPipelineDescription*, FfxUInt32, FfxPipelineState* outPipeline)
+        {
+            return CreatePipeline(backendInterface, outPipeline);
+        }
+
+        static FfxErrorCode CreateGraphicsPipeline(
+            FfxInterface* backendInterface, FfxEffect, FfxPass, uint32_t, const FfxPipelineDescription*, FfxUInt32, FfxPipelineState* outPipeline)
+        {
+            return CreatePipeline(backendInterface, outPipeline);
+        }
+
+        static FfxErrorCode CreateDataGraphPipeline(FfxInterface* backendInterface,
+                                                    FfxEffect,
+                                                    FfxPass,
+                                                    uint32_t,
+                                                    const FfxPipelineDescription*,
+                                                    FfxUInt32,
+                                                    FfxUInt32,
+                                                    FfxUInt32,
+                                                    FfxPipelineState* outPipeline)
+        {
+            return CreatePipeline(backendInterface, outPipeline);
+        }
+
+        static FfxErrorCode DestroyPipeline(FfxInterface* backendInterface, FfxPipelineState* pipeline, FfxUInt32)
+        {
+            auto& backend = From(backendInterface);
+            if (pipeline && pipeline->pipeline != nullptr)
+            {
+                *pipeline = {};
+                if (backend.activePipelines > 0)
+                {
+                    --backend.activePipelines;
+                }
+            }
+            return FFX_OK;
+        }
+
+        static FfxErrorCode RegisterResource(FfxInterface*, const FfxResource*, FfxUInt32, FfxResourceInternal* outResource)
+        {
+            if (outResource)
+            {
+                outResource->internalIndex = 1;
+            }
+            return FFX_OK;
+        }
+
+        static FfxErrorCode UnregisterResources(FfxInterface*, FfxCommandList, FfxUInt32)
+        {
+            return FFX_OK;
+        }
+
+        static FfxErrorCode StageConstantBufferData(FfxInterface*, void*, FfxUInt32, FfxConstantBuffer*)
+        {
+            return FFX_OK;
+        }
+
+        static FfxErrorCode ScheduleGpuJob(FfxInterface*, const FfxGpuJobDescription*)
+        {
+            return FFX_OK;
+        }
+
+        static FfxErrorCode ExecuteGpuJobs(FfxInterface*, FfxCommandList, FfxUInt32)
+        {
+            return FFX_OK;
+        }
+
+        ffxCreateBackendTestDesc MakeBackendDesc()
+        {
+            ffxCreateBackendTestDesc backendDesc{};
+            backendDesc.header.type                                    = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_TEST;
+            backendDesc.backendInterface.device                        = this;
+            backendDesc.backendInterface.fpCreateBackendContext        = &CreateBackendContext;
+            backendDesc.backendInterface.fpDestroyBackendContext       = &DestroyBackendContext;
+            backendDesc.backendInterface.fpGetDeviceCapabilities       = &GetDeviceCapabilities;
+            backendDesc.backendInterface.fpSetMessageCallback          = &SetMessageCallback;
+            backendDesc.backendInterface.fpCreateResource              = &CreateResource;
+            backendDesc.backendInterface.fpDestroyResource             = &DestroyResource;
+            backendDesc.backendInterface.fpCreateComputePipeline       = &CreateComputePipeline;
+            backendDesc.backendInterface.fpCreateGraphicsPipeline      = &CreateGraphicsPipeline;
+            backendDesc.backendInterface.fpCreateDataGraphPipeline     = &CreateDataGraphPipeline;
+            backendDesc.backendInterface.fpDestroyPipeline             = &DestroyPipeline;
+            backendDesc.backendInterface.fpRegisterResource            = &RegisterResource;
+            backendDesc.backendInterface.fpUnregisterResources         = &UnregisterResources;
+            backendDesc.backendInterface.fpStageConstantBufferDataFunc = &StageConstantBufferData;
+            backendDesc.backendInterface.fpScheduleGpuJob              = &ScheduleGpuJob;
+            backendDesc.backendInterface.fpExecuteGpuJobs              = &ExecuteGpuJobs;
+            return backendDesc;
+        }
+    };
+
+    struct RollbackCase
+    {
+        const char*     name;
+        bool            attachBackend;
+        bool            duplicateBackend;
+        size_t          failOnAllocation;
+        uint32_t        renderWidth;
+        FfxErrorCode    createBackendContextResult;
+        FfxErrorCode    getDeviceCapabilitiesResult;
+        bool            tensorSupported;
+        uint32_t        failCreateResourceCall;
+        uint32_t        failCreatePipelineCall;
+        ffxReturnCode_t expectedResult;
+    };
+
+    const std::array<RollbackCase, 9> rollbackCases = {{
+        {"missing backend", false, false, 0, 96, FFX_OK, FFX_OK, true, 0, 0, FFX_API_RETURN_ERROR},
+        {"duplicate backend", true, true, 0, 96, FFX_OK, FFX_OK, true, 0, 0, FFX_API_RETURN_ERROR},
+        {"provider allocation failure", true, false, 1, 96, FFX_OK, FFX_OK, true, 0, 0, FFX_API_RETURN_ERROR_MEMORY},
+        {"invalid render width", true, false, 0, 2, FFX_OK, FFX_OK, true, 0, 0, FFX_API_RETURN_ERROR_PARAMETER},
+        {"backend context failure",
+         true,
+         false,
+         0,
+         96,
+         static_cast<FfxErrorCode>(FFX_ERROR_BACKEND_API_ERROR),
+         FFX_OK,
+         true,
+         0,
+         0,
+         FFX_API_RETURN_ERROR_RUNTIME_ERROR},
+        {"device capabilities query failure",
+         true,
+         false,
+         0,
+         96,
+         FFX_OK,
+         static_cast<FfxErrorCode>(FFX_ERROR_BACKEND_API_ERROR),
+         true,
+         0,
+         0,
+         FFX_API_RETURN_ERROR_RUNTIME_ERROR},
+        {"unsupported neural capability", true, false, 0, 96, FFX_OK, FFX_OK, false, 0, 0, FFX_API_RETURN_ERROR_RUNTIME_ERROR},
+        {"partial resource creation failure", true, false, 0, 96, FFX_OK, FFX_OK, true, 3, 0, FFX_API_RETURN_ERROR_RUNTIME_ERROR},
+        {"partial pipeline creation failure", true, false, 0, 96, FFX_OK, FFX_OK, true, 0, 2, FFX_API_RETURN_ERROR_RUNTIME_ERROR},
+    }};
+
+    std::string failures;
+    for (const RollbackCase& testCase : rollbackCases)
+    {
+        AllocationState allocState{};
+        allocState.failOnAllocation      = testCase.failOnAllocation;
+        ffxAllocationCallbacks allocator = makeCallbacks(allocState);
+
+        FakeNssBackend backend{};
+        backend.createBackendContextResult   = testCase.createBackendContextResult;
+        backend.getDeviceCapabilitiesResult  = testCase.getDeviceCapabilitiesResult;
+        backend.capabilities.tensorSupported = testCase.tensorSupported;
+        backend.failCreateResourceCall       = testCase.failCreateResourceCall;
+        backend.failCreatePipelineCall       = testCase.failCreatePipelineCall;
+
+        auto backendDesc          = backend.MakeBackendDesc();
+        auto duplicateBackendDesc = backend.MakeBackendDesc();
+        if (testCase.duplicateBackend)
+        {
+            backendDesc.header.pNext = &duplicateBackendDesc.header;
+        }
+
+        ffxApiCreateContextDescNss description{};
+        description.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_NSS;
+        description.header.pNext   = testCase.attachBackend ? &backendDesc.header : nullptr;
+        description.flags          = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED;
+        description.maxRenderSize  = {testCase.renderWidth, 96};
+        description.maxUpscaleSize = {192, 192};
+        context                    = reinterpret_cast<ffxContext>(static_cast<uintptr_t>(0x1));
+
+        const ffxReturnCode_t result = ffxCreateContext(&context, &description.header, &allocator);
+        if (result != testCase.expectedResult || context != nullptr || allocState.live != 0 || backend.activeBackendContexts != 0 ||
+            backend.activeResources != 0 || backend.activePipelines != 0)
+        {
+            if (!failures.empty())
+            {
+                failures += "; ";
+            }
+            failures += testCase.name;
+        }
+    }
+    if (!failures.empty())
+    {
+        UNIT_TEST_FAIL("NSS failed-creation rollback cases failed: " + failures);
+    }
+
+    // Successful fake-backend creation must retain ownership until ffxDestroyContext releases all resources and allocations.
+    {
+        AllocationState        allocState{};
+        ffxAllocationCallbacks allocator = makeCallbacks(allocState);
+        FakeNssBackend         backend{};
+        auto                   backendDesc = backend.MakeBackendDesc();
+
+        ffxApiCreateContextDescNss description{};
+        description.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_NSS;
+        description.header.pNext   = &backendDesc.header;
+        description.flags          = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED;
+        description.maxRenderSize  = {96, 96};
+        description.maxUpscaleSize = {192, 192};
+        description.fpMessage      = CaptureApiMessage;
+        context                    = nullptr;
+
+#if !NSS_ENABLE_COMPUTE_JOB_STAGES
+        constexpr uint32_t pre              = FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE;
+        constexpr uint32_t post             = FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE;
+        const auto         initialContextId = backend.nextEffectContextId;
+        for (const auto flags : {pre, post, pre | post})
+        {
+            description.flags = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | flags;
+            diagnosticMessages.clear();
+            UNIT_TEST_CHECK(ffxCreateContext(&context, &description.header, &allocator) == FFX_API_RETURN_ERROR_PARAMETER);
+            UNIT_TEST_CHECK(context == nullptr && allocState.total == 0);
+            UNIT_TEST_CHECK(std::any_of(diagnosticMessages.begin(), diagnosticMessages.end(), [](const std::string& message) {
+                return message.find("NSS_ENABLE_COMPUTE_JOB_STAGES=ON") != std::string::npos;
+            }));
+        }
+        description.flags = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED;
+        UNIT_TEST_CHECK(backend.nextEffectContextId == initialContextId && backend.createResourceCalls == 0 && backend.createPipelineCalls == 0);
+#endif
+
+        ffxApiHeader unexpectedExtension = MakeApiHeader(FFX_API_QUERY_DESC_TYPE_NSS_GETJITTEROFFSET);
+        backendDesc.header.pNext         = &unexpectedExtension;
+        diagnosticMessages.clear();
+
+        UNIT_TEST_CHECK(ffxCreateContext(&context, &description.header, &allocator) == FFX_API_RETURN_OK);
+        UNIT_TEST_CHECK(context != nullptr && allocState.live > 0);
+        UNIT_TEST_CHECK(backend.activeBackendContexts == 1 && backend.activeResources > 0 && backend.activePipelines > 0);
+
+        const bool hasUnexpectedExtensionWarning = std::any_of(diagnosticMessages.begin(), diagnosticMessages.end(), [](const std::string& message) {
+            return message.find("unexpected extension") != std::string::npos;
+        });
+#ifdef FFXAPI_VALIDATION
+        UNIT_TEST_CHECK(hasUnexpectedExtensionWarning);
+#else
+        UNIT_TEST_CHECK(!hasUnexpectedExtensionWarning);
+#endif
+
+        ffxApiHeader cyclicExtension  = MakeApiHeader(0xE0000012u);
+        cyclicExtension.pNext         = &cyclicExtension;
+        ffxApiHeader cyclicDescriptor = MakeApiHeader(0xE0000013u);
+        cyclicDescriptor.pNext        = &cyclicExtension;
+        diagnosticMessages.clear();
+        UNIT_TEST_CHECK(ffxConfigure(&context, &cyclicDescriptor) == FFX_API_RETURN_ERROR_PARAMETER);
+        UNIT_TEST_CHECK(ffxDispatch(&context, &cyclicDescriptor) == FFX_API_RETURN_ERROR_PARAMETER);
+        UNIT_TEST_CHECK(diagnosticMessages.empty());
+
+#if !NSS_ENABLE_DEBUG_VIEW
+        ffxApiDispatchDescNss debugDispatch{};
+        debugDispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_NSS;
+        debugDispatch.flags       = FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW;
+        UNIT_TEST_CHECK(ffxDispatch(&context, &debugDispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+        UNIT_TEST_CHECK(!diagnosticMessages.empty() && diagnosticMessages.back().find("NSS_ENABLE_DEBUG_VIEW=OFF") != std::string::npos);
+#endif
+
+        UNIT_TEST_CHECK(ffxDestroyContext(&context, &allocator) == FFX_API_RETURN_OK);
+        UNIT_TEST_CHECK(context == nullptr && allocState.live == 0);
+        UNIT_TEST_CHECK(backend.activeBackendContexts == 0 && backend.activeResources == 0 && backend.activePipelines == 0);
+    }
     return true;
 }
 
@@ -462,6 +934,7 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_projection_and_history)
 
 UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature)
 {
+#if NSS_ENABLE_DEBUG_VIEW
     struct Device
     {
         unit_test::vk::VulkanContext context{};
@@ -473,7 +946,7 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature
     std::string error;
     if (!unit_test::vk::InitializeVulkanContext(device.context, &error))
         UNIT_TEST_FAIL(error);
-    const bool computePostProcessSupported = SupportsNssComputePostProcess(device.context);
+    const bool computePostProcessSupported = unit_test::vk::SupportsR11G11B10StorageImage(device.context);
 
     struct Variant
     {
@@ -485,8 +958,8 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature
     const std::array<Variant, 3>          variants     = {{
         {FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY, 0, {256, 128}, {1, 1}},
         {FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED,
-         FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE | FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE |
-             FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY,
+         FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY |
+             (NSS_ENABLE_COMPUTE_JOB_STAGES ? FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE : 0u),
          {192, 96},
          {128, -64}},
         {FFX_API_NSS_SHADER_QUALITY_MODE_PERFORMANCE, 0, {256, 128}, {-128, -64}},
@@ -501,6 +974,12 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature
         if ((variant.flags & FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) && !computePostProcessSupported)
         {
             unit_test::MarkTestSkipped("R11G11B10 storage-image support is unavailable; the NSS compute jitter-cancellation variant was not executed");
+            continue;
+        }
+        std::string unavailableReason;
+        if (!CheckNssShaderCapabilities(device.context, FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | variant.flags, variant.quality, unavailableReason))
+        {
+            unit_test::MarkTestSkipped(unavailableReason);
             continue;
         }
 
@@ -533,7 +1012,7 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature
                 else
                 {
                     bool equivalent = false;
-                    UNIT_TEST_CHECK(CompareMotionDetectorPixels(reference[frame], pixels, equivalent));
+                    UNIT_TEST_CHECK(ComparePackedHdrPixels(reference[frame], pixels, equivalent));
                     if (run == 1 && !equivalent)
                         UNIT_TEST_FAIL("Jitter cancellation motion feature differs from pre-cancelled motion: quality=" + std::to_string(variant.quality) +
                                        ", frame=" + std::to_string(frame));
@@ -543,6 +1022,92 @@ UNIT_TEST_CASE(nss_api, jitter_cancellation_matches_pre_cancelled_motion_feature
             }
         }
         UNIT_TEST_CHECK(negativeControlDiffers);
+    }
+    return true;
+#else
+    UNIT_TEST_SKIP("NSS_ENABLE_DEBUG_VIEW=OFF disables debug view readback required by this test");
+#endif
+}
+
+UNIT_TEST_CASE(nss_api, exposure_specialization_texture_and_ldr)
+{
+    struct Device
+    {
+        unit_test::vk::VulkanContext context{};
+        unit_test::vk::Image         exposure{};
+        ~Device()
+        {
+            unit_test::vk::DestroyImage(context, exposure);
+            unit_test::vk::DestroyVulkanContext(context);
+        }
+    } device;
+    std::string error;
+    if (!unit_test::vk::InitializeVulkanContext(device.context, &error) ||
+        !unit_test::vk::CreateImage2D(
+            device.context, 1, 1, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, device.exposure, &error) ||
+        !unit_test::vk::ClearImage(device.context, device.exposure, {4.0f, 0, 0, 0}, &error))
+        UNIT_TEST_FAIL(error);
+
+    struct ExposureMode
+    {
+        uint32_t flags;
+        float    scalar;
+    };
+    enum : size_t
+    {
+        HdrScalar,
+        HdrTexture,
+        LdrScalar,
+        LdrTexture,
+        HdrMatchingScalar
+    };
+    constexpr uint32_t                    computeStages = FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE;
+    const std::array<ExposureMode, 5>     modes         = {{{0u, 1.0f},
+                                                {FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE, 1.0f},
+                                                {FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE, 1.0f},
+                                                {FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE | FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE, 1.0f},
+                                                {0u, 4.0f}}};
+    const std::array<FfxFloatCoords2D, 2> jitters       = {{{-0.375f, 0.25f}, {0.375f, -0.25f}}};
+    for (uint32_t stages : {0u, computeStages})
+    {
+        if (stages && !NSS_ENABLE_COMPUTE_JOB_STAGES)
+            continue;
+        if (stages && !unit_test::vk::SupportsR11G11B10StorageImage(device.context))
+        {
+            unit_test::MarkTestSkipped("R11G11B10 storage-image support is unavailable; the NSS compute exposure variant was not executed");
+            continue;
+        }
+        std::string unavailableReason;
+        if (!CheckNssShaderCapabilities(
+                device.context, FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | stages, FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY, unavailableReason))
+        {
+            unit_test::MarkTestSkipped(unavailableReason);
+            continue;
+        }
+        std::array<std::array<std::vector<uint8_t>, 2>, 5> pixels;
+        for (size_t mode = 0; mode < modes.size(); ++mode)
+        {
+            CancellationScene scene(device.context);
+            if (!scene.Initialize(
+                    FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | stages | modes[mode].flags, FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY, {96, 96}, {192, 192}))
+                UNIT_TEST_FAIL(scene.error);
+            for (uint32_t frame = 0; frame < jitters.size(); ++frame)
+            {
+                auto* exposure = (modes[mode].flags & FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE) ? &device.exposure : nullptr;
+                if (!scene.Dispatch(frame, jitters[frame], {96, 96}, {0.005f, -0.002f}, frame == 0, pixels[mode][frame], true, exposure, modes[mode].scalar))
+                    UNIT_TEST_FAIL(scene.error);
+            }
+        }
+        bool hdrDiffers = false;
+        for (size_t frame = 0; frame < jitters.size(); ++frame)
+        {
+            bool equivalent = false;
+            UNIT_TEST_CHECK(ComparePackedHdrPixels(pixels[HdrScalar][frame], pixels[HdrTexture][frame], equivalent));
+            hdrDiffers |= !equivalent;
+            UNIT_TEST_CHECK(ComparePackedHdrPixels(pixels[HdrMatchingScalar][frame], pixels[HdrTexture][frame], equivalent) && equivalent);
+            UNIT_TEST_CHECK(ComparePackedHdrPixels(pixels[LdrScalar][frame], pixels[LdrTexture][frame], equivalent) && equivalent);
+        }
+        UNIT_TEST_CHECK(hdrDiffers);
     }
     return true;
 }
@@ -592,22 +1157,31 @@ UNIT_TEST_CASE(nss_api, create_destroy_with_flag_variants)
     const std::vector<Variant> variants = {
         {FFX_API_NSS_CONTEXT_FLAG_QUANTIZED, FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY},
         {FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY | FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT |
-             FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE | FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE,
+             FFX_API_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE |
+             (NSS_ENABLE_COMPUTE_JOB_STAGES ? FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE : 0u),
          FFX_API_NSS_SHADER_QUALITY_MODE_PERFORMANCE}};
 
-    const bool r11g11b10StorageImageSupported = SupportsNssComputePostProcess(vkContext);
+    const bool r11g11b10StorageImageSupported = unit_test::vk::SupportsR11G11B10StorageImage(vkContext);
 
     for (const Variant& variant : variants)
     {
-        ffxContext context            = nullptr;
-        const auto createResult       = CreateNssContext(vkContext, variant.flags, variant.quality, 96, 96, 192, 192, context);
         const bool computePostProcess = (variant.flags & FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) != 0;
         if (computePostProcess && !r11g11b10StorageImageSupported)
         {
+            ffxContext context      = nullptr;
+            const auto createResult = CreateNssContext(vkContext, variant.flags, variant.quality, 96, 96, 192, 192, context);
             UNIT_TEST_CHECK(createResult == FFX_API_RETURN_ERROR_PARAMETER);
             UNIT_TEST_CHECK(context == nullptr);
             continue;
         }
+        std::string unavailableReason;
+        if (!CheckNssShaderCapabilities(vkContext, variant.flags, variant.quality, unavailableReason))
+        {
+            unit_test::MarkTestSkipped(unavailableReason);
+            continue;
+        }
+        ffxContext context      = nullptr;
+        const auto createResult = CreateNssContext(vkContext, variant.flags, variant.quality, 96, 96, 192, 192, context);
         if (createResult == FFX_API_RETURN_ERROR_RUNTIME_ERROR)
         {
             unit_test::vk::DestroyVulkanContext(vkContext);
@@ -631,9 +1205,17 @@ UNIT_TEST_CASE(nss_api, capture_descriptors_rejected_when_capture_disabled)
         UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
     }
 
-    ffxContext context = nullptr;
-    const auto createResult =
-        CreateNssContext(vkContext, FFX_API_NSS_CONTEXT_FLAG_QUANTIZED, FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY, 96, 96, 192, 192, context);
+    constexpr uint32_t                   kCaptureDisabledFlags   = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED;
+    constexpr FfxApiNssShaderQualityMode kCaptureDisabledQuality = FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY;
+    std::string                          unavailableReason;
+    if (!CheckNssShaderCapabilities(vkContext, kCaptureDisabledFlags, kCaptureDisabledQuality, unavailableReason))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_SKIP(unavailableReason);
+    }
+
+    ffxContext context      = nullptr;
+    const auto createResult = CreateNssContext(vkContext, kCaptureDisabledFlags, kCaptureDisabledQuality, 96, 96, 192, 192, context);
     if (createResult == FFX_API_RETURN_ERROR_RUNTIME_ERROR)
     {
         unit_test::vk::DestroyVulkanContext(vkContext);
@@ -670,17 +1252,18 @@ UNIT_TEST_CASE(nss_api, logging_flags_and_failures_survive_the_provider)
         UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
     }
 
+    constexpr uint32_t                   kLoggingFlags   = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY;
+    constexpr FfxApiNssShaderQualityMode kLoggingQuality = FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED;
+    std::string                          unavailableReason;
+    if (!CheckNssShaderCapabilities(vkContext, kLoggingFlags, kLoggingQuality, unavailableReason))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_SKIP(unavailableReason);
+    }
+
     diagnosticMessages.clear();
     ffxContext context      = nullptr;
-    const auto createResult = CreateNssContext(vkContext,
-                                               FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY,
-                                               FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED,
-                                               96,
-                                               96,
-                                               192,
-                                               192,
-                                               context,
-                                               CaptureApiMessage);
+    const auto createResult = CreateNssContext(vkContext, kLoggingFlags, kLoggingQuality, 96, 96, 192, 192, context, CaptureApiMessage);
     if (createResult != FFX_API_RETURN_OK)
     {
         unit_test::vk::DestroyVulkanContext(vkContext);
@@ -722,21 +1305,30 @@ UNIT_TEST_CASE(nss_api, dispatch_triangle_upscale_changes_output_pixels)
         UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
     }
 
-    constexpr uint32_t kRenderWidth   = 128;
-    constexpr uint32_t kRenderHeight  = 128;
-    constexpr uint32_t kUpscaleWidth  = 256;
-    constexpr uint32_t kUpscaleHeight = 256;
+    constexpr uint32_t                   kRenderWidth            = 128;
+    constexpr uint32_t                   kRenderHeight           = 128;
+    constexpr uint32_t                   kUpscaleWidth           = 256;
+    constexpr uint32_t                   kUpscaleHeight          = 256;
+    constexpr uint32_t                   kContextFlags           = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY;
+    constexpr FfxApiNssShaderQualityMode kQualityMode            = FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY;
+    constexpr bool                       kPostProcessUsesCompute = (kContextFlags & FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE) != 0;
+
+    if (kPostProcessUsesCompute && !unit_test::vk::SupportsR11G11B10StorageImage(vkContext))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_SKIP("R11G11B10 storage-image support is unavailable on the selected Vulkan device");
+    }
+    std::string unavailableReason;
+    if (!CheckNssShaderCapabilities(vkContext, kContextFlags, kQualityMode, unavailableReason))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_SKIP(unavailableReason);
+    }
 
     ffxContext      context = nullptr;
     std::string     failureReason;
-    ffxReturnCode_t createResult = CreateNssContext(vkContext,
-                                                    FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY,
-                                                    FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY,
-                                                    kRenderWidth,
-                                                    kRenderHeight,
-                                                    kUpscaleWidth,
-                                                    kUpscaleHeight,
-                                                    context);
+    ffxReturnCode_t createResult =
+        CreateNssContext(vkContext, kContextFlags, kQualityMode, kRenderWidth, kRenderHeight, kUpscaleWidth, kUpscaleHeight, context);
     if (createResult != FFX_API_RETURN_OK)
     {
         failureReason = "CreateNssContext failed: code=" + std::to_string(static_cast<int>(createResult));
@@ -754,61 +1346,54 @@ UNIT_TEST_CASE(nss_api, dispatch_triangle_upscale_changes_output_pixels)
     {
         do
         {
-            if (!unit_test::vk::CreateImage2D(vkContext,
-                                              kRenderWidth,
-                                              kRenderHeight,
-                                              VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                              colorImage,
-                                              &errorMessage))
+            if (!unit_test::vk::CreateImage2D(
+                    vkContext,
+                    kRenderWidth,
+                    kRenderHeight,
+                    VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    colorImage,
+                    &errorMessage))
             {
                 failureReason = "CreateImage2D(color) failed: " + errorMessage;
                 break;
             }
-            if (!unit_test::vk::CreateImage2D(
-                    vkContext,
-                    kRenderWidth,
-                    kRenderHeight,
-                    VK_FORMAT_R32_SFLOAT,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    depthImage,
-                    &errorMessage))
+            if (!unit_test::vk::CreateImage2D(vkContext,
+                                              kRenderWidth,
+                                              kRenderHeight,
+                                              VK_FORMAT_R32_SFLOAT,
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                              depthImage,
+                                              &errorMessage))
             {
                 failureReason = "CreateImage2D(depth) failed: " + errorMessage;
                 break;
             }
-            if (!unit_test::vk::CreateImage2D(
-                    vkContext,
-                    kRenderWidth,
-                    kRenderHeight,
-                    VK_FORMAT_R16G16_SFLOAT,
-                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    motionImage,
-                    &errorMessage))
+            if (!unit_test::vk::CreateImage2D(vkContext,
+                                              kRenderWidth,
+                                              kRenderHeight,
+                                              VK_FORMAT_R16G16_SFLOAT,
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                              motionImage,
+                                              &errorMessage))
             {
                 failureReason = "CreateImage2D(motion) failed: " + errorMessage;
+                break;
+            }
+            const VkImageUsageFlags outputUsageFlags = unit_test::vk::GetOutputImageUsageFlags(kPostProcessUsesCompute);
+            if (!unit_test::vk::CreateImage2D(
+                    vkContext, kUpscaleWidth, kUpscaleHeight, VK_FORMAT_B10G11R11_UFLOAT_PACK32, outputUsageFlags, outputImage, &errorMessage))
+            {
+                failureReason = "CreateImage2D(output) failed: " + errorMessage;
                 break;
             }
             if (!unit_test::vk::CreateImage2D(vkContext,
                                               kUpscaleWidth,
                                               kUpscaleHeight,
                                               VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                              outputImage,
+                                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                              outputTm1Image,
                                               &errorMessage))
-            {
-                failureReason = "CreateImage2D(output) failed: " + errorMessage;
-                break;
-            }
-            if (!unit_test::vk::CreateImage2D(
-                    vkContext,
-                    kUpscaleWidth,
-                    kUpscaleHeight,
-                    VK_FORMAT_B10G11R11_UFLOAT_PACK32,
-                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    outputTm1Image,
-                    &errorMessage))
             {
                 failureReason = "CreateImage2D(outputTm1) failed: " + errorMessage;
                 break;
@@ -898,18 +1483,14 @@ UNIT_TEST_CASE(nss_api, dispatch_triangle_upscale_changes_output_pixels)
                 }
 
                 ffxApiDispatchDescNss dispatchDesc{};
-                dispatchDesc.header.type  = FFX_API_DISPATCH_DESC_TYPE_NSS;
-                dispatchDesc.header.pNext = nullptr;
-                dispatchDesc.commandList  = commandBuffer;
-                dispatchDesc.color =
-                    unit_test::vk::MakeApiImageResource(colorImage, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-                dispatchDesc.depth =
-                    unit_test::vk::MakeApiImageResource(depthImage, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-                dispatchDesc.motionVectors =
-                    unit_test::vk::MakeApiImageResource(motionImage, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-                dispatchDesc.output = unit_test::vk::MakeApiImageResource(outputImage, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-                dispatchDesc.outputTm1 =
-                    unit_test::vk::MakeApiImageResource(outputTm1Image, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+                dispatchDesc.header.type            = FFX_API_DISPATCH_DESC_TYPE_NSS;
+                dispatchDesc.header.pNext           = nullptr;
+                dispatchDesc.commandList            = commandBuffer;
+                dispatchDesc.color                  = unit_test::vk::PrepareApiInputImageResource(commandBuffer, colorImage);
+                dispatchDesc.depth                  = unit_test::vk::PrepareApiInputImageResource(commandBuffer, depthImage);
+                dispatchDesc.motionVectors          = unit_test::vk::PrepareApiInputImageResource(commandBuffer, motionImage);
+                dispatchDesc.output                 = unit_test::vk::PrepareApiOutputImageResource(commandBuffer, outputImage, kPostProcessUsesCompute);
+                dispatchDesc.outputTm1              = unit_test::vk::PrepareApiInputImageResource(commandBuffer, outputTm1Image);
                 dispatchDesc.jitterOffset           = {jitterX, jitterY};
                 dispatchDesc.upscaleSize            = {kUpscaleWidth, kUpscaleHeight};
                 dispatchDesc.renderSize             = {kRenderWidth, kRenderHeight};

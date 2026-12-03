@@ -16,9 +16,18 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include "common/vk_common.h"
+#include "gpu_selection.h"
+#include <cstddef>
+#include <functional>
+#include <optional>
 #include <ranges>
 #include <vulkan/vulkan.hpp>
 
@@ -107,12 +116,15 @@ class Instance
 	InstanceType get_handle() const;
 
 	/**
-	 * @brief Tries to find the first available discrete GPU that can render to the given surface
-	 * @param surface to test against
-	 * @param headless_surface Is surface created with VK_EXT_headless_surface
+	 * @brief Tries to find the first compatible discrete GPU, then another compatible GPU
+	 * @param surface Surface to test presentation against, or VK_NULL_HANDLE for offscreen rendering
+	 * @param is_compatible Validates and configures the sample's required capabilities before selection
 	 * @returns A valid physical device
+	 * @throws runtime_error if no compatible GPU exists or an explicit selection is incompatible
 	 */
-	PhysicalDevice<bindingType> &get_suitable_gpu(SurfaceType surface, bool headless_surface);
+	PhysicalDevice<bindingType> &get_suitable_gpu(
+	    SurfaceType                                               surface,
+	    const std::function<bool(PhysicalDevice<bindingType> &)> &is_compatible);
 
 	/**
 	 * @brief Checks if the given extension is enabled in the InstanceType
@@ -409,6 +421,15 @@ inline Instance<bindingType>::Instance(std::string const                        
 		}
 	}
 
+#ifdef VKB_RENDERDOC_CAPTURE_LAYER
+	if (!enable_layer("VK_LAYER_RENDERDOC_ARM_Capture", supported_layers, enabled_layers) &&
+	    !enable_layer("VK_LAYER_RENDERDOC_Capture", supported_layers, enabled_layers))
+	{
+		LOGE("Required RenderDoc capture layer not available, cannot run");
+		throw std::runtime_error("Required layers are missing.");
+	}
+#endif
+
 #ifdef USE_VALIDATION_LAYERS
 	// NOTE: It's important to have the validation layer as the last one here!!!!
 	//			 Otherwise, device creation fails !?!
@@ -670,68 +691,64 @@ inline typename Instance<bindingType>::InstanceType Instance<bindingType>::get_h
 }
 
 template <vkb::BindingType bindingType>
-inline PhysicalDevice<bindingType> &Instance<bindingType>::get_suitable_gpu(SurfaceType surface, bool headless_surface)
+inline PhysicalDevice<bindingType> &Instance<bindingType>::get_suitable_gpu(
+    SurfaceType                                               surface,
+    const std::function<bool(PhysicalDevice<bindingType> &)> &is_compatible)
 {
-	assert(!gpus.empty() && "No physical devices were found on the system.");
+	auto suitable = [&](const auto &gpu) {
+		bool        present             = surface == VK_NULL_HANDLE;
+		const auto &families            = gpu->get_queue_family_properties();
+		const bool  device_capabilities = detail::has_required_device_capabilities(
+            families, vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute, gpu->get_features());
+		for (uint32_t index = 0; !present && index < families.size(); ++index)
+		{
+			present = families[index].queueCount > 0 && gpu->get_handle().getSurfaceSupportKHR(index, surface);
+		}
+		if (!device_capabilities || !present)
+		{
+			LOGW("Skipping GPU {}: required graphics+compute/presentation queues or fragmentStoresAndAtomics are unavailable", gpu->get_properties().deviceName.data());
+			return false;
+		}
+		if constexpr (bindingType == BindingType::Cpp)
+		{
+			return is_compatible(*gpu);
+		}
+		else
+		{
+			return is_compatible(reinterpret_cast<PhysicalDeviceC &>(*gpu));
+		}
+	};
 
 	// A GPU can be explicitly selected via the command line (see plugins/gpu_selection.cpp), this overrides the below GPU selection algorithm
-	auto gpuIt = gpus.begin();
+	std::optional<std::size_t> explicit_index;
 	if (selected_gpu_index != ~0)
 	{
 		LOGI("Explicitly selecting GPU {}", selected_gpu_index);
-		if (selected_gpu_index > gpus.size() - 1)
-		{
-			throw std::runtime_error("Selected GPU index is not within no. of available GPUs");
-		}
-		gpuIt = gpus.begin() + selected_gpu_index;
+		explicit_index = selected_gpu_index;
 	}
-	else
+	const auto selection = detail::select_gpu_index(
+	    gpus, explicit_index,
+	    [](const auto &gpu) { return gpu->get_properties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu; },
+	    suitable);
+	switch (selection.error)
 	{
-		if (headless_surface)
-		{
-			LOGW("Using headless surface with multiple GPUs. Considered explicitly selecting the target GPU.")
-		}
-
-		// Find a discrete GPU
-#if 0
-		gpuIt = std::ranges::find_if(gpus,
-		                             [&surface](auto const &gpu) {
-			                             return (gpu->get_properties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu) &&
-			                                    std::ranges::any_of(std::views::iota(size_t(0), gpu->get_queue_family_properties().size()),
-			                                                        [&gpu, &surface](auto const &queue_idx) {
-				                                                        return gpu->get_handle().getSurfaceSupportKHR(static_cast<uint32_t>(queue_idx), surface);
-			                                                        });
-		                             });
-#else
-		gpuIt = std::ranges::find_if(gpus,
-		                             [&surface](auto const &gpu) {
-			                             auto gpu_supports_surface = [&gpu, &surface]() {
-				                             for (uint32_t queue_idx = 0; queue_idx < gpu->get_queue_family_properties().size(); ++queue_idx)
-				                             {
-					                             if (gpu->get_handle().getSurfaceSupportKHR(queue_idx, surface))
-					                             {
-						                             return true;
-					                             }
-				                             }
-				                             return false;
-			                             };
-			                             return (gpu->get_properties().deviceType == vk::PhysicalDeviceType::eDiscreteGpu) && gpu_supports_surface();
-		                             });
-#endif
-		if (gpuIt == gpus.end())
-		{
-			LOGW("Couldn't find a discrete physical device that supports the surface, picking default GPU");
-			gpuIt = gpus.begin();
-		}
+		case detail::GpuSelectionError::IndexOutOfRange:
+			throw std::runtime_error("Selected GPU index is not within no. of available GPUs");
+		case detail::GpuSelectionError::IncompatibleSelection:
+			throw std::runtime_error("Explicitly selected GPU is incompatible with the sample requirements");
+		case detail::GpuSelectionError::NoCompatibleDevice:
+			throw std::runtime_error("No compatible GPU provides the sample's required queues and capabilities");
+		case detail::GpuSelectionError::None:
+			break;
 	}
 
 	if constexpr (bindingType == BindingType::Cpp)
 	{
-		return **gpuIt;
+		return *gpus[selection.index];
 	}
 	else
 	{
-		return reinterpret_cast<vkb::core::PhysicalDeviceC &>(**gpuIt);
+		return reinterpret_cast<vkb::core::PhysicalDeviceC &>(*gpus[selection.index]);
 	}
 }
 

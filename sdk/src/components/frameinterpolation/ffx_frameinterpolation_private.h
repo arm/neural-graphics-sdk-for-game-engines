@@ -33,12 +33,10 @@
 
 #include <cstddef>
 
-/// An enumeration of all the permutations that can be passed to the FSR3 algorithm.
+/// Options for frame interpolation shader blob selection and pipeline specialization.
 ///
-/// FSR3 features are organized through a set of pre-defined compile
-/// permutation options that need to be specified. Which shader blob
-/// is returned for pipeline creation will be determined by what combination
-/// of shader permutations are enabled.
+/// JITTER_MOTION_VECTORS is supplied as a Vulkan specialization constant
+/// at pipeline creation and does not select a distinct shader blob.
 ///
 /// @ingroup ffxFrameGeneration
 typedef enum FfxFrameInterpolationShaderPermutationOptions
@@ -168,6 +166,7 @@ typedef struct FfxArmFrameInterpolationContext_Private
 
     bool firstExecution;
     bool refreshPipelineStates;
+    bool debugViewWarningLogged;
 
     FfxDataGraphTensorInfo dataGraphTensorInfo[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT];
     uint32_t               dataGraphTensorInfoCount;

@@ -38,40 +38,77 @@ static constexpr const char* ffxLogComponentName()
     return "Backends";
 }
 
-ffxReturnCode_t CreateBackend(const ffxCreateContextDescHeader* desc, bool& backendFound, FfxInterface* iface, size_t contexts, Allocator& alloc)
+ffxReturnCode_t ValidateBackendChain(const ffxCreateContextDescHeader* desc, bool backendAlreadyFound, const ffxCreateBackendVKDesc** outVkBackend)
 {
-#ifdef FFX_BACKEND_VK
-    // Reject duplicate backends before initializing an interface or allocating its scratch buffer.
-    bool vulkanBackendFound = backendFound;
-    for (const auto* it = desc->pNext; it; it = it->pNext)
+    if (outVkBackend)
     {
-        if (it->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK)
+        *outVkBackend = nullptr;
+    }
+
+    // Reject duplicate or conflicting recognized backends before initializing an interface or allocating scratch memory.
+    bool anyBackendFound = backendAlreadyFound;
+#ifdef FFX_BACKEND_VK
+    bool vulkanBackendFound = backendAlreadyFound;
+#endif
+#ifdef FFX_UNIT_TEST
+    bool testBackendFound = backendAlreadyFound;
+#endif
+
+    for (const auto* it = desc; it; it = it->pNext)
+    {
+        switch (it->type)
         {
+#ifdef FFX_BACKEND_VK
+        case FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK:
             if (vulkanBackendFound)
             {
                 ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "a Vulkan backend was provided more than once");
                 return FFX_API_RETURN_ERROR;
             }
+            if (anyBackendFound)
+            {
+                ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "more than one backend descriptor was provided");
+                return FFX_API_RETURN_ERROR;
+            }
             vulkanBackendFound = true;
-        }
-    }
+            anyBackendFound    = true;
+            if (outVkBackend)
+            {
+                *outVkBackend = reinterpret_cast<const ffxCreateBackendVKDesc*>(it);
+            }
+            break;
 #endif
-
 #ifdef FFX_UNIT_TEST
-    bool testBackendFound = backendFound;
-    for (const auto* it = desc->pNext; it; it = it->pNext)
-    {
-        if (it->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_TEST)
-        {
+        case FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_TEST:
             if (testBackendFound)
             {
                 ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "a test backend was provided more than once");
                 return FFX_API_RETURN_ERROR;
             }
+            if (anyBackendFound)
+            {
+                ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "more than one backend descriptor was provided");
+                return FFX_API_RETURN_ERROR;
+            }
             testBackendFound = true;
+            anyBackendFound  = true;
+            break;
+#endif
+        default:
+            break;
         }
     }
-#endif
+
+    return FFX_API_RETURN_OK;
+}
+
+ffxReturnCode_t CreateBackend(const ffxCreateContextDescHeader* desc, bool& backendFound, FfxInterface* iface, size_t contexts, Allocator& alloc)
+{
+    const ffxReturnCode_t chainResult = ValidateBackendChain(desc, backendFound);
+    if (chainResult != FFX_API_RETURN_OK)
+    {
+        return chainResult;
+    }
 
     for (const auto* it = desc->pNext; it; it = it->pNext)
     {
@@ -80,8 +117,6 @@ ffxReturnCode_t CreateBackend(const ffxCreateContextDescHeader* desc, bool& back
 #ifdef FFX_BACKEND_VK
         case FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK:
         {
-            backendFound = true;
-
             const auto*     backendDesc   = reinterpret_cast<const ffxCreateBackendVKDesc*>(it);
             VkDeviceContext deviceContext = {backendDesc->vkDevice,
                                              backendDesc->vkPhysicalDevice,
@@ -103,13 +138,16 @@ ffxReturnCode_t CreateBackend(const ffxCreateContextDescHeader* desc, bool& back
                 return FFX_API_RETURN_ERROR_MEMORY;
             }
             memset(scratchBuffer, 0, scratchBufferSize);
-            const FfxErrorCode ifaceResult = ffxGetInterfaceVK(iface, device, scratchBuffer, scratchBufferSize, contexts);
+            FfxInterface       createdInterface{};
+            const FfxErrorCode ifaceResult = ffxGetInterfaceVK(&createdInterface, device, scratchBuffer, scratchBufferSize, contexts);
             if (ifaceResult != FFX_OK)
             {
                 alloc.dealloc(scratchBuffer, scratchBufferSize);
                 ffxLogError(ifaceResult, "ffxGetInterfaceVK failed", "CreateBackend");
                 return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
             }
+            backendFound = true;
+            *iface       = createdInterface;
             break;
         }
 #endif  // FFX_BACKEND_VK

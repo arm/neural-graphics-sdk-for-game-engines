@@ -16,9 +16,16 @@
  * limitations under the License.
  */
 
+/*
+ * SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "window_options.h"
 
 #include <algorithm>
+#include <charconv>
+#include <system_error>
 
 #include "platform/platform.h"
 #include "platform/window.h"
@@ -35,6 +42,7 @@ WindowOptions::WindowOptions() :
                        {"fullscreen", "Run in fullscreen mode"},
                        {"headless-surface", "Run in headless surface mode. A Surface and swap-chain is still created using VK_EXT_headless_surface."},
                        {"height", "Initial window height"},
+                       {"offscreen", "Render without a display, Surface or swap-chain."},
                        {"stretch", "Stretch window to fullscreen (direct-to-display only)"},
                        {"vsync", "Force vsync {ON | OFF}. If not set samples decide how vsync is set"},
                        {"width", "Initial window width"}})
@@ -78,20 +86,37 @@ bool WindowOptions::handle_option(std::deque<std::string> &arguments)
 		arguments.pop_front();
 		return true;
 	}
-	else if (option == "height")
+	else if (option == "offscreen")
+	{
+		properties.mode = vkb::Window::Mode::Offscreen;
+		platform->set_window_properties(properties);
+
+		arguments.pop_front();
+		return true;
+	}
+	else if (option == "height" || option == "width")
 	{
 		if (arguments.size() < 2)
 		{
-			LOGE("Option \"height\" is missing the actual height!");
+			LOGE("Option \"{}\" is missing its value!", option);
 			return false;
 		}
-		uint32_t height = static_cast<uint32_t>(std::stoul(arguments[1]));
-		if (height < platform->MIN_WINDOW_HEIGHT)
+		const auto &value = arguments[1];
+		uint32_t    dimension{};
+		const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), dimension);
+		if (error != std::errc{} || end != value.data() + value.size())
 		{
-			LOGD("[Window Options] {} is smaller than the minimum height {}, resorting to minimum height", height, platform->MIN_WINDOW_HEIGHT);
-			height = platform->MIN_WINDOW_HEIGHT;
+			LOGE("Option \"{}\" requires a decimal uint32_t dimension", option);
+			return false;
 		}
-		properties.extent.height = height;
+		if (option == "height")
+		{
+			properties.extent.height = dimension;
+		}
+		else
+		{
+			properties.extent.width = dimension;
+		}
 		platform->set_window_properties(properties);
 
 		arguments.pop_front();
@@ -123,26 +148,6 @@ bool WindowOptions::handle_option(std::deque<std::string> &arguments)
 		{
 			properties.vsync = vkb::Window::Vsync::OFF;
 		}
-		platform->set_window_properties(properties);
-
-		arguments.pop_front();
-		arguments.pop_front();
-		return true;
-	}
-	else if (option == "width")
-	{
-		if (arguments.size() < 2)
-		{
-			LOGE("Option \"width\" is missing the actual width!");
-			return false;
-		}
-		uint32_t width = static_cast<uint32_t>(std::stoul(arguments[1]));
-		if (width < platform->MIN_WINDOW_WIDTH)
-		{
-			LOGD("[Window Options] {} is smaller than the minimum width {}, resorting to minimum width", width, platform->MIN_WINDOW_WIDTH);
-			width = platform->MIN_WINDOW_WIDTH;
-		}
-		properties.extent.width = width;
 		platform->set_window_properties(properties);
 
 		arguments.pop_front();

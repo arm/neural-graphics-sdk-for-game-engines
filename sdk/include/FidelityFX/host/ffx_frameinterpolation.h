@@ -102,6 +102,9 @@ struct FfxFrameInterpolationContext;
 
 /// An enumeration of bit flags used when creating a
 /// <c><i>FfxFrameInterpolationContext</i></c>. See <c><i>FfxFrameInterpolationContextDescription</i></c>.
+/// Compute flags for enabled stages require FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON.
+/// The compute selector for an omitted debug view is ignored.
+/// Other requests for unbuilt compute stages return FFX_ERROR_INVALID_ARGUMENT.
 ///
 /// @ingroup ffxFrameGeneration
 typedef enum FfxFrameInterpolationInitializationFlagBits
@@ -115,14 +118,13 @@ typedef enum FfxFrameInterpolationInitializationFlagBits
     FFX_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION = (1 << 5),
     FFX_FG_CONTEXT_FLAG_WARP_COMPUTE =
         (1 << 6),  ///< A bit indicating that warp stages (MV TP1 + flow TM1) should run as compute jobs. When unset, fragment jobs are used.
-    FFX_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE =
-        (1 << 7),  ///< A bit indicating that fill holes stages (TP1 + TM1) should run as compute jobs. When unset, fragment jobs are used.
+    FFX_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE = (1 << 7),  ///< Use a compute job to fill holes in TM1. When unset, the fragment job is used.
     FFX_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE =
         (1 << 8),  ///< A bit indicating that the preprocess stage should run as a compute job. When unset, the fragment job is used.
     FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE =
         (1 << 9),  ///< A bit indicating that the postprocess stage should run as a compute job. When unset, the fragment job is used.
-    FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE =
-        (1 << 11),  ///< A bit indicating that the debug view stage should run as a compute job. When unset, the fragment job is used.
+    FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE = (1 << 11),  ///< Select compute debug view; ignored when debug view was not built.
+    /// Select all Frame Interpolation compute stages; an omitted debug view is ignored.
     FFX_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE = FFX_FG_CONTEXT_FLAG_WARP_COMPUTE | FFX_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE |
                                              FFX_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE |
                                              FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE,  ///< Convenience: set all selectable stages to compute.
@@ -256,8 +258,9 @@ FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* 
 
 typedef enum FfxFrameInterpolationDispatchFlags
 {
-    FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW =
-        (1 << 0),  ///< A bit indicating that the interpolated output resource will contain debug views with relevant information.
+    /// Draw debug information into the interpolated output. If debug view was not built,
+    /// this flag is ignored with one warning per context; normal frame interpolation continues.
+    FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW = (1 << 0),
 } FfxFrameInterpolationDispatchFlags;
 
 typedef struct FfxFrameInterpolationDispatchDescription

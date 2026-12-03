@@ -32,8 +32,10 @@
 #include <FidelityFX/host/ffx_interface.h>
 #include <FidelityFX/host/ffx_util.h>
 #include <ffx_shader_blobs.h>
+#include <ffx_shader_specialization.h>
 
 #include "ffx_logging.h"
+#include "ffx_surface_format_utils.h"
 
 #ifdef _WIN32
 #if !defined(__UNREAL__)  // Unreal wants to include its own minimal windows .h
@@ -44,11 +46,14 @@
 #endif
 #include <vector>
 #include <array>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 // For graph shape inference
 #include "spirv-tools/libspirv.hpp"
@@ -516,6 +521,8 @@ typedef struct BackendContext_VK
         // Only used by graphics pipeline
         VkShaderModule fragShaderModule;
         VkShaderModule vertShaderModule;
+        FfxEffect      specializationEffect;
+        uint32_t       specializationOptions;
 
         RenderPass_VK renderPass[MAX_RENDER_PASS_COUNT];
         FfxUInt32     renderPassIndex;
@@ -799,7 +806,7 @@ uint32_t findMemoryTypeIndex(BackendContext_VK*     backendContext,
         for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
         {
             const auto propertyFlags = memProperties.memoryTypes[i].propertyFlags;
-            if ((memRequirements.memoryTypeBits & (1 << i)) && (propertyFlags & requestedProperties))
+            if ((memRequirements.memoryTypeBits & (1 << i)) && (propertyFlags & requestedProperties) == requestedProperties)
             {
                 bestCandidate = i;
                 outProperties = propertyFlags;
@@ -837,14 +844,288 @@ VkImageType ffxGetVKImageTypeFromResourceType(FfxResourceType type)
     case (FFX_RESOURCE_TYPE_TEXTURE1D):
         return VK_IMAGE_TYPE_1D;
     case (FFX_RESOURCE_TYPE_TEXTURE2D):
-        return VK_IMAGE_TYPE_2D;
     case (FFX_RESOURCE_TYPE_TEXTURE_CUBE):
+        return VK_IMAGE_TYPE_2D;
     case (FFX_RESOURCE_TYPE_TEXTURE3D):
         return VK_IMAGE_TYPE_3D;
     default:
         return VK_IMAGE_TYPE_MAX_ENUM;
     }
 }
+
+#define FFX_MAX_IMAGE_COPY_MIPS 14  // Will handle 4k down to 1x1
+
+namespace
+{
+    constexpr uint32_t kDepthStencilBufferCopyOffsetAlignment = 4;
+
+    struct FfxBufferImageCopyRegionVK
+    {
+        VkExtent3D extent;
+        uint32_t   layerCount;
+    };
+
+    struct FfxImageCopyRegionVK
+    {
+        VkExtent3D extent;
+        uint32_t   srcLayerCount;
+        uint32_t   dstLayerCount;
+    };
+
+    VkImageViewType ffxGetVKImageViewTypeFromResourceDescription(const FfxResourceDescription& description, bool requestArrayView)
+    {
+        switch (description.type)
+        {
+        case FFX_RESOURCE_TYPE_TEXTURE1D:
+            return (description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+        case FFX_RESOURCE_TYPE_TEXTURE2D:
+            return (description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
+            return requestArrayView ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+        case FFX_RESOURCE_TYPE_TEXTURE3D:
+            return VK_IMAGE_VIEW_TYPE_3D;
+        default:
+            return VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+        }
+    }
+
+    bool ffxCanCreateStorageImageViewVK(const FfxResourceDescription& description)
+    {
+        return description.type != FFX_RESOURCE_TYPE_TEXTURE_CUBE;
+    }
+
+    bool ffxIsCubeLayerCountValidVK(const FfxResourceDescription& description)
+    {
+        return description.type != FFX_RESOURCE_TYPE_TEXTURE_CUBE ||
+               (description.width > 0 && description.width == description.height && description.depth == 6);
+    }
+
+    uint32_t ffxGetFullMipCountVK(const FfxResourceDescription& description)
+    {
+        uint32_t maxDimension = description.width;
+        if (description.type == FFX_RESOURCE_TYPE_TEXTURE2D || description.type == FFX_RESOURCE_TYPE_TEXTURE_CUBE ||
+            description.type == FFX_RESOURCE_TYPE_TEXTURE3D)
+        {
+            maxDimension = description.height > maxDimension ? description.height : maxDimension;
+        }
+        if (description.type == FFX_RESOURCE_TYPE_TEXTURE3D)
+            maxDimension = description.depth > maxDimension ? description.depth : maxDimension;
+
+        uint32_t mipCount = 0;
+        while (maxDimension > 0)
+        {
+            ++mipCount;
+            maxDimension >>= 1;
+        }
+        return mipCount;
+    }
+
+    bool ffxIsMipCountValidVK(const FfxResourceDescription& description)
+    {
+        switch (description.type)
+        {
+        case FFX_RESOURCE_TYPE_TEXTURE1D:
+        case FFX_RESOURCE_TYPE_TEXTURE2D:
+        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
+        case FFX_RESOURCE_TYPE_TEXTURE3D:
+        {
+            const uint32_t fullMipCount = ffxGetFullMipCountVK(description);
+            return fullMipCount > 0 && (description.mipCount == 0 || description.mipCount <= fullMipCount);
+        }
+        default:
+            return true;
+        }
+    }
+
+    uint32_t ffxGetEffectiveMipCountVK(const FfxResourceDescription& description)
+    {
+        return description.mipCount > 0 ? description.mipCount : ffxGetFullMipCountVK(description);
+    }
+
+    bool ffxGetSurfaceFormatSizeVK(FfxSurfaceFormat format, uint32_t& size)
+    {
+        size = ffx::internal::getSurfaceFormatBytesPerPixel(format);
+        return size != 0;
+    }
+
+    FfxErrorCode ffxGetBufferImageCopyRegionVK(const FfxResourceDescription& src,
+                                               const FfxResourceDescription& dst,
+                                               uint32_t                      srcOffset,
+                                               FfxBufferImageCopyRegionVK&   region)
+    {
+        if (src.type != FFX_RESOURCE_TYPE_BUFFER || !ffxIsCubeLayerCountValidVK(dst))
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "invalid source buffer or destination cube description for buffer-to-image copy");
+
+        switch (dst.type)
+        {
+        case FFX_RESOURCE_TYPE_TEXTURE1D:
+            if (dst.width == 0 || dst.depth == 0)
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "destination 1D image dimensions must be nonzero");
+            region = {{dst.width, 1, 1}, dst.depth};
+            break;
+        case FFX_RESOURCE_TYPE_TEXTURE2D:
+        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
+            if (dst.width == 0 || dst.height == 0 || dst.depth == 0)
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "destination 2D or cube image dimensions must be nonzero");
+            region = {{dst.width, dst.height, 1}, dst.depth};
+            break;
+        case FFX_RESOURCE_TYPE_TEXTURE3D:
+            if (dst.width == 0 || dst.height == 0 || dst.depth == 0)
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "destination 3D image dimensions must be nonzero");
+            region = {{dst.width, dst.height, dst.depth}, 1};
+            break;
+        default:
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "unsupported destination resource type for buffer-to-image copy");
+        }
+
+        uint64_t   requiredSize = 1;
+        const auto multiply     = [&requiredSize](uint32_t factor) {
+            if (factor == 0 || requiredSize > (std::numeric_limits<uint64_t>::max)() / factor)
+                return false;
+            requiredSize *= factor;
+            return true;
+        };
+        uint32_t surfaceFormatSize = 0;
+        if (!ffxGetSurfaceFormatSizeVK(dst.format, surfaceFormatSize) || !multiply(surfaceFormatSize) || !multiply(region.extent.width) ||
+            !multiply(region.extent.height) || !multiply(region.extent.depth) || !multiply(region.layerCount))
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "invalid destination format or byte size overflow in buffer-to-image copy");
+        }
+
+        const bool isDepthOrStencil =
+            FFX_CONTAINS_FLAG(dst.usage, FFX_RESOURCE_USAGE_DEPTHTARGET) || FFX_CONTAINS_FLAG(dst.usage, FFX_RESOURCE_USAGE_STENCILTARGET);
+        const uint32_t bufferImageCopyOffsetAlignment =
+            isDepthOrStencil ? (surfaceFormatSize > kDepthStencilBufferCopyOffsetAlignment ? surfaceFormatSize : kDepthStencilBufferCopyOffsetAlignment)
+                             : surfaceFormatSize;
+        const uint64_t copyOffset = srcOffset;
+        if (bufferImageCopyOffsetAlignment == 0 || srcOffset % bufferImageCopyOffsetAlignment != 0 ||
+            requiredSize > (std::numeric_limits<uint64_t>::max)() - copyOffset)
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "unaligned or overflowing source buffer offset in buffer-to-image copy");
+
+        if (copyOffset + requiredSize > src.width)
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "source buffer is too small for buffer-to-image copy");
+
+        return FFX_OK;
+    }
+
+    FfxErrorCode ffxGetImageCopyRegionVK(
+        const FfxResourceDescription& src, const FfxResourceDescription& dst, uint32_t mip, FfxCopyJobMode mode, FfxImageCopyRegionVK& region)
+    {
+        if (mip >= FFX_MAX_IMAGE_COPY_MIPS)
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy mip level exceeds FFX_MAX_IMAGE_COPY_MIPS");
+
+        if (!ffxIsMipCountValidVK(src) || !ffxIsMipCountValidVK(dst) || ffxGetEffectiveMipCountVK(src) <= mip || ffxGetEffectiveMipCountVK(dst) <= mip ||
+            mip >= ffxGetFullMipCountVK(src) || mip >= ffxGetFullMipCountVK(dst))
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "invalid mip level or resource mip count for image copy");
+        }
+
+        const VkImageType srcImageType = ffxGetVKImageTypeFromResourceType(src.type);
+        const VkImageType dstImageType = ffxGetVKImageTypeFromResourceType(dst.type);
+        const bool        is2D3DCopy =
+            (srcImageType == VK_IMAGE_TYPE_2D && dstImageType == VK_IMAGE_TYPE_3D) || (srcImageType == VK_IMAGE_TYPE_3D && dstImageType == VK_IMAGE_TYPE_2D);
+        if (srcImageType == VK_IMAGE_TYPE_MAX_ENUM || dstImageType == VK_IMAGE_TYPE_MAX_ENUM || (srcImageType != dstImageType && !is2D3DCopy) ||
+            !ffxIsCubeLayerCountValidVK(src) || !ffxIsCubeLayerCountValidVK(dst))
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "incompatible or invalid image resource descriptions for image copy");
+        }
+        if (src.width == 0 || dst.width == 0 || (srcImageType != VK_IMAGE_TYPE_1D && (src.height == 0 || dst.height == 0)) || src.depth == 0 || dst.depth == 0)
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy source and destination dimensions must be nonzero");
+        }
+
+        const auto mipDimension = [mip](uint32_t dimension) {
+            const uint32_t shifted = dimension >> mip;
+            return shifted > 0 ? shifted : 1u;
+        };
+
+        if (is2D3DCopy)
+        {
+            const auto sliceExtent = [&](const FfxResourceDescription& description, VkImageType imageType) {
+                return VkExtent3D{
+                    mipDimension(description.width),
+                    mipDimension(description.height),
+                    imageType == VK_IMAGE_TYPE_3D ? mipDimension(description.depth) : description.depth,
+                };
+            };
+            const VkExtent3D srcExtent = sliceExtent(src, srcImageType);
+            const VkExtent3D dstExtent = sliceExtent(dst, dstImageType);
+            const auto       fits      = [](const VkExtent3D& selected, const VkExtent3D& available) {
+                return selected.width <= available.width && selected.height <= available.height && selected.depth <= available.depth;
+            };
+
+            switch (mode)
+            {
+            case FFX_GPU_COPY_SRC_EXTENT:
+                if (!fits(srcExtent, dstExtent))
+                    return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "source copy extent exceeds destination subresource bounds");
+                region.extent = srcExtent;
+                break;
+            case FFX_GPU_COPY_DST_EXTENT:
+                if (!fits(dstExtent, srcExtent))
+                    return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "destination copy extent exceeds source subresource bounds");
+                region.extent = dstExtent;
+                break;
+            case FFX_GPU_COPY_MIN_EXTENT:
+                region.extent = {srcExtent.width < dstExtent.width ? srcExtent.width : dstExtent.width,
+                                 srcExtent.height < dstExtent.height ? srcExtent.height : dstExtent.height,
+                                 srcExtent.depth < dstExtent.depth ? srcExtent.depth : dstExtent.depth};
+                break;
+            default:
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "unsupported copy mode in Vulkan backend");
+            }
+
+            region.srcLayerCount = srcImageType == VK_IMAGE_TYPE_3D ? 1u : region.extent.depth;
+            region.dstLayerCount = dstImageType == VK_IMAGE_TYPE_3D ? 1u : region.extent.depth;
+            return (region.srcLayerCount > 0 && region.dstLayerCount > 0) ? FFX_OK
+                                                                          : ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy layer count must be nonzero");
+        }
+
+        const bool is3D      = srcImageType == VK_IMAGE_TYPE_3D;
+        const auto mipExtent = [&](const FfxResourceDescription& description, VkImageType imageType) {
+            return VkExtent3D{mipDimension(description.width),
+                              imageType == VK_IMAGE_TYPE_1D ? 1u : mipDimension(description.height),
+                              imageType == VK_IMAGE_TYPE_3D ? mipDimension(description.depth) : 1u};
+        };
+        const VkExtent3D srcExtent = mipExtent(src, srcImageType);
+        const VkExtent3D dstExtent = mipExtent(dst, dstImageType);
+        const uint32_t   srcLayers = is3D ? 1u : src.depth;
+        const uint32_t   dstLayers = is3D ? 1u : dst.depth;
+        const auto       fits      = [](const VkExtent3D& selected, uint32_t selectedLayers, const VkExtent3D& available, uint32_t availableLayers) {
+            return selected.width <= available.width && selected.height <= available.height && selected.depth <= available.depth &&
+                   selectedLayers <= availableLayers;
+        };
+
+        switch (mode)
+        {
+        case FFX_GPU_COPY_SRC_EXTENT:
+            if (!fits(srcExtent, srcLayers, dstExtent, dstLayers))
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "source copy extent exceeds destination subresource bounds");
+            region = {srcExtent, srcLayers, srcLayers};
+            break;
+        case FFX_GPU_COPY_DST_EXTENT:
+            if (!fits(dstExtent, dstLayers, srcExtent, srcLayers))
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "destination copy extent exceeds source subresource bounds");
+            region = {dstExtent, dstLayers, dstLayers};
+            break;
+        case FFX_GPU_COPY_MIN_EXTENT:
+        {
+            const uint32_t minLayers = srcLayers < dstLayers ? srcLayers : dstLayers;
+            region.extent            = {srcExtent.width < dstExtent.width ? srcExtent.width : dstExtent.width,
+                             srcExtent.height < dstExtent.height ? srcExtent.height : dstExtent.height,
+                             srcExtent.depth < dstExtent.depth ? srcExtent.depth : dstExtent.depth};
+            region.srcLayerCount     = minLayers;
+            region.dstLayerCount     = minLayers;
+            break;
+        }
+        default:
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "unsupported copy mode in Vulkan backend");
+        }
+
+        return (region.srcLayerCount > 0 && region.dstLayerCount > 0) ? FFX_OK
+                                                                      : ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy layer count must be nonzero");
+    }
+}  // namespace
 
 bool ffxIsSurfaceFormatSRGB(FfxSurfaceFormat fmt)
 {
@@ -868,6 +1149,7 @@ bool ffxIsSurfaceFormatSRGB(FfxSurfaceFormat fmt)
     case (FFX_SURFACE_FORMAT_B8G8R8A8_UNORM):
     case (FFX_SURFACE_FORMAT_R11G11B10_FLOAT):
     case (FFX_SURFACE_FORMAT_R10G10B10A2_UNORM):
+    case (FFX_SURFACE_FORMAT_B10G10R10A2_UNORM):
     case (FFX_SURFACE_FORMAT_R16G16_FLOAT):
     case (FFX_SURFACE_FORMAT_R16G16_UINT):
     case (FFX_SURFACE_FORMAT_R16G16_SINT):
@@ -919,18 +1201,8 @@ FfxSurfaceFormat ffxGetSurfaceFormatToGamma(FfxSurfaceFormat fmt)
 
 uint8_t ffxGetBytesPerElementFromSurfaceFormat(FfxSurfaceFormat fmt)
 {
-    switch (fmt)
-    {
-    case (FFX_SURFACE_FORMAT_R16G16_FLOAT):
-        return 4;
-    case (FFX_SURFACE_FORMAT_R16_UINT):
-        return 2;
-    case (FFX_SURFACE_FORMAT_R8_UNORM):
-        return 1;
-        // do not care about this number for other formats
-    default:
-        return 1;
-    }
+    uint32_t size = 0;
+    return ffxGetSurfaceFormatSizeVK(fmt, size) ? static_cast<uint8_t>(size) : 1;
 }
 
 VkFormat ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat fmt)
@@ -975,6 +1247,8 @@ VkFormat ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat fmt)
         return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     case (FFX_SURFACE_FORMAT_R10G10B10A2_UNORM):
         return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case (FFX_SURFACE_FORMAT_B10G10R10A2_UNORM):
+        return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     case (FFX_SURFACE_FORMAT_R16G16_FLOAT):
         return VK_FORMAT_R16G16_SFLOAT;
     case (FFX_SURFACE_FORMAT_R16G16_UINT):
@@ -1048,6 +1322,8 @@ VkFormat ffxGetVKUAVFormatFromSurfaceFormat(FfxSurfaceFormat fmt)
         return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     case (FFX_SURFACE_FORMAT_R10G10B10A2_UNORM):
         return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case (FFX_SURFACE_FORMAT_B10G10R10A2_UNORM):
+        return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
     case (FFX_SURFACE_FORMAT_R16G16_FLOAT):
         return VK_FORMAT_R16G16_SFLOAT;
     case (FFX_SURFACE_FORMAT_R16G16_UINT):
@@ -1113,6 +1389,8 @@ FfxSurfaceFormat ffxGetSurfaceFormatVK(VkFormat fmt)
         return FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
     case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return FFX_SURFACE_FORMAT_B10G10R10A2_UNORM;
     case VK_FORMAT_R16G16_SFLOAT:
         return FFX_SURFACE_FORMAT_R16G16_FLOAT;
     case VK_FORMAT_R16G16_UINT:
@@ -1369,13 +1647,13 @@ VkFormat getVkFormatFromSurfaceFormatAndUsage(FfxSurfaceFormat fmt, FfxResourceU
     return format;
 }
 
-VkImageUsageFlags getVKImageUsageFlagsFromResourceUsage(FfxResourceUsage flags)
+VkImageUsageFlags getVKImageCreateUsageFlagsFromResourceUsage(FfxResourceUsage flags)
 {
-    VkImageUsageFlags ret = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageUsageFlags ret = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_RENDERTARGET))
         ret |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_UAV))
-        ret |= (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        ret |= VK_IMAGE_USAGE_STORAGE_BIT;
     return ret;
 }
 
@@ -1449,7 +1727,8 @@ FfxResourceDescription ffxGetImageResourceDescriptionVK(const VkImage           
     switch (createInfo.imageType)
     {
     case VK_IMAGE_TYPE_1D:
-        resourceDescription.type = FFX_RESOURCE_TYPE_TEXTURE1D;
+        resourceDescription.depth = createInfo.arrayLayers;
+        resourceDescription.type  = FFX_RESOURCE_TYPE_TEXTURE1D;
         break;
     case VK_IMAGE_TYPE_2D:
         resourceDescription.depth = createInfo.arrayLayers;
@@ -1673,7 +1952,7 @@ void setupImageViewForSRV(VkImageViewCreateInfo&      imageViewCreateInfo,
         // mutable is only for sRGB textures that will need a storage
         imageViewUsageCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
         imageViewUsageCreateInfo.pNext = nullptr;
-        imageViewUsageCreateInfo.usage = getVKImageUsageFlagsFromResourceUsage(FFX_RESOURCE_USAGE_READ_ONLY);  // we can assume that SRV is enough
+        imageViewUsageCreateInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         imageViewCreateInfo.pNext      = &imageViewUsageCreateInfo;
     }
 }
@@ -3007,47 +3286,119 @@ static VkTensorTilingARM GetTensorTiling(const bool bufferAliased)
     return bufferAliased ? VK_TENSOR_TILING_LINEAR_ARM : VK_TENSOR_TILING_OPTIMAL_ARM;
 }
 
-FfxErrorCode CreateTensorResourceVK(FfxInterface*                       backendInterface,
-                                    const FfxCreateResourceDescription* createResourceDescription,
-                                    FfxUInt32                           effectContextId,
-                                    FfxResourceInternal*                outResource)
+static FfxErrorCode createResourceImageViews(BackendContext_VK*                backendContext,
+                                             BackendContext_VK::EffectContext& effectContext,
+                                             BackendContext_VK::Resource*      backendResource,
+                                             VkImage                           image,
+                                             VkImageViewType                   viewType,
+                                             VkFormat                          format)
 {
-    BackendContext_VK*                backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
-    BackendContext_VK::EffectContext& effectContext  = backendContext->pEffectContexts[effectContextId];
-    VkDevice                          device         = backendContext->device;
+    FFX_ASSERT_MESSAGE(effectContext.nextStaticResourceView + 1 < effectContext.nextDynamicResourceView[0],
+                       "FFXInterface: Vulkan: We've run out of resource views. Please increase the size.");
+    backendResource->srvViewIndex = effectContext.nextStaticResourceView++;
 
-    FFX_ASSERT(VK_NULL_HANDLE != device);
-    FFX_ASSERT(createResourceDescription);
-    FFX_ASSERT(FFX_RESOURCE_TYPE_TENSOR == createResourceDescription->resourceDescription.type);
+    VkImageViewCreateInfo imageViewCreateInfo           = {};
+    imageViewCreateInfo.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    imageViewCreateInfo.viewType                        = viewType;
+    imageViewCreateInfo.image                           = image;
+    imageViewCreateInfo.format                          = format;
+    imageViewCreateInfo.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+    imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+    imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+    imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+    imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(backendResource->resourceDescription.usage);
+    imageViewCreateInfo.subresourceRange.baseMipLevel   = 0;
+    imageViewCreateInfo.subresourceRange.levelCount     = backendResource->resourceDescription.mipCount;
+    imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
+    imageViewCreateInfo.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
 
-    // Setup the resource description
-    FfxResourceDescription resourceDesc = createResourceDescription->resourceDescription;
-    FFX_ASSERT(validateTensorSurfaceFormat(backendInterface, resourceDesc.format));
+    VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
+    setupImageViewForSRV(imageViewCreateInfo, imageViewUsageCreateInfo, backendResource->resourceDescription);
 
-    outResource->alignedWidth = createResourceDescription->resourceDescription.width;
-    FFX_ASSERT(effectContext.nextStaticResource + 1 < effectContext.nextDynamicResource);
-    outResource->internalIndex                   = effectContext.nextStaticResource++;
-    BackendContext_VK::Resource* backendResource = &backendContext->pResources[outResource->internalIndex];
-    backendResource->undefinedStateOwnerIndex    = 0;
-    backendResource->undefined           = true;   // A flag to make sure the first barrier for this image resource always uses an src layout of undefined
-    backendResource->dynamic             = false;  // Not a dynamic resource (need to track them separately for image views)
-    backendResource->resourceDescription = resourceDesc;
-    backendResource->allocationSize      = 0;
-
-    const FfxResourceStates resourceState = ((createResourceDescription->initData.type != FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED) &&
-                                             (createResourceDescription->heapType != FFX_HEAP_TYPE_UPLOAD))
-                                                ? FFX_RESOURCE_STATE_COPY_DEST
-                                                : createResourceDescription->initialState;
-    backendResource->initialState = resourceState;
-    backendResource->currentState = resourceState;
+    if (VulkanWrapper().vkCreateImageView(
+            backendContext->device, &imageViewCreateInfo, nullptr, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS)
+    {
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for the resource SRV");
+    }
 
 #ifdef _DEBUG
-    if (createResourceDescription->name)
-    {
-        strncpy(backendResource->resourceName, createResourceDescription->name, sizeof(backendResource->resourceName) - 1);
-        backendResource->resourceName[sizeof(backendResource->resourceName) - 1] = '\0';
-    }
+    // Vulkan image-view handles are opaque pointers or uint64_t; the debug API accepts their bits.
+    setVKObjectName(backendContext->device,
+                    VK_OBJECT_TYPE_IMAGE_VIEW,
+                    reinterpret_cast<uint64_t>(backendContext->pResourceViews[backendResource->srvViewIndex].imageView),
+                    backendResource->resourceName);
 #endif
+
+    if (FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
+    {
+        const uint32_t uavResourceViewCount = backendResource->resourceDescription.mipCount;
+        FFX_ASSERT(effectContext.nextStaticResourceView + uavResourceViewCount < effectContext.nextDynamicResourceView[0]);
+
+        backendResource->uavViewIndex = effectContext.nextStaticResourceView;
+        backendResource->uavViewCount = uavResourceViewCount;
+
+        imageViewCreateInfo.pNext = nullptr;
+        if (ffxIsSurfaceFormatSRGB(backendResource->resourceDescription.format))
+        {
+            imageViewCreateInfo.format = ffxGetVKUAVFormatFromSurfaceFormat(backendResource->resourceDescription.format);
+        }
+
+        for (uint32_t mip = 0; mip < backendResource->resourceDescription.mipCount; ++mip)
+        {
+            imageViewCreateInfo.subresourceRange.levelCount   = 1;
+            imageViewCreateInfo.subresourceRange.baseMipLevel = mip;
+
+            if (VulkanWrapper().vkCreateImageView(
+                    backendContext->device, &imageViewCreateInfo, nullptr, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) !=
+                VK_SUCCESS)
+            {
+                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for a resource UAV");
+            }
+#ifdef _DEBUG
+            // Preserve the opaque pointer or uint64_t handle representation for debug naming.
+            setVKObjectName(backendContext->device,
+                            VK_OBJECT_TYPE_IMAGE_VIEW,
+                            reinterpret_cast<uint64_t>(backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView),
+                            backendResource->resourceName);
+#endif
+        }
+
+        effectContext.nextStaticResourceView += uavResourceViewCount;
+    }
+
+    return FFX_OK;
+}
+
+static FfxErrorCode createAliasedResourceBuffer(
+    BackendContext_VK* backendContext, VkDeviceMemory memory, VkDeviceSize size, VkDeviceSize offset, VkBuffer* outBuffer)
+{
+    VkBufferCreateInfo bufferInfo = {};
+    bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size               = size;
+    bufferInfo.usage              = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (VulkanWrapper().vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, outBuffer) != VK_SUCCESS)
+    {
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the aliased resource");
+    }
+
+    if (VulkanWrapper().vkBindBufferMemory(backendContext->device, *outBuffer, memory, offset) != VK_SUCCESS)
+    {
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkBindBufferMemory failed for the aliased resource");
+    }
+
+    return FFX_OK;
+}
+
+static FfxErrorCode CreateTensorResourceVK(BackendContext_VK*                  backendContext,
+                                           BackendContext_VK::EffectContext&   effectContext,
+                                           BackendContext_VK::Resource*        backendResource,
+                                           const FfxCreateResourceDescription* createResourceDescription,
+                                           FfxResourceInternal*                outResource)
+{
+    const VkDevice device     = backendContext->device;
+    outResource->alignedWidth = createResourceDescription->resourceDescription.width;
 
     std::vector<int64_t> dimensions;
 
@@ -3088,6 +3439,10 @@ FfxErrorCode CreateTensorResourceVK(FfxInterface*                       backendI
         // Image aliasing with a linearly tiled tensor doesn't need this flag.
         // This is only necessary for VK_TENSOR_TILING_OPTIMAL_ARM
         tensorUsage |= VK_TENSOR_USAGE_IMAGE_ALIASING_BIT_ARM;
+    }
+    else if (!bufferAliased)
+    {
+        tensorUsage |= VK_TENSOR_USAGE_SHADER_BIT_ARM;
     }
 
     const VkTensorDescriptionARM tensorDescription = {VK_STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
@@ -3170,17 +3525,10 @@ FfxErrorCode CreateTensorResourceVK(FfxInterface*                       backendI
         VkMemoryRequirements2 imageMemReqs = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, nullptr, {}};
         VulkanWrapper().vkGetImageMemoryRequirements2(device, &imageMemInfo, &imageMemReqs);
 
-        constexpr VkImageSubresource imageOutSubresource = {
-            VK_IMAGE_ASPECT_COLOR_BIT,
-            0,  // mipLevel
-            0   // arrayLayer
-        };
-        VkSubresourceLayout imageOutSubresourceLayout{};
-        VulkanWrapper().vkGetImageSubresourceLayout(device, backendResource->aliasedTensorImageResource, &imageOutSubresource, &imageOutSubresourceLayout);
-
-        // Combine the memory requirements of the tensor and the aliased image into the tensor mem reqs
-        memoryOffset                          = imageOutSubresourceLayout.offset;
-        tensorMemreqs.memoryRequirements.size = FFX_MAXIMUM(imageMemReqs.memoryRequirements.size, tensorMemreqs.memoryRequirements.size + memoryOffset);
+        // Combine the memory requirements of the optimal-tiled tensor and aliased image.
+        // Both resources bind at offset 0 of the shared allocation.
+        tensorMemreqs.memoryRequirements.size           = FFX_MAXIMUM(imageMemReqs.memoryRequirements.size, tensorMemreqs.memoryRequirements.size);
+        tensorMemreqs.memoryRequirements.alignment      = FFX_MAXIMUM(imageMemReqs.memoryRequirements.alignment, tensorMemreqs.memoryRequirements.alignment);
         tensorMemreqs.memoryRequirements.memoryTypeBits = imageMemReqs.memoryRequirements.memoryTypeBits & tensorMemreqs.memoryRequirements.memoryTypeBits;
     }
 
@@ -3229,75 +3577,12 @@ FfxErrorCode CreateTensorResourceVK(FfxInterface*                       backendI
 
     if (imageAliased)
     {
-        // copied straight from the create resource vk function
-        FFX_ASSERT_MESSAGE(effectContext.nextStaticResourceView + 1 < effectContext.nextDynamicResourceView[0],
-                           "FFXInterface: Vulkan: We've run out of resource views. Please increase the size.");
-        backendResource->srvViewIndex = effectContext.nextStaticResourceView++;
-
-        VkImageViewCreateInfo imageViewCreateInfo = {};
-        imageViewCreateInfo.sType                 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        imageViewCreateInfo.pNext                 = nullptr;
-
-        // The tensor aliased image is always type 2D. The tensor's channel count is encoded in the image FORMAT (e.g. RGBA32F for 4-channel)
-        imageViewCreateInfo.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-        imageViewCreateInfo.image                           = backendResource->aliasedTensorImageResource;
-        imageViewCreateInfo.format                          = aliasedFormat;
-        imageViewCreateInfo.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(backendResource->resourceDescription.usage);
-        imageViewCreateInfo.subresourceRange.baseMipLevel   = 0;
-        imageViewCreateInfo.subresourceRange.levelCount     = backendResource->resourceDescription.mipCount;
-        imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
-        imageViewCreateInfo.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
-
-        VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
-        setupImageViewForSRV(imageViewCreateInfo, imageViewUsageCreateInfo, backendResource->resourceDescription);
-
-        // create an image view containing all mip levels for use as an srv
-        if (VulkanWrapper().vkCreateImageView(
-                backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS)
+        // Tensor channels are encoded in the aliased format, not in the view's array layers.
+        const FfxErrorCode errorCode = createResourceImageViews(
+            backendContext, effectContext, backendResource, backendResource->aliasedTensorImageResource, VK_IMAGE_VIEW_TYPE_2D, aliasedFormat);
+        if (errorCode != FFX_OK)
         {
-            return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for the resource SRV");
-        }
-#ifdef _DEBUG
-        setVKObjectName(backendContext->device,
-                        VK_OBJECT_TYPE_IMAGE_VIEW,
-                        (uint64_t)backendContext->pResourceViews[backendResource->srvViewIndex].imageView,
-                        backendResource->resourceName);
-#endif
-
-        // create image views of individual mip levels for use as a uav
-        if (FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
-        {
-            const int32_t uavResourceViewCount = backendResource->resourceDescription.mipCount;
-            FFX_ASSERT(effectContext.nextStaticResourceView + uavResourceViewCount < effectContext.nextDynamicResourceView[0]);
-
-            backendResource->uavViewIndex = effectContext.nextStaticResourceView;
-            backendResource->uavViewCount = uavResourceViewCount;
-            imageViewCreateInfo.format    = aliasedFormat;
-
-            for (uint32_t mip = 0; mip < backendResource->resourceDescription.mipCount; ++mip)
-            {
-                imageViewCreateInfo.subresourceRange.levelCount   = 1;
-                imageViewCreateInfo.subresourceRange.baseMipLevel = mip;
-
-                if (VulkanWrapper().vkCreateImageView(
-                        backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) !=
-                    VK_SUCCESS)
-                {
-                    return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for a resource UAV");
-                }
-#ifdef _DEBUG
-                setVKObjectName(backendContext->device,
-                                VK_OBJECT_TYPE_IMAGE_VIEW,
-                                (uint64_t)backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView,
-                                backendResource->resourceName);
-#endif
-            }
-
-            effectContext.nextStaticResourceView += uavResourceViewCount;
+            return errorCode;
         }
     }
 
@@ -3305,17 +3590,12 @@ FfxErrorCode CreateTensorResourceVK(FfxInterface*                       backendI
     {
         // Create a VkBuffer that shares the tensor's device memory.
         // The tensor is bound at memoryOffset; the buffer starts there and spans exactly the raw tensor data.
-        VkBufferCreateInfo bufferInfo = {};
-        bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size               = tensorDataSize;
-        bufferInfo.usage              = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
-
-        if (VulkanWrapper().vkCreateBuffer(device, &bufferInfo, nullptr, &backendResource->aliasedTensorBufferResource) != VK_SUCCESS)
-            return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the tensor alias");
-
-        if (VulkanWrapper().vkBindBufferMemory(device, backendResource->aliasedTensorBufferResource, backendResource->deviceMemory, memoryOffset) != VK_SUCCESS)
-            return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkBindBufferMemory failed for the tensor alias");
+        const FfxErrorCode errorCode = createAliasedResourceBuffer(
+            backendContext, backendResource->deviceMemory, tensorDataSize, memoryOffset, &backendResource->aliasedTensorBufferResource);
+        if (errorCode != FFX_OK)
+        {
+            return errorCode;
+        }
 
         // Expose tensor width as alignedWidth so shaders can stride correctly.
         const uint32_t shapeSize  = createResourceDescription->resourceDescription.shapeSize;
@@ -3344,14 +3624,69 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
     FFX_ASSERT_MESSAGE(createResourceDescription->initData.type != FFX_RESOURCE_INIT_DATA_TYPE_INVALID,
                        "InitData type cannot be FFX_RESOURCE_INIT_DATA_TYPE_INVALID. Please explicitly specify the resource initialization type.");
 
-    if (createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TENSOR)
-        return CreateTensorResourceVK(backendInterface, createResourceDescription, effectContextId, outResource);
-
     BackendContext_VK*                backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
     BackendContext_VK::EffectContext& effectContext  = backendContext->pEffectContexts[effectContextId];
     VkDevice                          vkDevice       = backendContext->device;
 
     FFX_ASSERT(VK_NULL_HANDLE != vkDevice);
+
+    // Setup the resource description
+    FfxResourceDescription resourceDesc = createResourceDescription->resourceDescription;
+    const auto&            initData     = createResourceDescription->initData;
+
+    if (resourceDesc.type == FFX_RESOURCE_TYPE_TENSOR)
+    {
+        FFX_ASSERT(validateTensorSurfaceFormat(backendInterface, resourceDesc.format));
+    }
+    else
+    {
+        FFX_RETURN_ON_ERROR(!FFX_CONTAINS_FLAG(resourceDesc.usage, FFX_RESOURCE_USAGE_UAV) || ffxCanCreateStorageImageViewVK(resourceDesc),
+                            FFX_ERROR_INVALID_ARGUMENT);
+        FFX_RETURN_ON_ERROR(ffxIsCubeLayerCountValidVK(resourceDesc) && ffxIsMipCountValidVK(resourceDesc), FFX_ERROR_INVALID_ARGUMENT);
+        const bool isImageResource = ffxGetVKImageTypeFromResourceType(resourceDesc.type) != VK_IMAGE_TYPE_MAX_ENUM;
+        if (isImageResource && resourceDesc.mipCount == 0)
+            resourceDesc.mipCount = ffxGetFullMipCountVK(resourceDesc);
+        FFX_RETURN_ON_ERROR((isImageResource && resourceDesc.mipCount > 0) || (resourceDesc.type == FFX_RESOURCE_TYPE_BUFFER && resourceDesc.width > 0),
+                            FFX_ERROR_INVALID_ARGUMENT);
+
+        const bool createsUploadJob =
+            initData.type != FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED &&
+            (resourceDesc.type != FFX_RESOURCE_TYPE_BUFFER || createResourceDescription->heapType != FFX_HEAP_TYPE_UPLOAD || initData.size == 0);
+        if (createsUploadJob && backendContext->gpuJobCount >= FFX_MAX_GPU_JOBS)
+            return ffxLogError(FFX_ERROR_INSUFFICIENT_MEMORY, "the GPU job queue is full");
+    }
+
+    const uint32_t firstStaticResource     = effectContext.nextStaticResource;
+    const uint32_t firstStaticResourceView = effectContext.nextStaticResourceView;
+    FFX_ASSERT(effectContext.nextStaticResource + 1 < effectContext.nextDynamicResource);
+    outResource->internalIndex                   = effectContext.nextStaticResource++;
+    BackendContext_VK::Resource* backendResource = &backendContext->pResources[outResource->internalIndex];
+    backendResource->undefinedStateOwnerIndex =
+        resourceDesc.type != FFX_RESOURCE_TYPE_BUFFER && resourceDesc.type != FFX_RESOURCE_TYPE_TENSOR ? static_cast<uint32_t>(outResource->internalIndex) : 0;
+    backendResource->undefined           = true;   // A flag to make sure the first barrier for this image resource always uses an src layout of undefined
+    backendResource->dynamic             = false;  // Not a dynamic resource (need to track them separately for image views)
+    backendResource->resourceDescription = resourceDesc;
+    backendResource->allocationSize      = 0;
+
+    const FfxResourceStates resourceState =
+        ((initData.type != FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED) && (createResourceDescription->heapType != FFX_HEAP_TYPE_UPLOAD))
+            ? FFX_RESOURCE_STATE_COPY_DEST
+            : createResourceDescription->initialState;
+    backendResource->initialState = resourceState;
+    backendResource->currentState = resourceState;
+
+#ifdef _DEBUG
+    if (createResourceDescription->name)
+    {
+        strncpy(backendResource->resourceName, createResourceDescription->name, sizeof(backendResource->resourceName) - 1);
+        backendResource->resourceName[sizeof(backendResource->resourceName) - 1] = '\0';
+    }
+#endif
+
+    if (resourceDesc.type == FFX_RESOURCE_TYPE_TENSOR)
+    {
+        return CreateTensorResourceVK(backendContext, effectContext, backendResource, createResourceDescription, outResource);
+    }
 
     VkMemoryPropertyFlags requiredMemoryProperties;
 
@@ -3368,42 +3703,6 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
         requiredMemoryProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         break;
     }
-
-    // Setup the resource description
-    FfxResourceDescription resourceDesc = createResourceDescription->resourceDescription;
-
-    if (resourceDesc.mipCount == 0)
-    {
-        resourceDesc.mipCount = (uint32_t)(
-            1 + floor(log2(FFX_MAXIMUM(FFX_MAXIMUM(createResourceDescription->resourceDescription.width, createResourceDescription->resourceDescription.height),
-                                       createResourceDescription->resourceDescription.depth))));
-    }
-
-    FFX_ASSERT(effectContext.nextStaticResource + 1 < effectContext.nextDynamicResource);
-    outResource->internalIndex                   = effectContext.nextStaticResource++;
-    BackendContext_VK::Resource* backendResource = &backendContext->pResources[outResource->internalIndex];
-    backendResource->undefinedStateOwnerIndex    = resourceDesc.type != FFX_RESOURCE_TYPE_BUFFER ? static_cast<uint32_t>(outResource->internalIndex) : 0;
-    backendResource->undefined           = true;   // A flag to make sure the first barrier for this image resource always uses an src layout of undefined
-    backendResource->dynamic             = false;  // Not a dynamic resource (need to track them separately for image views)
-    backendResource->resourceDescription = resourceDesc;
-    backendResource->allocationSize      = 0;
-
-    const auto& initData = createResourceDescription->initData;
-
-    const FfxResourceStates resourceState =
-        ((initData.type != FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED) && (createResourceDescription->heapType != FFX_HEAP_TYPE_UPLOAD))
-            ? FFX_RESOURCE_STATE_COPY_DEST
-            : createResourceDescription->initialState;
-    backendResource->initialState = resourceState;
-    backendResource->currentState = resourceState;
-
-#ifdef _DEBUG
-    if (createResourceDescription->name)
-    {
-        strncpy(backendResource->resourceName, createResourceDescription->name, sizeof(backendResource->resourceName) - 1);
-        backendResource->resourceName[sizeof(backendResource->resourceName) - 1] = '\0';
-    }
-#endif
 
     VkMemoryRequirements memRequirements = {};
 
@@ -3498,21 +3797,22 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
         imageInfo.extent.width      = createResourceDescription->resourceDescription.width;
         imageInfo.extent.height =
             createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE1D ? 1 : createResourceDescription->resourceDescription.height;
-        imageInfo.extent.depth = (createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE3D ||
-                                  createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE_CUBE)
-                                     ? createResourceDescription->resourceDescription.depth
-                                     : 1;
+        imageInfo.extent.depth =
+            createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE3D ? createResourceDescription->resourceDescription.depth : 1;
         imageInfo.mipLevels   = backendResource->resourceDescription.mipCount;
         imageInfo.arrayLayers = (createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE1D ||
-                                 createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE2D)
+                                 createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE2D ||
+                                 createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE_CUBE)
                                     ? createResourceDescription->resourceDescription.depth
                                     : 1;
         imageInfo.format        = getVkFormatFromSurfaceFormatAndUsage(createResourceDescription->resourceDescription.format, resourceDesc.usage);
         imageInfo.tiling        = createAliasedBuffer ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;  // GetImageSubresourceLayout requires linear tiling
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        imageInfo.usage         = getVKImageUsageFlagsFromResourceUsage(resourceDesc.usage);
+        imageInfo.usage         = getVKImageCreateUsageFlagsFromResourceUsage(resourceDesc.usage);
         imageInfo.samples       = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        if (createResourceDescription->resourceDescription.type == FFX_RESOURCE_TYPE_TEXTURE_CUBE)
+            imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
         if (FFX_CONTAINS_FLAG(resourceDesc.usage, FFX_RESOURCE_USAGE_UAV) && ffxIsSurfaceFormatSRGB(createResourceDescription->resourceDescription.format))
         {
@@ -3559,101 +3859,21 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
     case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
     case FFX_RESOURCE_TYPE_TEXTURE3D:
     {
-        FFX_ASSERT_MESSAGE(effectContext.nextStaticResourceView + 1 < effectContext.nextDynamicResourceView[0],
-                           "FFXInterface: Vulkan: We've run out of resource views. Please increase the size.");
-        backendResource->srvViewIndex = effectContext.nextStaticResourceView++;
+        const bool            requestArrayView = FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_ARRAYVIEW);
+        const VkImageViewType viewType         = ffxGetVKImageViewTypeFromResourceDescription(backendResource->resourceDescription, requestArrayView);
 
-        FfxResourceType       type                = createResourceDescription->resourceDescription.type;
-        VkImageViewCreateInfo imageViewCreateInfo = {};
-        imageViewCreateInfo.sType                 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        imageViewCreateInfo.pNext                 = nullptr;
-
-        bool requestArrayView = FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_ARRAYVIEW);
-
-        switch (type)
-        {
-        case FFX_RESOURCE_TYPE_TEXTURE1D:
-            imageViewCreateInfo.viewType =
-                (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
-            break;
-        default:
-        case FFX_RESOURCE_TYPE_TEXTURE2D:
-            imageViewCreateInfo.viewType =
-                (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE3D:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
-            break;
-        }
-
-        imageViewCreateInfo.image = backendResource->imageResource;
-        imageViewCreateInfo.format =
+        const VkFormat format =
             getVkFormatFromSurfaceFormatAndUsage(createResourceDescription->resourceDescription.format, backendResource->resourceDescription.usage);
-        imageViewCreateInfo.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(backendResource->resourceDescription.usage);
-        imageViewCreateInfo.subresourceRange.baseMipLevel   = 0;
-        imageViewCreateInfo.subresourceRange.levelCount     = backendResource->resourceDescription.mipCount;
-        imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
-        imageViewCreateInfo.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
-
-        VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
-        setupImageViewForSRV(imageViewCreateInfo, imageViewUsageCreateInfo, backendResource->resourceDescription);
-
-        // create an image view containing all mip levels for use as an srv
-        if (VulkanWrapper().vkCreateImageView(
-                backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS)
+        const FfxErrorCode errorCode =
+            createResourceImageViews(backendContext, effectContext, backendResource, backendResource->imageResource, viewType, format);
+        if (errorCode != FFX_OK)
         {
-            return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for the tensor alias SRV");
-        }
-#ifdef _DEBUG
-        setVKObjectName(backendContext->device,
-                        VK_OBJECT_TYPE_IMAGE_VIEW,
-                        (uint64_t)backendContext->pResourceViews[backendResource->srvViewIndex].imageView,
-                        backendResource->resourceName);
-#endif
-
-        // create image views of individual mip levels for use as a uav
-        if (FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
-        {
-            const int32_t uavResourceViewCount = backendResource->resourceDescription.mipCount;
-            FFX_ASSERT(effectContext.nextStaticResourceView + uavResourceViewCount < effectContext.nextDynamicResourceView[0]);
-
-            backendResource->uavViewIndex = effectContext.nextStaticResourceView;
-            backendResource->uavViewCount = uavResourceViewCount;
-
-            imageViewCreateInfo.format =
-                getVkFormatFromSurfaceFormatAndUsage(createResourceDescription->resourceDescription.format, backendResource->resourceDescription.usage);
-
-            for (uint32_t mip = 0; mip < backendResource->resourceDescription.mipCount; ++mip)
-            {
-                imageViewCreateInfo.subresourceRange.levelCount   = 1;
-                imageViewCreateInfo.subresourceRange.baseMipLevel = mip;
-
-                if (VulkanWrapper().vkCreateImageView(
-                        backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) !=
-                    VK_SUCCESS)
-                {
-                    return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateImageView failed for a tensor alias UAV");
-                }
-#ifdef _DEBUG
-                setVKObjectName(backendContext->device,
-                                VK_OBJECT_TYPE_IMAGE_VIEW,
-                                (uint64_t)backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView,
-                                backendResource->resourceName);
-#endif
-            }
-
-            effectContext.nextStaticResourceView += uavResourceViewCount;
+            return errorCode;
         }
 
         if (createAliasedBuffer)
         {
+            // imageResource is created with VK_IMAGE_TILING_LINEAR when createAliasedBuffer is true.
             // We need to be carefull about the case where width != stride
             VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
             VkSubresourceLayout subResourceLayout;
@@ -3661,22 +3881,11 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
             outResource->alignedWidth =
                 subResourceLayout.rowPitch / ffxGetBytesPerElementFromSurfaceFormat(createResourceDescription->resourceDescription.format);
 
-            // Create Aliased Buffer which shares the same device memory as Image
-            VkBufferCreateInfo bufferInfo = {};
-            bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bufferInfo.size               = subResourceLayout.size;
-            bufferInfo.usage              = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-            bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
-
-            if (VulkanWrapper().vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendResource->aliasedBufferResource) != VK_SUCCESS)
+            const FfxErrorCode aliasErrorCode =
+                createAliasedResourceBuffer(backendContext, backendResource->deviceMemory, subResourceLayout.size, 0, &backendResource->aliasedBufferResource);
+            if (aliasErrorCode != FFX_OK)
             {
-                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the aliased resource");
-            }
-
-            if (VulkanWrapper().vkBindBufferMemory(backendContext->device, backendResource->aliasedBufferResource, backendResource->deviceMemory, 0) !=
-                VK_SUCCESS)
-            {
-                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkBindBufferMemory failed for the aliased resource");
+                return aliasErrorCode;
             }
         }
         break;
@@ -3689,7 +3898,8 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
     // create upload resource and upload job if needed
     if (initData.type != FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED)
     {
-        FfxResourceInternal          copySrc;
+        FfxResourceInternal copySrc{};
+        copySrc.internalIndex                   = -1;
         FfxCreateResourceDescription uploadDesc = {*createResourceDescription};
         uploadDesc.heapType                     = FFX_HEAP_TYPE_UPLOAD;
         uploadDesc.resourceDescription.type     = FFX_RESOURCE_TYPE_BUFFER;
@@ -3698,7 +3908,16 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
         uploadDesc.initialState                 = FFX_RESOURCE_STATE_GENERIC_READ;
         uploadDesc.initData                     = createResourceDescription->initData;
 
-        backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc);
+        const FfxErrorCode uploadResourceError = backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc);
+        if (uploadResourceError != FFX_OK)
+        {
+            if (copySrc.internalIndex >= static_cast<int32_t>(firstStaticResource))
+                DestroyResourceVK(backendInterface, copySrc, effectContextId);
+            DestroyResourceVK(backendInterface, *outResource, effectContextId);
+            effectContext.nextStaticResource     = firstStaticResource;
+            effectContext.nextStaticResourceView = firstStaticResourceView;
+            return uploadResourceError;
+        }
 
         // setup the upload job
         FfxGpuJobDescription copyJob = {FFX_GPU_JOB_COPY};
@@ -3712,7 +3931,15 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
         copyJob.copyJobDescriptor.dstOffset = 0;
         copyJob.copyJobDescriptor.size      = 0;
 
-        backendInterface->fpScheduleGpuJob(backendInterface, &copyJob);
+        const FfxErrorCode scheduleError = backendInterface->fpScheduleGpuJob(backendInterface, &copyJob);
+        if (scheduleError != FFX_OK)
+        {
+            DestroyResourceVK(backendInterface, copySrc, effectContextId);
+            DestroyResourceVK(backendInterface, *outResource, effectContextId);
+            effectContext.nextStaticResource     = firstStaticResource;
+            effectContext.nextStaticResourceView = firstStaticResourceView;
+            return scheduleError;
+        }
     }
 
     backendResource->allocationSize = memRequirements.size;
@@ -3898,11 +4125,18 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
         outFfxResourceInternal->internalIndex = 0;  // Always maps to FFX_<feature>_RESOURCE_IDENTIFIER_NULL;
         return FFX_OK;
     }
+    FFX_RETURN_ON_ERROR(
+        !FFX_CONTAINS_FLAG(inFfxResource->description.usage, FFX_RESOURCE_USAGE_UAV) || ffxCanCreateStorageImageViewVK(inFfxResource->description),
+        FFX_ERROR_INVALID_ARGUMENT);
+    FFX_RETURN_ON_ERROR(ffxIsCubeLayerCountValidVK(inFfxResource->description) && ffxIsMipCountValidVK(inFfxResource->description), FFX_ERROR_INVALID_ARGUMENT);
 
-    // In vulkan we need to treat dynamic resources a little differently due to needing views to live as long as the GPU needs them.
-    // We will treat them more like static resources and use the nextDynamicResource as a "hint" for where it should be.
-    // Failure to find the pre-existing resource at the expected location will force a search until the resource is found.
-    // If it is not found, a new entry will be created
+    // Reclaim dynamic image views from the previous wraparound of this frame slot
+    // after the caller has synchronized in-flight submissions for the reused frame.
+    if (effectContext.nextDynamicResource == getDynamicResourcesStartIndex(effectContextId))
+    {
+        destroyDynamicViews(backendContext, effectContextId, effectContext.frameIndex);
+    }
+
     FFX_ASSERT(effectContext.nextDynamicResource > effectContext.nextStaticResource);
     outFfxResourceInternal->internalIndex = effectContext.nextDynamicResource--;
 
@@ -3951,7 +4185,10 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
 
     // If we got here, we are setting up a new dynamic entry
     backendResource->resourceDescription = inFfxResource->description;
-    backendResource->registrationId      = ++backendContext->nextResourceRegistrationId;
+    if (backendResource->resourceDescription.mipCount == 0 &&
+        ffxGetVKImageTypeFromResourceType(backendResource->resourceDescription.type) != VK_IMAGE_TYPE_MAX_ENUM)
+        backendResource->resourceDescription.mipCount = ffxGetFullMipCountVK(backendResource->resourceDescription);
+    backendResource->registrationId = ++backendContext->nextResourceRegistrationId;
     if (inFfxResource->description.type == FFX_RESOURCE_TYPE_BUFFER)
         backendResource->bufferResource = reinterpret_cast<VkBuffer>(inFfxResource->resource);
     else
@@ -3985,31 +4222,13 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
     case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
     case FFX_RESOURCE_TYPE_TEXTURE3D:
     {
-        FfxResourceType       type                = backendResource->resourceDescription.type;
         VkImageViewCreateInfo imageViewCreateInfo = {};
         imageViewCreateInfo.sType                 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         imageViewCreateInfo.pNext                 = nullptr;
 
         bool requestArrayView = FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_RESOURCE_USAGE_ARRAYVIEW);
 
-        switch (type)
-        {
-        case FFX_RESOURCE_TYPE_TEXTURE1D:
-            imageViewCreateInfo.viewType =
-                (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
-            break;
-        default:
-        case FFX_RESOURCE_TYPE_TEXTURE2D:
-            imageViewCreateInfo.viewType =
-                (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE3D:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
-            break;
-        }
+        imageViewCreateInfo.viewType = ffxGetVKImageViewTypeFromResourceDescription(backendResource->resourceDescription, requestArrayView);
 
         imageViewCreateInfo.image = backendResource->imageResource;
         imageViewCreateInfo.format =
@@ -4056,7 +4275,9 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
             backendResource->uavViewCount = uavResourceViewCount;
 
             imageViewCreateInfo.format =
-                getVkFormatFromSurfaceFormatAndUsage(backendResource->resourceDescription.format, backendResource->resourceDescription.usage);
+                ffxIsSurfaceFormatSRGB(backendResource->resourceDescription.format)
+                    ? ffxGetVKUAVFormatFromSurfaceFormat(backendResource->resourceDescription.format)
+                    : getVkFormatFromSurfaceFormatAndUsage(backendResource->resourceDescription.format, backendResource->resourceDescription.usage);
             imageViewCreateInfo.pNext = nullptr;
 
             for (uint32_t mip = 0; mip < backendResource->resourceDescription.mipCount; ++mip)
@@ -4136,6 +4357,7 @@ FfxErrorCode UnregisterResourcesVK(FfxInterface* backendInterface, FfxCommandLis
 
     // Walk back all the resources that don't belong to us and reset them to their initial state
     const uint32_t dynamicResourceIndexStart = getDynamicResourcesStartIndex(effectContextId);
+    const bool     hadDynamicResources       = effectContext.nextDynamicResource < dynamicResourceIndexStart;
     for (uint32_t resourceIndex = ++effectContext.nextDynamicResource; resourceIndex <= dynamicResourceIndexStart; ++resourceIndex)
     {
         FfxResourceInternal internalResource;
@@ -4154,13 +4376,14 @@ FfxErrorCode UnregisterResourcesVK(FfxInterface* backendInterface, FfxCommandLis
 
     flushBarriers(backendContext, pCmdList);
 
-    // Just reset the dynamic resource index, but leave the images views.
-    // They will be deleted in the first pipeline destroy call as they need to live until then
+    // Dynamic image views remain alive across in-flight submissions and are
+    // reclaimed when their frame slot is reused or when the context is destroyed.
     effectContext.nextDynamicResource = dynamicResourceIndexStart;
 
-    // destroy the views of the next frame
-    effectContext.frameIndex = (effectContext.frameIndex + 1) % FFX_MAX_QUEUED_FRAMES;
-    destroyDynamicViews(backendContext, effectContextId, effectContext.frameIndex);
+    if (hadDynamicResources)
+    {
+        effectContext.frameIndex = (effectContext.frameIndex + 1) % FFX_MAX_QUEUED_FRAMES;
+    }
 
     return FFX_OK;
 }
@@ -4190,29 +4413,14 @@ FfxErrorCode registerStaticTextureSrv(BackendContext_VK* backendContext, const F
     case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
     case FFX_RESOURCE_TYPE_TEXTURE3D:
     {
-        FfxResourceType       type                = inResource->description.type;
         VkImageViewCreateInfo imageViewCreateInfo = {};
         imageViewCreateInfo.sType                 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         imageViewCreateInfo.pNext                 = nullptr;
 
         bool requestArrayView = FFX_CONTAINS_FLAG(inResource->description.usage, FFX_RESOURCE_USAGE_ARRAYVIEW);
 
-        switch (type)
-        {
-        case FFX_RESOURCE_TYPE_TEXTURE1D:
-            imageViewCreateInfo.viewType = (inResource->description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
-            break;
-        default:
-        case FFX_RESOURCE_TYPE_TEXTURE2D:
-            imageViewCreateInfo.viewType = (inResource->description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE3D:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
-            break;
-        }
+        FFX_RETURN_ON_ERROR(ffxIsCubeLayerCountValidVK(inResource->description) && ffxIsMipCountValidVK(inResource->description), FFX_ERROR_INVALID_ARGUMENT);
+        imageViewCreateInfo.viewType = ffxGetVKImageViewTypeFromResourceDescription(inResource->description, requestArrayView);
 
         imageViewCreateInfo.image                         = vkImage;
         imageViewCreateInfo.format                        = getVkFormatFromSurfaceFormatAndUsage(inResource->description.format, inResource->description.usage);
@@ -4222,7 +4430,7 @@ FfxErrorCode registerStaticTextureSrv(BackendContext_VK* backendContext, const F
         imageViewCreateInfo.components.a                  = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.subresourceRange.aspectMask   = getImageAspect(inResource->description.usage);
         imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
-        imageViewCreateInfo.subresourceRange.levelCount   = inResource->description.mipCount;
+        imageViewCreateInfo.subresourceRange.levelCount   = ffxGetEffectiveMipCountVK(inResource->description);
         imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
         imageViewCreateInfo.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
 
@@ -4318,6 +4526,7 @@ FfxErrorCode registerStaticTextureUav(BackendContext_VK* backendContext, const F
 {
     BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
 
+    FFX_RETURN_ON_ERROR(ffxCanCreateStorageImageViewVK(inResource->description), FFX_ERROR_INVALID_ARGUMENT);
     if (effectContext.bindlessTextureUavHeapSize <= index)
     {
         FFX_ASSERT(false);
@@ -4339,39 +4548,27 @@ FfxErrorCode registerStaticTextureUav(BackendContext_VK* backendContext, const F
     case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
     case FFX_RESOURCE_TYPE_TEXTURE3D:
     {
-        FfxResourceType       type                = inResource->description.type;
         VkImageViewCreateInfo imageViewCreateInfo = {};
         imageViewCreateInfo.sType                 = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         imageViewCreateInfo.pNext                 = nullptr;
 
         bool requestArrayView = FFX_CONTAINS_FLAG(inResource->description.usage, FFX_RESOURCE_USAGE_ARRAYVIEW);
 
-        switch (type)
-        {
-        case FFX_RESOURCE_TYPE_TEXTURE1D:
-            imageViewCreateInfo.viewType = (inResource->description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
-            break;
-        default:
-        case FFX_RESOURCE_TYPE_TEXTURE2D:
-            imageViewCreateInfo.viewType = (inResource->description.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE_CUBE:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-            break;
-        case FFX_RESOURCE_TYPE_TEXTURE3D:
-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
-            break;
-        }
+        FFX_RETURN_ON_ERROR(ffxIsCubeLayerCountValidVK(inResource->description) && ffxIsMipCountValidVK(inResource->description), FFX_ERROR_INVALID_ARGUMENT);
+        FFX_RETURN_ON_ERROR(mip < ffxGetEffectiveMipCountVK(inResource->description), FFX_ERROR_INVALID_ARGUMENT);
+        imageViewCreateInfo.viewType = ffxGetVKImageViewTypeFromResourceDescription(inResource->description, requestArrayView);
 
-        imageViewCreateInfo.image                         = vkImage;
-        imageViewCreateInfo.format                        = getVkFormatFromSurfaceFormatAndUsage(inResource->description.format, inResource->description.usage);
-        imageViewCreateInfo.components.r                  = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.g                  = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.b                  = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.components.a                  = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask   = getImageAspect(inResource->description.usage);
-        imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
-        imageViewCreateInfo.subresourceRange.levelCount   = inResource->description.mipCount;
+        imageViewCreateInfo.image  = vkImage;
+        imageViewCreateInfo.format = ffxIsSurfaceFormatSRGB(inResource->description.format)
+                                         ? ffxGetVKUAVFormatFromSurfaceFormat(inResource->description.format)
+                                         : getVkFormatFromSurfaceFormatAndUsage(inResource->description.format, inResource->description.usage);
+        imageViewCreateInfo.components.r                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+        imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+        imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+        imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
+        imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(inResource->description.usage);
+        imageViewCreateInfo.subresourceRange.baseMipLevel   = mip;
+        imageViewCreateInfo.subresourceRange.levelCount     = 1;
         imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
         imageViewCreateInfo.subresourceRange.layerCount     = VK_REMAINING_ARRAY_LAYERS;
 
@@ -4541,6 +4738,36 @@ VkSamplerAddressMode FfxGetAddressModeVK(const FfxAddressMode& addressMode)
         break;
     }
 }
+
+namespace
+{
+    struct ShaderSpecialization
+    {
+        FfxShaderSpecialization                                                       values  = {};
+        std::array<VkSpecializationMapEntry, FFX_MAX_SHADER_SPECIALIZATION_CONSTANTS> entries = {};
+        VkSpecializationInfo                                                          info    = {};
+
+        ShaderSpecialization()                            = default;
+        ShaderSpecialization(const ShaderSpecialization&) = delete;
+        ShaderSpecialization& operator=(const ShaderSpecialization&) = delete;
+    };
+
+    const VkSpecializationInfo* initializeShaderSpecialization(ShaderSpecialization& specialization, const FfxShaderSpecialization& values)
+    {
+        specialization.values = values;
+        for (uint32_t i = 0; i < values.count; ++i)
+        {
+            const auto offset         = static_cast<uint32_t>(i * sizeof(FfxShaderSpecializationConstant) + offsetof(FfxShaderSpecializationConstant, value));
+            specialization.entries[i] = {values.constants[i].constantId, offset, sizeof(uint32_t)};
+        }
+
+        specialization.info.mapEntryCount = values.count;
+        specialization.info.pMapEntries   = specialization.entries.data();
+        specialization.info.dataSize      = values.count * sizeof(FfxShaderSpecializationConstant);
+        specialization.info.pData         = specialization.values.constants;
+        return values.count != 0 ? &specialization.info : nullptr;
+    }
+}  // namespace
 
 FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterface,
                                      FfxEffect                     effect,
@@ -5013,6 +5240,9 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
     shaderStageCreateInfo.pName                           = "main";
     shaderStageCreateInfo.module                          = shaderModule;
 
+    ShaderSpecialization specialization;
+    shaderStageCreateInfo.pSpecializationInfo = initializeShaderSpecialization(specialization, ffxGetShaderSpecialization(effect, permutationOptions));
+
     // check if wave64 is requested
     bool isWave64 = false;
     ffxIsWave64(effect, permutationOptions, isWave64);
@@ -5035,6 +5265,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
     if (result != VK_SUCCESS)
     {
         PrintBackendError(backendInterface, "vkCreateComputePipelines", result);
+        VulkanWrapper().vkDestroyShaderModule(backendContext->device, shaderModule, nullptr);
         return FFX_ERROR_BACKEND_API_ERROR;
     }
 
@@ -5078,6 +5309,8 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
     FFX_ASSERT_MESSAGE(effectContext.nextPipelineLayout < (effectContextId * FFX_MAX_PASS_COUNT) + FFX_MAX_PASS_COUNT,
                        "FFXInterface: Vulkan: Ran out of pipeline layouts. Please increase FFX_MAX_PASS_COUNT");
     BackendContext_VK::PipelineLayout* pPipelineLayout = &backendContext->pPipelineLayouts[effectContext.nextPipelineLayout++];
+    pPipelineLayout->specializationEffect              = effect;
+    pPipelineLayout->specializationOptions             = permutationOptions;
 
     // Start by creating samplers
     FFX_ASSERT(pipelineDescription->samplerCount <= FFX_MAX_SAMPLERS);
@@ -5818,6 +6051,10 @@ FfxErrorCode getOrCreateGraphicsPipeline(BackendContext_VK* backendContext, FfxG
     fragShaderStageCreateInfo.stage                           = VK_SHADER_STAGE_FRAGMENT_BIT;
     fragShaderStageCreateInfo.pName                           = "main";
     fragShaderStageCreateInfo.module                          = pipelineLayout->fragShaderModule;
+
+    ShaderSpecialization specialization;
+    fragShaderStageCreateInfo.pSpecializationInfo =
+        initializeShaderSpecialization(specialization, ffxGetShaderSpecialization(pipelineLayout->specializationEffect, pipelineLayout->specializationOptions));
 
     VkPipelineShaderStageCreateInfo vertShaderStageCreateInfo = {};
     vertShaderStageCreateInfo.sType                           = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -6819,20 +7056,29 @@ FfxErrorCode DestroyPipelineVK(FfxInterface* backendInterface, FfxPipelineState*
         pipeline->session = VK_NULL_HANDLE;
     }
 
-    // Destroy the pipeline
+    BackendContext_VK::PipelineLayout* pPipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(pipeline->rootSignature);
+
+    // Graphics pipelines are owned by the layout cache, not by the pipeline state.
     VkPipeline vkPipeline = reinterpret_cast<VkPipeline>(pipeline->pipeline);
-    if (vkPipeline != VK_NULL_HANDLE)
+    if (pPipelineLayout && vkPipeline != VK_NULL_HANDLE)
     {
-        VulkanWrapper().vkDestroyPipeline(backendContext->device, vkPipeline, VK_NULL_HANDLE);
-        pipeline->pipeline = VK_NULL_HANDLE;
+        for (const GraphicPipeline_VK& cached : pPipelineLayout->graphicsPipeline)
+        {
+            if (cached.handle == vkPipeline)
+            {
+                vkPipeline = VK_NULL_HANDLE;
+                break;
+            }
+        }
     }
+    if (vkPipeline != VK_NULL_HANDLE)
+        VulkanWrapper().vkDestroyPipeline(backendContext->device, vkPipeline, VK_NULL_HANDLE);
+    pipeline->pipeline = VK_NULL_HANDLE;
 
     // Zero out the cmd signature
     pipeline->cmdSignature = nullptr;
 
     // Destroy the pipeline layout
-    BackendContext_VK::PipelineLayout* pPipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(pipeline->rootSignature);
-
     if (pPipelineLayout)
     {
         if (pPipelineLayout->dataGraphSessionMemory != VK_NULL_HANDLE)
@@ -6854,8 +7100,8 @@ FfxErrorCode DestroyPipelineVK(FfxInterface* backendInterface, FfxPipelineState*
         // Descriptor sets
         for (uint32_t i = 0; i < FFX_MAX_QUEUED_FRAMES * MAX_PIPELINE_USAGE_PER_FRAME; i++)
         {
-            VulkanWrapper().vkFreeDescriptorSets(backendContext->device, backendContext->descriptorPool, 1, &pPipelineLayout->descriptorSets[i]);
-            pPipelineLayout->descriptorSets[i] = VK_NULL_HANDLE;
+            if (pPipelineLayout->descriptorSets[i] != VK_NULL_HANDLE)
+                VulkanWrapper().vkFreeDescriptorSets(backendContext->device, backendContext->descriptorPool, 1, &pPipelineLayout->descriptorSets[i]);
         }
 
         // Descriptor set layout
@@ -6916,6 +7162,9 @@ FfxErrorCode DestroyPipelineVK(FfxInterface* backendInterface, FfxPipelineState*
         {
             VulkanWrapper().vkDestroyShaderModule(backendContext->device, pPipelineLayout->vertShaderModule, nullptr);
         }
+
+        *pPipelineLayout        = {};
+        pipeline->rootSignature = nullptr;
     }
 
     return FFX_OK;
@@ -6928,7 +7177,8 @@ FfxErrorCode ScheduleGpuJobVK(FfxInterface* backendInterface, const FfxGpuJobDes
 
     BackendContext_VK* backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
 
-    FFX_ASSERT(backendContext->gpuJobCount < FFX_MAX_GPU_JOBS);
+    if (backendContext->gpuJobCount >= FFX_MAX_GPU_JOBS)
+        return ffxLogError(FFX_ERROR_INSUFFICIENT_MEMORY, "the GPU job queue is full");
 
     backendContext->pGpuJobs[backendContext->gpuJobCount] = *job;
     backendContext->gpuJobCount++;
@@ -7930,8 +8180,70 @@ static FfxErrorCode executeGpuJobDataGraph(BackendContext_VK* backendContext, Ff
     return FFX_OK;
 }
 
+struct FfxGpuJobCopyParametersVK
+{
+    bool                       bufferToBuffer;
+    bool                       bufferToImage;
+    FfxBufferImageCopyRegionVK bufferImageRegion;
+    VkImageCopy                imageCopies[FFX_MAX_IMAGE_COPY_MIPS];
+    uint32_t                   numMipsToCopy;
+};
+
+static FfxErrorCode prepareGpuJobCopyVK(BackendContext_VK* backendContext, FfxGpuJobDescription* job, FfxGpuJobCopyParametersVK& copyParameters)
+{
+    const BackendContext_VK::Resource& ffxResourceSrc = backendContext->pResources[job->copyJobDescriptor.src.internalIndex];
+    const BackendContext_VK::Resource& ffxResourceDst = backendContext->pResources[job->copyJobDescriptor.dst.internalIndex];
+
+    copyParameters.bufferToBuffer =
+        ffxResourceSrc.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER && ffxResourceDst.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER;
+    copyParameters.bufferToImage =
+        ffxResourceSrc.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER && ffxResourceDst.resourceDescription.type != FFX_RESOURCE_TYPE_BUFFER;
+
+    if (copyParameters.bufferToImage)
+    {
+        const FfxErrorCode regionError = ffxGetBufferImageCopyRegionVK(
+            ffxResourceSrc.resourceDescription, ffxResourceDst.resourceDescription, job->copyJobDescriptor.srcOffset, copyParameters.bufferImageRegion);
+        if (regionError != FFX_OK)
+            return regionError;
+    }
+    else if (!copyParameters.bufferToBuffer)
+    {
+        copyParameters.numMipsToCopy = FFX_MINIMUM(ffxResourceSrc.resourceDescription.mipCount, ffxResourceDst.resourceDescription.mipCount);
+        if (copyParameters.numMipsToCopy == 0)
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy requires at least one mip level");
+        if (copyParameters.numMipsToCopy > FFX_MAX_IMAGE_COPY_MIPS)
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "image copy mip count exceeds FFX_MAX_IMAGE_COPY_MIPS");
+
+        for (uint32_t mip = 0; mip < copyParameters.numMipsToCopy; ++mip)
+        {
+            FfxImageCopyRegionVK region{};
+            const FfxErrorCode   regionError =
+                ffxGetImageCopyRegionVK(ffxResourceSrc.resourceDescription, ffxResourceDst.resourceDescription, mip, job->copyJobDescriptor.copyMode, region);
+            if (regionError != FFX_OK)
+                return regionError;
+
+            VkImageCopy& copyRegion              = copyParameters.imageCopies[mip];
+            copyRegion                           = {};
+            copyRegion.srcSubresource.aspectMask = getImageAspect(ffxResourceSrc.resourceDescription.usage);
+            copyRegion.srcSubresource.layerCount = region.srcLayerCount;
+            copyRegion.srcSubresource.mipLevel   = mip;
+            copyRegion.dstSubresource.aspectMask = getImageAspect(ffxResourceDst.resourceDescription.usage);
+            copyRegion.dstSubresource.layerCount = region.dstLayerCount;
+            copyRegion.dstSubresource.mipLevel   = mip;
+            copyRegion.extent                    = region.extent;
+        }
+    }
+
+    return FFX_OK;
+}
+
 static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJobDescription* job, VkCommandBuffer vkCommandBuffer)
 {
+    FfxGpuJobCopyParametersVK copyParameters{};
+    const FfxErrorCode        errorCode = prepareGpuJobCopyVK(backendContext, job, copyParameters);
+    if (errorCode != FFX_OK)
+        return errorCode;
+
     BackendContext_VK::Resource ffxResourceSrc = backendContext->pResources[job->copyJobDescriptor.src.internalIndex];
     BackendContext_VK::Resource ffxResourceDst = backendContext->pResources[job->copyJobDescriptor.dst.internalIndex];
 
@@ -7939,7 +8251,7 @@ static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJ
     addBarrier(backendContext, vkCommandBuffer, &job->copyJobDescriptor.dst, FFX_RESOURCE_STATE_COPY_DEST);
     flushBarriers(backendContext, vkCommandBuffer);
 
-    if (ffxResourceSrc.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER && ffxResourceDst.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER)
+    if (copyParameters.bufferToBuffer)
     {
         VkBuffer vkResourceSrc = ffxResourceSrc.bufferResource;
         VkBuffer vkResourceDst = ffxResourceDst.bufferResource;
@@ -7952,7 +8264,7 @@ static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJ
 
         VulkanWrapper().vkCmdCopyBuffer(vkCommandBuffer, vkResourceSrc, vkResourceDst, 1, &bufferCopy);
     }
-    else if (ffxResourceSrc.resourceDescription.type == FFX_RESOURCE_TYPE_BUFFER && ffxResourceDst.resourceDescription.type != FFX_RESOURCE_TYPE_BUFFER)
+    else if (copyParameters.bufferToImage)
     {
         VkBuffer vkResourceSrc = ffxResourceSrc.bufferResource;
         VkImage  vkResourceDst = ffxResourceDst.imageResource;
@@ -7961,7 +8273,7 @@ static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJ
 
         subresourceLayers.aspectMask     = getImageAspect(ffxResourceDst.resourceDescription.usage);
         subresourceLayers.baseArrayLayer = 0;
-        subresourceLayers.layerCount     = 1;
+        subresourceLayers.layerCount     = copyParameters.bufferImageRegion.layerCount;
         subresourceLayers.mipLevel       = 0;
 
         VkOffset3D offset = {};
@@ -7970,95 +8282,29 @@ static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJ
         offset.y = 0;
         offset.z = 0;
 
-        VkExtent3D extent = {};
-
-        extent.width  = ffxResourceDst.resourceDescription.width;
-        extent.height = ffxResourceDst.resourceDescription.height;
-        extent.depth  = ffxResourceDst.resourceDescription.depth;
-
-        // TODO: account for source buffer offset
         VkBufferImageCopy bufferImageCopy = {};
 
-        bufferImageCopy.bufferOffset      = 0;
+        bufferImageCopy.bufferOffset      = static_cast<VkDeviceSize>(job->copyJobDescriptor.srcOffset);
         bufferImageCopy.bufferRowLength   = 0;
         bufferImageCopy.bufferImageHeight = 0;
         bufferImageCopy.imageSubresource  = subresourceLayers;
         bufferImageCopy.imageOffset       = offset;
-        bufferImageCopy.imageExtent       = extent;
+        bufferImageCopy.imageExtent       = copyParameters.bufferImageRegion.extent;
 
         VulkanWrapper().vkCmdCopyBufferToImage(vkCommandBuffer, vkResourceSrc, vkResourceDst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bufferImageCopy);
     }
     else
     {
-#define FFX_MAX_IMAGE_COPY_MIPS 14  // Will handle 4k down to 1x1
-        VkImageCopy imageCopies[FFX_MAX_IMAGE_COPY_MIPS];
-        VkImage     vkResourceSrc = ffxResourceSrc.imageResource;
-        VkImage     vkResourceDst = ffxResourceDst.imageResource;
-
-        uint32_t numMipsToCopy = FFX_MINIMUM(ffxResourceSrc.resourceDescription.mipCount, ffxResourceDst.resourceDescription.mipCount);
-
-        for (uint32_t mip = 0; mip < numMipsToCopy; mip++)
-        {
-            VkImageSubresourceLayers srcSubresourceLayers = {};
-
-            srcSubresourceLayers.aspectMask     = getImageAspect(ffxResourceSrc.resourceDescription.usage);
-            srcSubresourceLayers.baseArrayLayer = 0;
-            srcSubresourceLayers.layerCount     = 1;
-            srcSubresourceLayers.mipLevel       = mip;
-
-            VkImageSubresourceLayers dstSubresourceLayers = {};
-
-            dstSubresourceLayers.aspectMask     = getImageAspect(ffxResourceDst.resourceDescription.usage);
-            dstSubresourceLayers.baseArrayLayer = 0;
-            dstSubresourceLayers.layerCount     = 1;
-            dstSubresourceLayers.mipLevel       = mip;
-
-            VkOffset3D offset = {};
-
-            offset.x = 0;
-            offset.y = 0;
-            offset.z = 0;
-
-            VkExtent3D extent = {};
-
-            switch (job->copyJobDescriptor.copyMode)
-            {
-            case FFX_GPU_COPY_SRC_EXTENT:
-                extent.width  = ffxResourceSrc.resourceDescription.width / (mip + 1);
-                extent.height = ffxResourceSrc.resourceDescription.height / (mip + 1);
-                extent.depth  = ffxResourceSrc.resourceDescription.depth / (mip + 1);
-                break;
-            case FFX_GPU_COPY_DST_EXTENT:
-                extent.width  = ffxResourceDst.resourceDescription.width / (mip + 1);
-                extent.height = ffxResourceDst.resourceDescription.height / (mip + 1);
-                extent.depth  = ffxResourceDst.resourceDescription.depth / (mip + 1);
-                break;
-            case FFX_GPU_COPY_MIN_EXTENT:
-                extent.width  = FFX_MINIMUM(ffxResourceSrc.resourceDescription.width, ffxResourceDst.resourceDescription.width) / (mip + 1);
-                extent.height = FFX_MINIMUM(ffxResourceSrc.resourceDescription.height, ffxResourceDst.resourceDescription.height) / (mip + 1);
-                extent.depth  = FFX_MINIMUM(ffxResourceSrc.resourceDescription.depth, ffxResourceDst.resourceDescription.depth) / (mip + 1);
-                break;
-            default:
-                FFX_ASSERT_MESSAGE(false, "Unsupported copy mode in vulkan backend of FFX SDK.");
-                break;
-            }
-
-            VkImageCopy& copyRegion = imageCopies[mip];
-
-            copyRegion.srcSubresource = srcSubresourceLayers;
-            copyRegion.srcOffset      = offset;
-            copyRegion.dstSubresource = dstSubresourceLayers;
-            copyRegion.dstOffset      = offset;
-            copyRegion.extent         = extent;
-        }
+        VkImage vkResourceSrc = ffxResourceSrc.imageResource;
+        VkImage vkResourceDst = ffxResourceDst.imageResource;
 
         VulkanWrapper().vkCmdCopyImage(vkCommandBuffer,
                                        vkResourceSrc,
                                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                        vkResourceDst,
                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                       numMipsToCopy,
-                                       imageCopies);
+                                       copyParameters.numMipsToCopy,
+                                       copyParameters.imageCopies);
     }
 
     return FFX_OK;
@@ -8214,9 +8460,23 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
     FFX_ASSERT(nullptr != commandList);
     VkCommandBuffer vkCommandBuffer = reinterpret_cast<VkCommandBuffer>(commandList);
 
+    for (uint32_t i = 0; i < backendContext->gpuJobCount; ++i)
+    {
+        FfxGpuJobDescription* gpuJob = &backendContext->pGpuJobs[i];
+        if (gpuJob->jobType == FFX_GPU_JOB_COPY)
+        {
+            FfxGpuJobCopyParametersVK copyParameters{};
+            const FfxErrorCode        errorCode = prepareGpuJobCopyVK(backendContext, gpuJob, copyParameters);
+            if (errorCode != FFX_OK)
+            {
+                backendContext->gpuJobCount = 0;
+                return errorCode;
+            }
+        }
+    }
+
     FfxErrorCode errorCode = FFX_OK;
 
-    // execute all renderjobs
     for (uint32_t i = 0; i < backendContext->gpuJobCount; ++i)
     {
         FfxGpuJobDescription* gpuJob = &backendContext->pGpuJobs[i];
@@ -8275,13 +8535,16 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
             endMarkerVK(backendContext, vkCommandBuffer);
         }
 #endif
+        if (errorCode != FFX_OK)
+        {
+            break;
+        }
     }
 
-    // check the execute function returned cleanly.
-    FFX_RETURN_ON_ERROR(errorCode == FFX_OK, FFX_ERROR_BACKEND_API_ERROR);
-
+    // Consume failed batches too so another execution call cannot replay their jobs.
     backendContext->gpuJobCount = 0;
 
+    FFX_VALIDATE(errorCode);
     return FFX_OK;
 }
 

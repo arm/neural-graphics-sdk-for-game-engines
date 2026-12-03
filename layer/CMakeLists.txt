@@ -66,47 +66,53 @@ if(ANDROID)
 endif()
 
 # --- Output placement ------------------------------------------------------
-# When built as part of NG-SDK (i.e. add_subdirectory(nglayer) from the SDK
-# root CMakeLists), place the produced shared library next to the SDK
-# binaries in ${CMAKE_HOME_DIRECTORY}/bin/ so that BuildSDK / packaging
-# scripts can ferry both ngsdk and the layer with a single copy.
+# When built as part of NG-SDK (FFX_BUILD_NGLAYER defined) or when
+# FFX_OUTPUT_ROOT is explicitly provided, place the produced shared library
+# and manifest in ${FFX_OUTPUT_ROOT} (defaulting to ${CMAKE_HOME_DIRECTORY}/bin
+# in top-level SDK builds).
 #
-# When built standalone (e.g. via the local build.py), leave the artifact
-# in the default location — build.py uses --output-dir to stage it.
-if(DEFINED FFX_BUILD_NGLAYER OR EXISTS "${CMAKE_HOME_DIRECTORY}/bin")
+# When built standalone without FFX_OUTPUT_ROOT, leave the artifact in the
+# default CMake output location.
+if(DEFINED FFX_BUILD_NGLAYER OR DEFINED FFX_OUTPUT_ROOT)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../sdk/cmake/ffx_output_root.cmake")
+    ffx_set_output_root("${CMAKE_HOME_DIRECTORY}")
+
     set_target_properties(NGLayer PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY               "${CMAKE_HOME_DIRECTORY}/bin"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG         "${CMAKE_HOME_DIRECTORY}/bin"
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE       "${CMAKE_HOME_DIRECTORY}/bin"
-        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_HOME_DIRECTORY}/bin"
-        LIBRARY_OUTPUT_DIRECTORY               "${CMAKE_HOME_DIRECTORY}/bin"
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG         "${CMAKE_HOME_DIRECTORY}/bin"
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE       "${CMAKE_HOME_DIRECTORY}/bin"
-        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_HOME_DIRECTORY}/bin"
-        ARCHIVE_OUTPUT_DIRECTORY               "${CMAKE_HOME_DIRECTORY}/bin"
-        ARCHIVE_OUTPUT_DIRECTORY_DEBUG         "${CMAKE_HOME_DIRECTORY}/bin"
-        ARCHIVE_OUTPUT_DIRECTORY_RELEASE       "${CMAKE_HOME_DIRECTORY}/bin"
-        ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_HOME_DIRECTORY}/bin"
+        RUNTIME_OUTPUT_DIRECTORY               "${FFX_OUTPUT_ROOT}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG         "${FFX_OUTPUT_ROOT}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE       "${FFX_OUTPUT_ROOT}"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${FFX_OUTPUT_ROOT}"
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL    "${FFX_OUTPUT_ROOT}"
+        LIBRARY_OUTPUT_DIRECTORY               "${FFX_OUTPUT_ROOT}"
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG         "${FFX_OUTPUT_ROOT}"
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE       "${FFX_OUTPUT_ROOT}"
+        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${FFX_OUTPUT_ROOT}"
+        LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL    "${FFX_OUTPUT_ROOT}"
+        ARCHIVE_OUTPUT_DIRECTORY               "${FFX_OUTPUT_ROOT}"
+        ARCHIVE_OUTPUT_DIRECTORY_DEBUG         "${FFX_OUTPUT_ROOT}"
+        ARCHIVE_OUTPUT_DIRECTORY_RELEASE       "${FFX_OUTPUT_ROOT}"
+        ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO "${FFX_OUTPUT_ROOT}"
+        ARCHIVE_OUTPUT_DIRECTORY_MINSIZEREL    "${FFX_OUTPUT_ROOT}"
     )
 
-    # Copy the platform-appropriate manifest into ${CMAKE_HOME_DIRECTORY}/bin
-    # alongside the freshly built layer so that consumers picking up the bin/
+    # Copy the platform-appropriate manifest into ${FFX_OUTPUT_ROOT}
+    # alongside the freshly built layer so that consumers picking up the output
     # snapshot get a self-contained Vulkan layer drop.
     if(ANDROID)
         set(_nglayer_manifest "${CMAKE_CURRENT_SOURCE_DIR}/${NGLAYER_MANIFEST_ANDROID}")
-        set(_nglayer_manifest_output "${CMAKE_HOME_DIRECTORY}/bin/${NGLAYER_MANIFEST_ANDROID}")
+        set(_nglayer_manifest_output "${FFX_OUTPUT_ROOT}/${NGLAYER_MANIFEST_ANDROID}")
     elseif(WIN32)
         set(_nglayer_manifest "${CMAKE_CURRENT_SOURCE_DIR}/${NGLAYER_MANIFEST_WINDOWS}")
-        set(_nglayer_manifest_output "${CMAKE_HOME_DIRECTORY}/bin/${NGLAYER_MANIFEST_WINDOWS}")
+        set(_nglayer_manifest_output "${FFX_OUTPUT_ROOT}/${NGLAYER_MANIFEST_WINDOWS}")
     else()
         set(_nglayer_manifest "${CMAKE_CURRENT_SOURCE_DIR}/${NGLAYER_MANIFEST_LINUX}")
-        set(_nglayer_manifest_output "${CMAKE_HOME_DIRECTORY}/bin/${NGLAYER_MANIFEST_LINUX}")
+        set(_nglayer_manifest_output "${FFX_OUTPUT_ROOT}/${NGLAYER_MANIFEST_LINUX}")
     endif()
     add_custom_command(TARGET NGLayer POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${_nglayer_manifest}"
                 "${_nglayer_manifest_output}"
-        COMMENT "NGLayer: staging Vulkan layer manifest into bin/"
+        COMMENT "NGLayer: staging Vulkan layer manifest into ${FFX_OUTPUT_ROOT}"
         VERBATIM
     )
 endif()

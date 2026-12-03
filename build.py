@@ -48,15 +48,15 @@ def get_default_backend():
 
 
 def get_build_dir(backend, build_type):
-    """Generate build directory name based on backend and build type."""
+    """Generate a shared Windows build tree or a per-type build tree."""
     if "android" in backend:
-        return f"build_android/{build_type}"
+        return f"build_android_aarch64/{build_type}"
     elif "linux_arm" in backend:
-        return f"build_aarch64/{build_type}"
+        return f"build_linux_aarch64/{build_type}"
     elif "linux_x64" in backend:
-        return f"build_x64/{build_type}"
+        return f"build_linux_x64/{build_type}"
     elif "windows" in backend:
-        return f"build/{build_type}"
+        return "build"
     else:
         return f"build_{backend}/{build_type}"
 
@@ -79,7 +79,61 @@ def run_command(cmd, description, cwd=None):
     return result
 
 
-def build_android_samples(args, script_dir):
+def _cmake_arg_groups(cmake_args):
+    """Group joined or split -D definitions while preserving their tokens."""
+    arguments = iter(cmake_args)
+    for arg in arguments:
+        tokens = [arg]
+        definition = arg[2:] if arg.startswith("-D") else None
+        if arg == "-D":
+            definition = next(arguments, None)
+            if definition is not None:
+                tokens.append(definition)
+        key, separator, value = (definition or "").partition("=")
+        yield tokens, key.partition(":")[0] if separator else None, value
+
+
+def _extract_cmake_var(cmake_args, name):
+    """Return the last joined or split -D assignment to name, or None."""
+    value = None
+    for _, key, assigned_value in _cmake_arg_groups(cmake_args):
+        if key == name:
+            value = assigned_value
+    return value
+
+
+def _read_cmake_cache_var(build_dir, name):
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.exists():
+        for line in cache_file.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.partition(":")[0] == name:
+                return value
+    return None
+
+
+def resolve_output_root(cmake_args, base_dir):
+    """Resolve the Docker output root for this invocation against the checkout."""
+    raw = _extract_cmake_var(cmake_args, "FFX_OUTPUT_ROOT")
+    if not raw:
+        resolved = (base_dir / "bin").resolve()
+    else:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+        resolved = candidate.resolve()
+    # Host Docker preflight runs before CMake and remaps external roots to /ffx_output_root,
+    # so enforce the same CMake list-separator restriction on the host path before mkdir/mounting.
+    if ";" in (raw or "") or ";" in str(resolved):
+        printf(
+            "Error: FFX_OUTPUT_ROOT must not contain ';' because CMake treats semicolons "
+            f"as list separators: {raw or resolved}"
+        )
+        sys.exit(1)
+    return resolved
+
+
+def build_android_samples(args, script_dir, output_root):
     """Build Android samples using generate.py + Gradle.
 
     Called automatically from build() when --build-samples is used with an
@@ -93,9 +147,17 @@ def build_android_samples(args, script_dir):
     if gradle_dir.exists():
         shutil.rmtree(gradle_dir)
 
+    generate_cmd = [
+        sys.executable,
+        str(samples_dir / "scripts" / "generate.py"),
+        "android",
+        "--ffx-output-root",
+        output_root.as_posix(),
+    ]
+
     # generate.py uses relative paths so it must run from samples/
     run_command(
-        [sys.executable, str(samples_dir / "scripts" / "generate.py"), "android"],
+        generate_cmd,
         "Generating Android Gradle project",
         cwd=str(samples_dir),
     )
@@ -177,7 +239,17 @@ def ensure_docker_image(args, script_dir):
         run_command(docker_build_cmd, f"Docker image build ({args.docker_image})")
 
 
-def get_docker_inner_command(args):
+def _strip_cmake_var(cmake_args, name):
+    """Remove joined or split -D assignments to name, preserving other tokens."""
+    return [
+        token
+        for tokens, key, _ in _cmake_arg_groups(cmake_args)
+        if key != name
+        for token in tokens
+    ]
+
+
+def get_docker_inner_command(args, cmake_args_override=None):
     """Build command arguments for invoking this script inside Docker."""
     inner_cmd = [
         "python3", "build.py",
@@ -195,8 +267,8 @@ def get_docker_inner_command(args):
         inner_cmd.append("--clean")
     if args.build_samples:
         inner_cmd.append("--build-samples")
-    if args.cmake_args:
-        inner_cmd.append(f"--cmake-args={' '.join(args.cmake_args)}")
+    effective_cmake_args = args.cmake_args if cmake_args_override is None else cmake_args_override
+    inner_cmd.extend(f"--cmake-arg={arg}" for arg in effective_cmake_args)
 
     return inner_cmd
 
@@ -265,14 +337,14 @@ def build_with_docker(args):
         sys.exit(1)
 
     script_dir = Path(__file__).parent.resolve()
-    ensure_docker_image(args, script_dir)
-
     host_mount = str(script_dir)
     if platform.system().lower() == "windows":
         host_mount = host_mount.replace("\\", "/")
 
     container_mount = get_container_workspace_path(host_mount)
+    host_output_root = resolve_output_root(args.cmake_args, script_dir)
 
+    ensure_docker_image(args, script_dir)
     ensure_linux_workspace_permissions(args, script_dir, host_mount, container_mount)
 
     docker_run_cmd = [
@@ -281,16 +353,47 @@ def build_with_docker(args):
         "-w", container_mount,
     ]
 
+    try:
+        host_output_root.mkdir(parents=True, exist_ok=True)
+    except PermissionError as error:
+        printf(
+            f"Error: Cannot create Docker output directory {host_output_root}: {error}. "
+            "Grant the current user access or select another FFX_OUTPUT_ROOT."
+        )
+        sys.exit(1)
+    if platform.system().lower() == "linux" and not os.access(host_output_root, os.W_OK | os.X_OK):
+        printf(
+            f"Error: Docker output directory {host_output_root} is not writable by the current user. "
+            "Fix its permissions or select another FFX_OUTPUT_ROOT with --cmake-arg."
+        )
+        sys.exit(1)
+    try:
+        rel_output = host_output_root.relative_to(script_dir)
+        container_output_root = (
+            f"{container_mount}/{rel_output.as_posix()}"
+            if rel_output.as_posix() != "."
+            else container_mount
+        )
+    except ValueError:
+        container_output_root = "/ffx_output_root"
+        docker_run_cmd.extend(["-v", f"{host_output_root.as_posix()}:{container_output_root}"])
+    docker_cmake_args = _strip_cmake_var(args.cmake_args, "FFX_OUTPUT_ROOT")
+    docker_cmake_args.append(f"-DFFX_OUTPUT_ROOT={container_output_root}")
+
     if platform.system().lower() == "linux":
+        primary_gid = os.getgid()
         docker_run_cmd.extend([
-            "--user", f"{os.getuid()}:{os.getgid()}",
+            "--user", f"{os.getuid()}:{primary_gid}",
             "-e", f"HOME={container_mount}",
         ])
+        for group_id in sorted(set(os.getgroups()) - {primary_gid}):
+            docker_run_cmd.extend(["--group-add", str(group_id)])
 
     docker_run_cmd.append(args.docker_image)
-    docker_run_cmd.extend(get_docker_inner_command(args))
+    docker_run_cmd.extend(get_docker_inner_command(args, cmake_args_override=docker_cmake_args))
 
     run_command(docker_run_cmd, f"Docker build for {args.backend} {args.build_type}")
+    printf(f"Output binaries: {host_output_root}")
 
 
 def build_native(args):
@@ -304,6 +407,7 @@ def build_native(args):
 
     script_dir = Path(__file__).parent.resolve()
     build_dir = script_dir / get_build_dir(args.backend, args.build_type)
+    windows_backend = "windows" in args.backend
     
     # Clean build if requested
     if args.clean:
@@ -322,10 +426,10 @@ def build_native(args):
                 printf(f"  Removing CMakeCache.txt...")
                 cmake_cache_file.unlink()
             
-            # Also remove the entire build directory for a complete clean
-            printf(f"  Removing entire build directory...")
-            shutil.rmtree(build_dir)
-            printf(f"Build directory cleaned")
+            if not windows_backend:
+                printf(f"  Removing entire build directory...")
+                shutil.rmtree(build_dir)
+                printf(f"Build directory cleaned")
         else:
             printf(f"Build directory does not exist, skipping clean: {build_dir}")
     
@@ -338,7 +442,7 @@ def build_native(args):
     # Add generator if needed
     if "android" in args.backend or "linux" in args.backend:
         cmake_configure.extend(["-G", "Ninja"])
-    elif platform.system().lower() == "windows" and "windows" in args.backend:
+    elif platform.system().lower() == "windows" and windows_backend:
         cmake_configure.extend(["-A", "x64"])
     
     # Add build directory
@@ -348,6 +452,8 @@ def build_native(args):
     cmake_configure.append(f"-DFFX_API_BACKEND={args.backend}")
     
     # Add common options (defaults that can be overridden by cmake_args)
+    if not windows_backend:
+        cmake_configure.append(f"-DCMAKE_BUILD_TYPE={args.build_type}")
     cmake_configure.append("-DFFX_FSR3_AS_LIBRARY=OFF")
 
     if args.build_samples:
@@ -357,8 +463,8 @@ def build_native(args):
 
     # Include samples in the CMake build tree (non-Android only).
     # Android samples use a separate Gradle-based build invoked after the SDK
-    if args.build_samples and "android" not in args.backend:
-        cmake_configure.append("-DFFX_BUILD_SAMPLES=ON")
+    if "android" not in args.backend and (args.build_samples or windows_backend):
+        cmake_configure.append(f"-DFFX_BUILD_SAMPLES={'ON' if args.build_samples else 'OFF'}")
 
     # Platform-specific options
     if "android" in args.backend:
@@ -373,7 +479,6 @@ def build_native(args):
             f"-DANDROID_PLATFORM=android-{api_level}",
             f"-DANDROID_NDK={android_ndk}",
             f"-DCMAKE_TOOLCHAIN_FILE={android_ndk}/build/cmake/android.toolchain.cmake",
-            f"-DCMAKE_BUILD_TYPE={args.build_type}"
         ])
     elif "linux_arm" in args.backend:
         toolchain_file = script_dir / "aarch64_toolchain.cmake"
@@ -381,12 +486,6 @@ def build_native(args):
         
         if args.vulkan_lib:
             cmake_configure.append(f"-DCMAKE_PREFIX_PATH={args.vulkan_lib}")
-        
-        # Add build type for Linux
-        cmake_configure.append(f"-DCMAKE_BUILD_TYPE={args.build_type}")
-    elif "linux" in args.backend:
-        # Add build type for Linux
-        cmake_configure.append(f"-DCMAKE_BUILD_TYPE={args.build_type}")
     
     # On Linux with samples, default to Direct-to-Display (no X11/XCB/Wayland libs needed).
     # Users can override via --cmake-args="-DVKB_WSI_SELECTION=XCB" (or XLIB/WAYLAND).
@@ -397,10 +496,18 @@ def build_native(args):
     # Add extra CMake arguments
     if args.cmake_args:
         cmake_configure.extend(args.cmake_args)
-    
     # Run CMake configure
     run_command(cmake_configure, f"Configuring {args.backend} {args.build_type}")
-    
+
+    resolved_output_root = _read_cmake_cache_var(build_dir, "FFX_OUTPUT_ROOT")
+    if not resolved_output_root or not Path(resolved_output_root).is_absolute():
+        printf(
+            "Error: CMake did not provide an absolute FFX_OUTPUT_ROOT in "
+            f"{build_dir / 'CMakeCache.txt'}"
+        )
+        sys.exit(1)
+    output_root = Path(resolved_output_root)
+
     # Prepare CMake build command
     cmake_build = [
         "cmake",
@@ -408,6 +515,8 @@ def build_native(args):
         "--verbose",
         "--config", args.build_type
     ]
+    if args.clean and windows_backend:
+        cmake_build.append("--clean-first")
     
     # Add parallel jobs
     if args.jobs:
@@ -425,11 +534,11 @@ def build_native(args):
 
     printf(f"\nSDK build completed successfully!")
     printf(f"Build directory: {build_dir}")
-    printf(f"Output binaries: {script_dir / 'bin'}")
+    printf(f"Output binaries: {output_root}")
 
     # Android samples: two-step separate build after SDK
     if args.build_samples and "android" in args.backend:
-        build_android_samples(args, script_dir)
+        build_android_samples(args, script_dir, output_root)
 
 
 def main():
@@ -478,7 +587,8 @@ More custom examples:
   python build.py -t Release -b vk_linux_x64
   python build.py -t Debug -b vk_android_arm
   
-  # Clean build (removes build directory and CMake cache)
+  # Clean build (Windows: reset cache and clean selected configuration;
+  # other targets: remove the selected build directory and CMake cache)
   python build.py --clean -t Release -b vk_linux_x64
   python build.py -t Debug -b vk_android_arm --clean
   
@@ -520,7 +630,8 @@ Available backends:
 
 Build output:
   Build artifacts are located in: bin/
-  Build directories follow pattern: build_<platform>/<BuildType>/
+  Windows uses one shared build/ tree; --build-type selects its configuration.
+  Linux/Android use: build_<target-os>_<target-architecture>/<BuildType>/
         """
     )
     
@@ -570,13 +681,19 @@ Build output:
         "--clean",
         action="store_true",
         default=False,
-        help="Clean build directory and CMake cache before building (default: False)"
+        help="Reset CMake cache and clean selected configuration on Windows; remove the selected build directory on other targets"
     )
     
     parser.add_argument(
         "--cmake-args",
         type=str,
         help='Additional CMake arguments as a space-separated string (e.g., --cmake-args="-DFFX_API_AS_DLL=OFF -DFFX_FSR3_AS_LIBRARY=OFF")'
+    )
+    parser.add_argument(
+        "--cmake-arg",
+        action="append",
+        default=[],
+        help="One exact CMake argument, appended after --cmake-args; repeat for multiple arguments or values containing spaces (use --cmake-arg=-DNAME=value)"
     )
 
     parser.add_argument(
@@ -614,6 +731,7 @@ Build output:
         args.cmake_args = args.cmake_args.split()
     else:
         args.cmake_args = []
+    args.cmake_args.extend(args.cmake_arg)
     
     printf(f"Neural Graphics SDK for Game Engines Build Script")
     printf(f"   Build Type: {args.build_type}")

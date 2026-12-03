@@ -7,10 +7,18 @@
 #include "../framework/vk_test_utils.h"
 
 #include <FidelityFX/host/backends/vk/vk_wrapper.h>
+#include <ffx_api/vk/ffx_api_vk.h>
+#include "../../layer/LayerPropertyEnumeration.h"
 
 #include <array>
 #include <cstring>
+#include <string>
 #include <vector>
+
+VkFormat    ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat format);
+VkFormat    ffxGetVKUAVFormatFromSurfaceFormat(FfxSurfaceFormat format);
+bool        ffxIsSurfaceFormatSRGB(FfxSurfaceFormat format);
+const char* ffxGetSurfaceFormatName(FfxSurfaceFormat format) noexcept;
 
 namespace
 {
@@ -20,14 +28,199 @@ namespace
     constexpr VkDeviceSize barrierTestImageByteSize = static_cast<VkDeviceSize>(barrierTestImageWidth) * barrierTestImageHeight * barrierTestBytesPerPixel;
     constexpr VkDeviceSize barrierTestBufferSize    = 64;
 
+    struct MemoryTypeSelectionOverride
+    {
+        bool                                    active                                = false;
+        PFN_vkGetInstanceProcAddr               realGetInstanceProcAddr               = nullptr;
+        PFN_vkGetDeviceProcAddr                 realGetDeviceProcAddr                 = nullptr;
+        PFN_vkGetPhysicalDeviceMemoryProperties realGetPhysicalDeviceMemoryProperties = nullptr;
+        PFN_vkGetBufferMemoryRequirements       realGetBufferMemoryRequirements       = nullptr;
+        PFN_vkAllocateMemory                    realAllocateMemory                    = nullptr;
+        VkPhysicalDeviceMemoryProperties        realMemoryProperties{};
+        VkPhysicalDeviceMemoryProperties        memoryProperties{};
+        uint32_t                                memoryTypeBits                 = 0;
+        uint32_t                                realHostVisibleMemoryTypeIndex = UINT32_MAX;
+        uint32_t                                lastAllocatedMemoryTypeIndex   = UINT32_MAX;
+    };
+
+    MemoryTypeSelectionOverride gMemorySelectionOverride{};
+
+    struct CopyCommandRecorder
+    {
+        bool                           active                     = false;
+        PFN_vkCmdCopyImage             realCmdCopyImage           = nullptr;
+        PFN_vkCmdCopyBufferToImage     realCmdCopyBufferToImage   = nullptr;
+        uint32_t                       copyImageCallCount         = 0;
+        uint32_t                       copyBufferToImageCallCount = 0;
+        std::vector<VkImageCopy>       imageCopies;
+        std::vector<VkBufferImageCopy> bufferImageCopies;
+
+        void Reset()
+        {
+            copyImageCallCount         = 0;
+            copyBufferToImageCallCount = 0;
+            imageCopies.clear();
+            bufferImageCopies.clear();
+        }
+    };
+
+    CopyCommandRecorder gCopyCommandRecorder{};
+
+    struct ScopedCopyCommandRecorder
+    {
+        ScopedCopyCommandRecorder()
+        {
+            gCopyCommandRecorder.Reset();
+            gCopyCommandRecorder.active = true;
+        }
+
+        ~ScopedCopyCommandRecorder()
+        {
+            gCopyCommandRecorder.active = false;
+            gCopyCommandRecorder.Reset();
+        }
+    };
+
+    VKAPI_ATTR void VKAPI_CALL InterceptCmdCopyImage(VkCommandBuffer    commandBuffer,
+                                                     VkImage            srcImage,
+                                                     VkImageLayout      srcImageLayout,
+                                                     VkImage            dstImage,
+                                                     VkImageLayout      dstImageLayout,
+                                                     uint32_t           regionCount,
+                                                     const VkImageCopy* pRegions)
+    {
+        if (gCopyCommandRecorder.active)
+        {
+            ++gCopyCommandRecorder.copyImageCallCount;
+            if (pRegions != nullptr)
+            {
+                gCopyCommandRecorder.imageCopies.insert(gCopyCommandRecorder.imageCopies.end(), pRegions, pRegions + regionCount);
+            }
+        }
+        gCopyCommandRecorder.realCmdCopyImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL InterceptCmdCopyBufferToImage(VkCommandBuffer          commandBuffer,
+                                                             VkBuffer                 srcBuffer,
+                                                             VkImage                  dstImage,
+                                                             VkImageLayout            dstImageLayout,
+                                                             uint32_t                 regionCount,
+                                                             const VkBufferImageCopy* pRegions)
+    {
+        if (gCopyCommandRecorder.active)
+        {
+            ++gCopyCommandRecorder.copyBufferToImageCallCount;
+            if (pRegions != nullptr)
+            {
+                gCopyCommandRecorder.bufferImageCopies.insert(gCopyCommandRecorder.bufferImageCopies.end(), pRegions, pRegions + regionCount);
+            }
+        }
+        gCopyCommandRecorder.realCmdCopyBufferToImage(commandBuffer, srcBuffer, dstImage, dstImageLayout, regionCount, pRegions);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL InterceptGetPhysicalDeviceMemoryProperties(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties)
+    {
+        if (gMemorySelectionOverride.active && pMemoryProperties != nullptr)
+        {
+            *pMemoryProperties = gMemorySelectionOverride.memoryProperties;
+            return;
+        }
+        gMemorySelectionOverride.realGetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
+    }
+
+    VKAPI_ATTR void VKAPI_CALL InterceptGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements)
+    {
+        gMemorySelectionOverride.realGetBufferMemoryRequirements(device, buffer, pMemoryRequirements);
+        if (gMemorySelectionOverride.active && pMemoryRequirements != nullptr)
+        {
+            const uint32_t realMemoryTypeBits                       = pMemoryRequirements->memoryTypeBits;
+            gMemorySelectionOverride.realHostVisibleMemoryTypeIndex = UINT32_MAX;
+            for (uint32_t index = 0; index < gMemorySelectionOverride.realMemoryProperties.memoryTypeCount; ++index)
+            {
+                const VkMemoryPropertyFlags flags = gMemorySelectionOverride.realMemoryProperties.memoryTypes[index].propertyFlags;
+                if ((realMemoryTypeBits & (1u << index)) != 0 && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0)
+                {
+                    gMemorySelectionOverride.realHostVisibleMemoryTypeIndex = index;
+                    break;
+                }
+            }
+            pMemoryRequirements->memoryTypeBits = gMemorySelectionOverride.memoryTypeBits;
+        }
+    }
+
+    VKAPI_ATTR VkResult VKAPI_CALL InterceptAllocateMemory(VkDevice                     device,
+                                                           const VkMemoryAllocateInfo*  pAllocateInfo,
+                                                           const VkAllocationCallbacks* pAllocator,
+                                                           VkDeviceMemory*              pMemory)
+    {
+        if (!gMemorySelectionOverride.active || pAllocateInfo == nullptr)
+        {
+            return gMemorySelectionOverride.realAllocateMemory(device, pAllocateInfo, pAllocator, pMemory);
+        }
+
+        gMemorySelectionOverride.lastAllocatedMemoryTypeIndex = pAllocateInfo->memoryTypeIndex;
+        if (gMemorySelectionOverride.realHostVisibleMemoryTypeIndex == UINT32_MAX)
+        {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+
+        VkMemoryAllocateInfo realAllocateInfo = *pAllocateInfo;
+        realAllocateInfo.memoryTypeIndex      = gMemorySelectionOverride.realHostVisibleMemoryTypeIndex;
+        return gMemorySelectionOverride.realAllocateMemory(device, &realAllocateInfo, pAllocator, pMemory);
+    }
+
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InterceptGetInstanceProcAddr(VkInstance instance, const char* pName)
+    {
+        if (pName != nullptr && std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0)
+        {
+            return reinterpret_cast<PFN_vkVoidFunction>(&InterceptGetPhysicalDeviceMemoryProperties);
+        }
+        return gMemorySelectionOverride.realGetInstanceProcAddr(instance, pName);
+    }
+
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL InterceptGetDeviceProcAddr(VkDevice device, const char* pName)
+    {
+        if (pName != nullptr)
+        {
+            if (std::strcmp(pName, "vkGetBufferMemoryRequirements") == 0)
+            {
+                return reinterpret_cast<PFN_vkVoidFunction>(&InterceptGetBufferMemoryRequirements);
+            }
+            if (std::strcmp(pName, "vkAllocateMemory") == 0)
+            {
+                return reinterpret_cast<PFN_vkVoidFunction>(&InterceptAllocateMemory);
+            }
+            if (std::strcmp(pName, "vkCmdCopyImage") == 0)
+            {
+                return reinterpret_cast<PFN_vkVoidFunction>(&InterceptCmdCopyImage);
+            }
+            if (std::strcmp(pName, "vkCmdCopyBufferToImage") == 0)
+            {
+                return reinterpret_cast<PFN_vkVoidFunction>(&InterceptCmdCopyBufferToImage);
+            }
+        }
+        return gMemorySelectionOverride.realGetDeviceProcAddr(device, pName);
+    }
+
     VkDeviceContext MakeDeviceContext(const unit_test::vk::VulkanContext& vkContext)
     {
+        gMemorySelectionOverride.realGetInstanceProcAddr = vkContext.getInstanceProcAddr;
+        gMemorySelectionOverride.realGetDeviceProcAddr   = vkContext.getDeviceProcAddr;
+        gMemorySelectionOverride.realGetPhysicalDeviceMemoryProperties =
+            reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(vkContext.getInstanceProcAddr(vkContext.instance, "vkGetPhysicalDeviceMemoryProperties"));
+        gMemorySelectionOverride.realGetBufferMemoryRequirements =
+            reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(vkContext.getDeviceProcAddr(vkContext.device, "vkGetBufferMemoryRequirements"));
+        gMemorySelectionOverride.realAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(vkContext.getDeviceProcAddr(vkContext.device, "vkAllocateMemory"));
+        gCopyCommandRecorder.realCmdCopyImage       = reinterpret_cast<PFN_vkCmdCopyImage>(vkContext.getDeviceProcAddr(vkContext.device, "vkCmdCopyImage"));
+        gCopyCommandRecorder.realCmdCopyBufferToImage =
+            reinterpret_cast<PFN_vkCmdCopyBufferToImage>(vkContext.getDeviceProcAddr(vkContext.device, "vkCmdCopyBufferToImage"));
+
         VkDeviceContext deviceContext{};
         deviceContext.vkDevice              = vkContext.device;
         deviceContext.vkPhysicalDevice      = vkContext.physicalDevice;
         deviceContext.vkInstance            = vkContext.instance;
-        deviceContext.vkDeviceProcAddr      = vkContext.getDeviceProcAddr;
-        deviceContext.vkGetInstanceProcAddr = vkContext.getInstanceProcAddr;
+        deviceContext.vkDeviceProcAddr      = &InterceptGetDeviceProcAddr;
+        deviceContext.vkGetInstanceProcAddr = &InterceptGetInstanceProcAddr;
         return deviceContext;
     }
 
@@ -46,6 +239,40 @@ namespace
     }
 
 }  // namespace
+
+UNIT_TEST_CASE(backend_vk, packed_10bit_format_roundtrip)
+{
+    static_assert(static_cast<uint32_t>(FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM) == static_cast<uint32_t>(FFX_SURFACE_FORMAT_B10G10R10A2_UNORM));
+    struct FormatCase
+    {
+        const char*      name;
+        VkFormat         vkFormat;
+        uint32_t         apiFormat;
+        FfxSurfaceFormat surfaceFormat;
+    };
+    const FormatCase formats[] = {
+        {"R10G10B10A2_UNORM", VK_FORMAT_A2B10G10R10_UNORM_PACK32, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, FFX_SURFACE_FORMAT_R10G10B10A2_UNORM},
+        {"B10G10R10A2_UNORM", VK_FORMAT_A2R10G10B10_UNORM_PACK32, FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM, FFX_SURFACE_FORMAT_B10G10R10A2_UNORM},
+    };
+
+    std::string failures;
+    for (const auto& format : formats)
+    {
+        const auto check = [&](bool passed, const char* operation) {
+            if (!passed)
+                failures += std::string(format.name) + ": " + operation + "\n";
+        };
+        check(ffxApiGetSurfaceFormatVK(format.vkFormat) == format.apiFormat, "Vulkan to API format");
+        check(ffxGetSurfaceFormatVK(format.vkFormat) == format.surfaceFormat, "Vulkan to host format");
+        check(ffxGetVkFormatFromSurfaceFormat(format.surfaceFormat) == format.vkFormat, "host to Vulkan format");
+        check(ffxGetVKUAVFormatFromSurfaceFormat(format.surfaceFormat) == format.vkFormat, "host to Vulkan UAV format");
+        check(!ffxIsSurfaceFormatSRGB(format.surfaceFormat), "non-sRGB classification");
+        check(std::strcmp(ffxGetSurfaceFormatName(format.surfaceFormat), format.name) == 0, "format name");
+    }
+    if (!failures.empty())
+        UNIT_TEST_FAIL(failures);
+    return true;
+}
 
 UNIT_TEST_CASE(backend_vk, vk_wrapper_initialization)
 {
@@ -99,6 +326,87 @@ UNIT_TEST_CASE(backend_vk, create_and_destroy_backend_context)
     UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, effectContextId) == FFX_OK);
 
     unit_test::vk::DestroyVulkanContext(vkContext);
+    return true;
+}
+
+UNIT_TEST_CASE(backend_vk, find_memory_type_index_requires_all_requested_properties)
+{
+    unit_test::vk::VulkanContext vkContext{};
+    std::string                  errorMessage;
+    if (!unit_test::vk::InitializeVulkanContext(vkContext, &errorMessage))
+    {
+        UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
+    }
+
+    if (!InitVulkanWrapper(MakeDeviceContext(vkContext)))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_FAIL("Vulkan wrapper initialization unsupported on this Vulkan runtime.");
+    }
+
+    struct ScopedOverrideReset
+    {
+        ~ScopedOverrideReset()
+        {
+            gMemorySelectionOverride.active = false;
+        }
+    } resetGuard{};
+
+    constexpr VkMemoryPropertyFlags kDeviceLocal  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags kHostVisible  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr VkMemoryPropertyFlags kHostCoherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags kHostCached   = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
+    constexpr std::array<VkMemoryPropertyFlags, 5> kMemoryTypes = {
+        kHostVisible | kHostCached,
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kHostVisible | kHostCoherent | kHostCached,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+    };
+
+    gMemorySelectionOverride.realMemoryProperties             = vkContext.memoryProperties;
+    gMemorySelectionOverride.memoryProperties                 = {};
+    gMemorySelectionOverride.memoryProperties.memoryTypeCount = static_cast<uint32_t>(kMemoryTypes.size());
+    for (uint32_t index = 0; index < kMemoryTypes.size(); ++index)
+    {
+        gMemorySelectionOverride.memoryProperties.memoryTypes[index].propertyFlags = kMemoryTypes[index];
+    }
+    gMemorySelectionOverride.memoryTypeBits               = (1u << kMemoryTypes.size()) - 1u;
+    gMemorySelectionOverride.lastAllocatedMemoryTypeIndex = UINT32_MAX;
+    gMemorySelectionOverride.active                       = true;
+
+    FfxInterface         backendInterface{};
+    std::vector<uint8_t> scratch;
+    UNIT_TEST_CHECK(CreateBackendInterface(vkContext, backendInterface, scratch));
+
+    uint32_t           effectContextId = 0;
+    const FfxErrorCode createResult    = backendInterface.fpCreateBackendContext(&backendInterface, FFX_EFFECT_SHAREDAPIBACKEND, nullptr, &effectContextId);
+    gMemorySelectionOverride.active    = false;
+
+    if (createResult == FFX_OK)
+    {
+        UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, effectContextId) == FFX_OK);
+    }
+    UNIT_TEST_CHECK(createResult == FFX_OK);
+    UNIT_TEST_CHECK(gMemorySelectionOverride.lastAllocatedMemoryTypeIndex == 4);
+
+    // When the only D|V|C candidate (bit 4) is unavailable, D|V must return UINT32_MAX and fall back to V|C (index 2).
+    gMemorySelectionOverride.memoryTypeBits               = 0x0Fu;
+    gMemorySelectionOverride.lastAllocatedMemoryTypeIndex = UINT32_MAX;
+    gMemorySelectionOverride.active                       = true;
+
+    const FfxErrorCode fallbackResult = backendInterface.fpCreateBackendContext(&backendInterface, FFX_EFFECT_SHAREDAPIBACKEND, nullptr, &effectContextId);
+    gMemorySelectionOverride.active   = false;
+
+    if (fallbackResult == FFX_OK)
+    {
+        UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, effectContextId) == FFX_OK);
+    }
+    unit_test::vk::DestroyVulkanContext(vkContext);
+
+    UNIT_TEST_CHECK(fallbackResult == FFX_OK);
+    UNIT_TEST_CHECK(gMemorySelectionOverride.lastAllocatedMemoryTypeIndex == 2);
     return true;
 }
 
@@ -524,6 +832,317 @@ UNIT_TEST_CASE(backend_vk, sdk_resource_undefined_state_is_shared_across_effect_
     UNIT_TEST_CHECK(backendInterface.fpDestroyResource(&backendInterface, ownerResource, ownerEffectContextId) == FFX_OK);
     UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, ownerEffectContextId) == FFX_OK);
 
+    unit_test::vk::DestroyVulkanContext(vkContext);
+    return true;
+}
+
+UNIT_TEST_CASE(backend_vk, layer_property_enumeration_respects_capacity)
+{
+    uint32_t count;
+    UNIT_TEST_CHECK(EnumerateNGLayerProperties("VK_LAYER_ARM_NG", &count, nullptr) == VK_SUCCESS);
+    UNIT_TEST_CHECK(count == 1);
+
+    std::array<unsigned char, sizeof(VkLayerProperties)> original;
+    original.fill(0xa5);
+    VkLayerProperties properties;
+    std::memcpy(&properties, original.data(), original.size());
+    count = 0;
+    UNIT_TEST_CHECK(EnumerateNGLayerProperties("VK_LAYER_ARM_NG", &count, &properties) == VK_INCOMPLETE);
+    UNIT_TEST_CHECK(count == 0);
+    UNIT_TEST_CHECK(std::memcmp(&properties, original.data(), original.size()) == 0);
+
+    count = 1;
+    UNIT_TEST_CHECK(EnumerateNGLayerProperties("VK_LAYER_ARM_NG", &count, &properties) == VK_SUCCESS);
+    UNIT_TEST_CHECK(count == 1);
+    UNIT_TEST_CHECK(std::string(properties.layerName) == "VK_LAYER_ARM_NG");
+    return true;
+}
+
+UNIT_TEST_CASE(backend_vk, gpu_job_copy_image_mip_extents_layers_and_2d_3d)
+{
+    unit_test::vk::VulkanContext vkContext{};
+    std::string                  errorMessage;
+    if (!unit_test::vk::InitializeVulkanContext(vkContext, &errorMessage))
+    {
+        UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
+    }
+
+    if (!InitVulkanWrapper(MakeDeviceContext(vkContext)))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_FAIL("Vulkan wrapper initialization unsupported on this Vulkan runtime.");
+    }
+
+    FfxInterface         backendInterface{};
+    std::vector<uint8_t> scratch;
+    UNIT_TEST_CHECK(CreateBackendInterface(vkContext, backendInterface, scratch));
+
+    uint32_t effectContextId = 0;
+    UNIT_TEST_CHECK(backendInterface.fpCreateBackendContext(&backendInterface, FFX_EFFECT_SHAREDAPIBACKEND, nullptr, &effectContextId) == FFX_OK);
+
+    const auto createImageResource = [&](FfxResourceType      type,
+                                         FfxSurfaceFormat     format,
+                                         uint32_t             width,
+                                         uint32_t             height,
+                                         uint32_t             depth,
+                                         uint32_t             mipCount,
+                                         const char*          name,
+                                         FfxResourceInternal& outResource) {
+        FfxCreateResourceDescription desc{};
+        desc.heapType                     = FFX_HEAP_TYPE_DEFAULT;
+        desc.resourceDescription.type     = type;
+        desc.resourceDescription.format   = format;
+        desc.resourceDescription.width    = width;
+        desc.resourceDescription.height   = height;
+        desc.resourceDescription.depth    = depth;
+        desc.resourceDescription.mipCount = mipCount;
+        desc.resourceDescription.usage    = FFX_RESOURCE_USAGE_UAV;
+        desc.initialState                 = FFX_RESOURCE_STATE_GENERIC_UAV;
+        desc.name                         = name;
+        desc.initData.type                = FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED;
+        return backendInterface.fpCreateResource(&backendInterface, &desc, effectContextId, &outResource) == FFX_OK;
+    };
+
+    const auto runImageCopy = [&](FfxResourceInternal src, FfxResourceInternal dst, FfxCopyJobMode mode, FfxErrorCode expectedCode) {
+        gCopyCommandRecorder.Reset();
+        FfxGpuJobDescription copyJob{};
+        copyJob.jobType                    = FFX_GPU_JOB_COPY;
+        copyJob.copyJobDescriptor.src      = src;
+        copyJob.copyJobDescriptor.dst      = dst;
+        copyJob.copyJobDescriptor.copyMode = mode;
+        UNIT_TEST_CHECK(backendInterface.fpScheduleGpuJob(&backendInterface, &copyJob) == FFX_OK);
+
+        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+        UNIT_TEST_CHECK(unit_test::vk::BeginCommandBuffer(vkContext, commandBuffer, &errorMessage));
+        const FfxErrorCode result = backendInterface.fpExecuteGpuJobs(&backendInterface, ffxGetCommandListVK(commandBuffer), effectContextId);
+        UNIT_TEST_CHECK(result == expectedCode);
+        UNIT_TEST_CHECK(unit_test::vk::SubmitCommandBuffer(vkContext, commandBuffer, &errorMessage));
+        return true;
+    };
+
+    FfxResourceInternal img2DArraySrc{};
+    FfxResourceInternal img2DArrayDst{};
+    FfxResourceInternal img3DSrc{};
+    FfxResourceInternal img3DDst{};
+    FfxResourceInternal img2DSingle{};
+    FfxResourceInternal img3DSingle{};
+    FfxResourceInternal img2DArray4{};
+    FfxResourceInternal img3DDepth4{};
+    FfxResourceInternal img1D{};
+
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE2D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 7, 5, 3, 3, "copy_2d_array_src", img2DArraySrc));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE2D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 7, 5, 3, 3, "copy_2d_array_dst", img2DArrayDst));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE3D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 7, 5, 6, 3, "copy_3d_src", img3DSrc));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE3D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 5, 6, 4, 3, "copy_3d_dst", img3DDst));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE2D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 8, 6, 1, 1, "copy_2d_single", img2DSingle));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE3D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 8, 6, 1, 1, "copy_3d_single", img3DSingle));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE2D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 8, 6, 4, 2, "copy_2d_array4", img2DArray4));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE3D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 8, 6, 4, 2, "copy_3d_depth4", img3DDepth4));
+    UNIT_TEST_CHECK(createImageResource(FFX_RESOURCE_TYPE_TEXTURE1D, FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, "copy_1d", img1D));
+
+    ScopedCopyCommandRecorder recorderScope;
+
+    // Non-power-of-two multi-mip 2D array copy keeps layerCount constant and right-shifts width/height.
+    UNIT_TEST_CHECK(runImageCopy(img2DArraySrc, img2DArrayDst, FFX_GPU_COPY_SRC_EXTENT, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies.size() == 3);
+    const std::array<VkExtent3D, 3> expected2DMips{{{7, 5, 1}, {3, 2, 1}, {1, 1, 1}}};
+    for (uint32_t mip = 0; mip < expected2DMips.size(); ++mip)
+    {
+        const VkImageCopy& region = gCopyCommandRecorder.imageCopies[mip];
+        UNIT_TEST_CHECK(region.srcSubresource.mipLevel == mip && region.dstSubresource.mipLevel == mip);
+        UNIT_TEST_CHECK(region.srcSubresource.layerCount == 3 && region.dstSubresource.layerCount == 3);
+        UNIT_TEST_CHECK(region.extent.width == expected2DMips[mip].width && region.extent.height == expected2DMips[mip].height &&
+                        region.extent.depth == expected2DMips[mip].depth);
+    }
+
+    // Non-power-of-two multi-mip 3D copy right-shifts spatial depth and keeps layerCount == 1.
+    UNIT_TEST_CHECK(runImageCopy(img3DSrc, img3DDst, FFX_GPU_COPY_MIN_EXTENT, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies.size() == 3);
+    const std::array<VkExtent3D, 3> expected3DMips{{{5, 5, 4}, {2, 2, 2}, {1, 1, 1}}};
+    for (uint32_t mip = 0; mip < expected3DMips.size(); ++mip)
+    {
+        const VkImageCopy& region = gCopyCommandRecorder.imageCopies[mip];
+        UNIT_TEST_CHECK(region.srcSubresource.layerCount == 1 && region.dstSubresource.layerCount == 1);
+        UNIT_TEST_CHECK(region.extent.width == expected3DMips[mip].width && region.extent.height == expected3DMips[mip].height &&
+                        region.extent.depth == expected3DMips[mip].depth);
+    }
+
+    // 2D-to-3D single-slice copy is permitted with extent.depth matching the 2D layerCount.
+    UNIT_TEST_CHECK(runImageCopy(img2DSingle, img3DSingle, FFX_GPU_COPY_SRC_EXTENT, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies.size() == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[0].srcSubresource.layerCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[0].dstSubresource.layerCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[0].extent.width == 8 && gCopyCommandRecorder.imageCopies[0].extent.height == 6 &&
+                    gCopyCommandRecorder.imageCopies[0].extent.depth == 1);
+
+    // 2D-array-to-3D multi-mip MIN_EXTENT copy clamps slice count to 3D mip depth.
+    UNIT_TEST_CHECK(runImageCopy(img2DArray4, img3DDepth4, FFX_GPU_COPY_MIN_EXTENT, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies.size() == 2);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[0].srcSubresource.layerCount == 4 && gCopyCommandRecorder.imageCopies[0].dstSubresource.layerCount == 1 &&
+                    gCopyCommandRecorder.imageCopies[0].extent.depth == 4);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[1].srcSubresource.layerCount == 2 && gCopyCommandRecorder.imageCopies[1].dstSubresource.layerCount == 1 &&
+                    gCopyCommandRecorder.imageCopies[1].extent.depth == 2);
+
+    // 3D-to-2D single-slice DST_EXTENT copy selects 1 slice from a deeper 3D source.
+    UNIT_TEST_CHECK(runImageCopy(img3DDepth4, img2DSingle, FFX_GPU_COPY_DST_EXTENT, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies.size() == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.imageCopies[0].srcSubresource.layerCount == 1 && gCopyCommandRecorder.imageCopies[0].dstSubresource.layerCount == 1 &&
+                    gCopyCommandRecorder.imageCopies[0].extent.depth == 1);
+
+    // Negative: SRC_EXTENT out of bounds must fail before recording any vkCmdCopyImage.
+    UNIT_TEST_CHECK(runImageCopy(img3DSrc, img3DDst, FFX_GPU_COPY_SRC_EXTENT, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 0);
+
+    // Negative: 2D array (4 layers) -> 3D (mip 1 depth 2) with SRC_EXTENT overflows mip 1 depth.
+    UNIT_TEST_CHECK(runImageCopy(img2DArray4, img3DDepth4, FFX_GPU_COPY_SRC_EXTENT, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 0);
+
+    // Negative: incompatible 1D -> 2D image copy must be rejected without recording.
+    UNIT_TEST_CHECK(runImageCopy(img1D, img2DSingle, FFX_GPU_COPY_SRC_EXTENT, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyImageCallCount == 0);
+
+    for (FfxResourceInternal resource : {img1D, img3DDepth4, img2DArray4, img3DSingle, img2DSingle, img3DDst, img3DSrc, img2DArrayDst, img2DArraySrc})
+    {
+        UNIT_TEST_CHECK(backendInterface.fpDestroyResource(&backendInterface, resource, effectContextId) == FFX_OK);
+    }
+    UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, effectContextId) == FFX_OK);
+    unit_test::vk::DestroyVulkanContext(vkContext);
+    return true;
+}
+
+UNIT_TEST_CASE(backend_vk, gpu_job_copy_buffer_to_image_alignment_and_bounds)
+{
+    unit_test::vk::VulkanContext vkContext{};
+    std::string                  errorMessage;
+    if (!unit_test::vk::InitializeVulkanContext(vkContext, &errorMessage))
+    {
+        UNIT_TEST_FAIL(std::string("Vulkan unavailable: ") + errorMessage);
+    }
+
+    if (!InitVulkanWrapper(MakeDeviceContext(vkContext)))
+    {
+        unit_test::vk::DestroyVulkanContext(vkContext);
+        UNIT_TEST_FAIL("Vulkan wrapper initialization unsupported on this Vulkan runtime.");
+    }
+
+    FfxInterface         backendInterface{};
+    std::vector<uint8_t> scratch;
+    UNIT_TEST_CHECK(CreateBackendInterface(vkContext, backendInterface, scratch));
+
+    uint32_t effectContextId = 0;
+    UNIT_TEST_CHECK(backendInterface.fpCreateBackendContext(&backendInterface, FFX_EFFECT_SHAREDAPIBACKEND, nullptr, &effectContextId) == FFX_OK);
+
+    const auto createBufferResource = [&](uint32_t byteSize, const char* name, FfxResourceInternal& outResource) {
+        FfxCreateResourceDescription desc{};
+        desc.heapType                     = FFX_HEAP_TYPE_DEFAULT;
+        desc.resourceDescription.type     = FFX_RESOURCE_TYPE_BUFFER;
+        desc.resourceDescription.format   = FFX_SURFACE_FORMAT_UNKNOWN;
+        desc.resourceDescription.width    = byteSize;
+        desc.resourceDescription.height   = 1;
+        desc.resourceDescription.depth    = 1;
+        desc.resourceDescription.mipCount = 1;
+        desc.resourceDescription.usage    = FFX_RESOURCE_USAGE_UAV;
+        desc.initialState                 = FFX_RESOURCE_STATE_COPY_SRC;
+        desc.name                         = name;
+        desc.initData.type                = FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED;
+        return backendInterface.fpCreateResource(&backendInterface, &desc, effectContextId, &outResource) == FFX_OK;
+    };
+
+    const auto createImageResource = [&](FfxSurfaceFormat     format,
+                                         uint32_t             width,
+                                         uint32_t             height,
+                                         uint32_t             depth,
+                                         FfxResourceUsage     usage,
+                                         const char*          name,
+                                         FfxResourceInternal& outResource) {
+        FfxCreateResourceDescription desc{};
+        desc.heapType                     = FFX_HEAP_TYPE_DEFAULT;
+        desc.resourceDescription.type     = FFX_RESOURCE_TYPE_TEXTURE2D;
+        desc.resourceDescription.format   = format;
+        desc.resourceDescription.width    = width;
+        desc.resourceDescription.height   = height;
+        desc.resourceDescription.depth    = depth;
+        desc.resourceDescription.mipCount = 1;
+        desc.resourceDescription.usage    = usage;
+        desc.initialState                 = FFX_RESOURCE_STATE_COPY_DEST;
+        desc.name                         = name;
+        desc.initData.type                = FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED;
+        return backendInterface.fpCreateResource(&backendInterface, &desc, effectContextId, &outResource) == FFX_OK;
+    };
+
+    const auto runBufferToImageCopy = [&](FfxResourceInternal src, FfxResourceInternal dst, uint32_t srcOffset, FfxErrorCode expectedCode) {
+        gCopyCommandRecorder.Reset();
+        FfxGpuJobDescription copyJob{};
+        copyJob.jobType                     = FFX_GPU_JOB_COPY;
+        copyJob.copyJobDescriptor.src       = src;
+        copyJob.copyJobDescriptor.dst       = dst;
+        copyJob.copyJobDescriptor.srcOffset = srcOffset;
+        UNIT_TEST_CHECK(backendInterface.fpScheduleGpuJob(&backendInterface, &copyJob) == FFX_OK);
+
+        VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+        UNIT_TEST_CHECK(unit_test::vk::BeginCommandBuffer(vkContext, commandBuffer, &errorMessage));
+        const FfxErrorCode result = backendInterface.fpExecuteGpuJobs(&backendInterface, ffxGetCommandListVK(commandBuffer), effectContextId);
+        UNIT_TEST_CHECK(result == expectedCode);
+        UNIT_TEST_CHECK(unit_test::vk::SubmitCommandBuffer(vkContext, commandBuffer, &errorMessage));
+        return true;
+    };
+
+    FfxResourceInternal buf12{};
+    FfxResourceInternal buf13{};
+    FfxResourceInternal buf64{};
+    FfxResourceInternal imgR8{};
+    FfxResourceInternal imgRgba8Array{};
+    FfxResourceInternal imgDepth16{};
+
+    UNIT_TEST_CHECK(createBufferResource(12, "copy_buf_12", buf12));
+    UNIT_TEST_CHECK(createBufferResource(13, "copy_buf_13", buf13));
+    UNIT_TEST_CHECK(createBufferResource(64, "copy_buf_64", buf64));
+    UNIT_TEST_CHECK(createImageResource(FFX_SURFACE_FORMAT_R8_UNORM, 4, 3, 1, FFX_RESOURCE_USAGE_UAV, "copy_img_r8", imgR8));
+    UNIT_TEST_CHECK(createImageResource(FFX_SURFACE_FORMAT_R8G8B8A8_UNORM, 2, 2, 3, FFX_RESOURCE_USAGE_UAV, "copy_img_rgba8_array", imgRgba8Array));
+    UNIT_TEST_CHECK(createImageResource(FFX_SURFACE_FORMAT_R16_UNORM, 2, 2, 1, FFX_RESOURCE_USAGE_DEPTHTARGET, "copy_img_depth16", imgDepth16));
+
+    ScopedCopyCommandRecorder recorderScope;
+
+    // Positive: tightly packed R8_UNORM upload at srcOffset = 1 is valid on graphics/compute queues.
+    UNIT_TEST_CHECK(runBufferToImageCopy(buf13, imgR8, 1, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyBufferToImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies.size() == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].bufferOffset == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].imageSubresource.layerCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].imageExtent.width == 4 && gCopyCommandRecorder.bufferImageCopies[0].imageExtent.height == 3 &&
+                    gCopyCommandRecorder.bufferImageCopies[0].imageExtent.depth == 1);
+
+    // Positive: RGBA8 2D array upload at 4-byte aligned srcOffset copies all array layers with extent.depth == 1.
+    UNIT_TEST_CHECK(runBufferToImageCopy(buf64, imgRgba8Array, 4, FFX_OK));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyBufferToImageCallCount == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies.size() == 1);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].bufferOffset == 4);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].imageSubresource.layerCount == 3);
+    UNIT_TEST_CHECK(gCopyCommandRecorder.bufferImageCopies[0].imageExtent.width == 2 && gCopyCommandRecorder.bufferImageCopies[0].imageExtent.height == 2 &&
+                    gCopyCommandRecorder.bufferImageCopies[0].imageExtent.depth == 1);
+
+    // Negative: undersized buffer (srcOffset + 4*3 > 12) must fail before recording.
+    UNIT_TEST_CHECK(runBufferToImageCopy(buf12, imgR8, 1, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyBufferToImageCallCount == 0);
+
+    // Negative: unaligned srcOffset for 4-byte-per-pixel RGBA8 format must fail before recording.
+    UNIT_TEST_CHECK(runBufferToImageCopy(buf64, imgRgba8Array, 2, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyBufferToImageCallCount == 0);
+
+    // Negative: depth/stencil uploads require 4-byte offset alignment even for 2-byte D16_UNORM.
+    UNIT_TEST_CHECK(runBufferToImageCopy(buf64, imgDepth16, 2, FFX_ERROR_INVALID_ARGUMENT));
+    UNIT_TEST_CHECK(gCopyCommandRecorder.copyBufferToImageCallCount == 0);
+
+    for (FfxResourceInternal resource : {imgDepth16, imgRgba8Array, imgR8, buf64, buf13, buf12})
+    {
+        UNIT_TEST_CHECK(backendInterface.fpDestroyResource(&backendInterface, resource, effectContextId) == FFX_OK);
+    }
+    UNIT_TEST_CHECK(backendInterface.fpDestroyBackendContext(&backendInterface, effectContextId) == FFX_OK);
     unit_test::vk::DestroyVulkanContext(vkContext);
     return true;
 }
