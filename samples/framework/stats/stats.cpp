@@ -72,7 +72,10 @@ void Stats::request_stats(const std::set<StatIndex> &wanted_stats,
 	// so subsequent providers only see requests for stats that aren't already supported.
 	providers.emplace_back(std::make_unique<FrameTimeStatsProvider>(stats));
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
-	providers.emplace_back(std::make_unique<HWCPipeStatsProvider>(stats));
+	if (HWCPipeStatsProvider::has_supported_stats(stats))
+	{
+		providers.emplace_back(std::make_unique<HWCPipeStatsProvider>(stats));
+	}
 #endif
 	providers.emplace_back(std::make_unique<VulkanStatsProvider>(stats, sampling_config, render_context));
 

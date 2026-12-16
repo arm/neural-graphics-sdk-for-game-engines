@@ -8,6 +8,7 @@
 #include "file.h"
 #include "log.h"
 #include "format.h"
+#include "ffx_string_utils.h"
 
 #include <ffx_api/ffx_api_types.h>
 #include <ffx_surface_format_utils.h>
@@ -488,7 +489,7 @@ namespace arm::capture
         }
         for (uint32_t i = 0; i < channelCount_; ++i)
         {
-            std::strncpy(header.channels[i].name, names[i], sizeof(header.channels[i].name) - 1);
+            ffxCopyBoundedString(header.channels[i].name, names[i]);
             header.pixel_types[i]           = types[i];
             header.requested_pixel_types[i] = types[i];
         }

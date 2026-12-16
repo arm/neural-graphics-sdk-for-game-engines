@@ -26,6 +26,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -138,19 +139,49 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 	}
 
 	// Command-line configuration (see `--app-arg KEY=VALUE`)
-	//   NFRU_DATASET_DIR      : path; selects Dataset mode when present (else Realtime)
-	//   NFRU_DATASET_SEQUENCE : dataset sequence id (default "0000")
-	//   NFRU_SCALE_FACTOR     : float in [1.0, 3.0], Dataset mode only (default 2.0, or first dataset ratio)
-	//   NFRU_CONFIG_PATH      : optional config.json path override; defaults to <dataset_dir>/config.json
-	//   NFRU_SAVE_EXR         : 0 or 1, save output frames as EXR
-	//   NFRU_OUTPUT_DIR       : output root in Dataset mode; defaults to result under the dataset directory
-	//   NFRU_MANAGE_HISTORY   : 0 (sample supplies previous color/depth) or 1 (SDK owns previous resources)
-	//   NFRU_ORBIT_SPEED      : float in [0, 10] degrees/frame (realtime camera)
-	//   NFRU_USE_FRAGMENT     : selectable-stage path; 0 (compute) or 1 (fragment)
-	//   NFRU_ENABLE_MV_HINTS  : 0 or 1, use motion vector hints for optical flow
-	//   NFRU_DEBUG_VIEW       : 0 or 1, enable NFRU debug view
-	//   NFRU_DEBUG_CHECKING   : 0 or 1, enable verbose per-frame NFRU runtime logs
+	//   NFRU_DATASET_DIR         : path; selects Dataset mode when present (else Realtime)
+	//   NFRU_DATASET_SEQUENCE    : dataset sequence id (default "0000")
+	//   NFRU_SCALE_FACTOR        : float in [1.0, 3.0], Dataset mode only (default 2.0, or first dataset ratio)
+	//   NFRU_CONFIG_PATH         : optional config.json path override; defaults to <dataset_dir>/config.json
+	//   NFRU_SAVE_EXR            : 0 or 1, save output frames as EXR
+	//   NFRU_OUTPUT_DIR          : output root in Dataset mode; defaults to result under the dataset directory
+	//   NFRU_MANAGE_HISTORY      : 0 (sample supplies previous color/depth) or 1 (SDK owns previous resources)
+	//   NFRU_ORBIT_SPEED         : float in [0, 10] degrees/frame (realtime camera)
+	//   NFRU_USE_FRAGMENT        : selectable-stage path; 0 (compute) or 1 (fragment)
+	//   NFRU_ENABLE_MV_HINTS     : 0 or 1, use motion vector hints for optical flow
+	//   NFRU_DEBUG_VIEW          : 0 or 1, enable NFRU debug view
+	//   NFRU_DEBUG_CHECKING      : 0 or 1, enable verbose per-frame NFRU runtime logs
+	//   NFRU_HDR                 : 0 or 1, Linear/PQ HDR dataset replay (requires NFRU_USE_FRAGMENT=1)
+	//   NFRU_HDR_FORMAT          : RGBA16F (default), B10G10R10A2 or R10G10B10A2 when NFRU_HDR=1
+	//   NFRU_HDR_ENCODING        : LINEAR (default) or PQ
+	//   NFRU_REFERENCE_WHITE_NITS: positive finite reference white for PQ (default 203)
+	//   NFRU_HDR_DISPLAY_TONEMAP : 0 or 1, apply exposure + Reinhard tonemap on swapchain presentation in HDR mode (default 1)
+	//   NFRU_EXPOSURE            : positive finite float, overrides dataset exposure multiplier
+	//   NFRU_EXPOSURE_ALT        : positive finite float, alternating exposure on odd replay steps for inter-frame exposure testing
 	vkb::AppArgumentReader args{options.app_arguments};
+
+	auto parse_optional_positive_float = [&](const char *key, std::optional<float> &out) -> bool {
+		if (!args.has(key))
+			return true;
+		const std::string raw = args.get_string(key);
+		try
+		{
+			size_t pos   = 0;
+			float  value = std::stof(raw, &pos);
+			if (pos == raw.size() && std::isfinite(value) && value > 0.0f && std::isfinite(1.0f / value))
+			{
+				out = value;
+				return true;
+			}
+		}
+		catch (const std::exception &exception)
+		{
+			LOGE("Invalid {}: '{}' ({})", key, raw, exception.what());
+			return false;
+		}
+		LOGE("Invalid {}: '{}' (must be a positive finite float)", key, raw);
+		return false;
+	};
 
 	const std::string dataset_dir_arg = args.get_string("NFRU_DATASET_DIR");
 	mode                              = dataset_dir_arg.empty() ? Mode::Realtime : Mode::Dataset;
@@ -162,6 +193,76 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 	enable_mv_hints          = args.get_bool("NFRU_ENABLE_MV_HINTS", enable_mv_hints);
 	nfru_debug_view          = args.get_bool("NFRU_DEBUG_VIEW", nfru_debug_view);
 	nfru_debug_checking      = args.get_bool("NFRU_DEBUG_CHECKING", nfru_debug_checking);
+	nfru_hdr                 = args.get_bool("NFRU_HDR", false);
+	hdr_display_tonemap      = args.get_bool("NFRU_HDR_DISPLAY_TONEMAP", true);
+	std::optional<float> exposure_override;
+	std::optional<float> alternate_exposure;
+	if (!parse_optional_positive_float("NFRU_EXPOSURE", exposure_override) ||
+	    !parse_optional_positive_float("NFRU_EXPOSURE_ALT", alternate_exposure))
+	{
+		return false;
+	}
+	if (mode != Mode::Dataset && (exposure_override.has_value() || alternate_exposure.has_value()))
+	{
+		LOGW("NFRU_EXPOSURE / NFRU_EXPOSURE_ALT are only used in Dataset mode and will be ignored.");
+	}
+	if (nfru_hdr && (mode != Mode::Dataset || !use_fragment_path))
+	{
+		LOGE("NFRU_HDR requires dataset replay and NFRU_USE_FRAGMENT=1");
+		return false;
+	}
+	if (!nfru_hdr && (args.has("NFRU_HDR_FORMAT") || args.has("NFRU_HDR_ENCODING") || args.has("NFRU_REFERENCE_WHITE_NITS")))
+	{
+		LOGE("NFRU_HDR_FORMAT, NFRU_HDR_ENCODING and NFRU_REFERENCE_WHITE_NITS require NFRU_HDR=1");
+		return false;
+	}
+	if (nfru_hdr)
+	{
+		std::string requested_format = args.get_string("NFRU_HDR_FORMAT", "RGBA16F");
+		std::transform(requested_format.begin(), requested_format.end(), requested_format.begin(),
+		               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+		if (requested_format == "RGBA16F")
+		{
+			hdr_format_name  = "RGBA16F";
+			color_format     = VK_FORMAT_R16G16B16A16_SFLOAT;
+			ffx_color_format = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+		}
+		else
+		{
+			if (requested_format == "B10G10R10A2" || requested_format == "R10G10B10A2")
+			{
+				hdr_format_name = requested_format;
+				color_format = requested_format == "B10G10R10A2" ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+				ffx_color_format = requested_format == "B10G10R10A2" ? FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM : FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
+			}
+			else
+			{
+				LOGE("Invalid NFRU_HDR_FORMAT: '{}' (expected RGBA16F, B10G10R10A2 or R10G10B10A2)", requested_format);
+				return false;
+			}
+		}
+		const std::string encoding = args.get_string("NFRU_HDR_ENCODING", "LINEAR");
+		if (encoding != "LINEAR" && encoding != "PQ")
+		{
+			LOGE("Invalid NFRU_HDR_ENCODING: '{}' (expected LINEAR or PQ)", encoding);
+			return false;
+		}
+		hdr_pq = encoding == "PQ";
+		std::optional<float> requested_white;
+		if (!parse_optional_positive_float("NFRU_REFERENCE_WHITE_NITS", requested_white))
+			return false;
+		reference_white_nits = requested_white.value_or(203.0f);
+		if (hdr_pq && 10000.0 / reference_white_nits > 65504.0)
+		{
+			LOGE("NFRU_REFERENCE_WHITE_NITS cannot represent 10000 nits in linear history");
+			return false;
+		}
+	}
+	else
+	{
+		color_format     = VK_FORMAT_R8G8B8A8_UNORM;
+		ffx_color_format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+	}
 
 #if defined(__ANDROID__)
 	if (mode == Mode::Realtime)
@@ -181,7 +282,7 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 	                                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                                                           FFX_API_RESOURCE_STATE_PIXEL_READ,
 	                                                           FFX_API_RESOURCE_STATE_RENDER_TARGET} :
-	                                          FragOrCompConfig{VK_IMAGE_USAGE_STORAGE_BIT,
+                                              FragOrCompConfig{VK_IMAGE_USAGE_STORAGE_BIT,
 	                                                           FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE |
 	                                                               (enable_mv_hints ? FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE : 0u),
 	                                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -210,7 +311,12 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 		                          dataset_dir, dataset_sequence,
 		                          static_cast<uint32_t>(swapchain_count),
 		                          config_path,
-		                          args.has("NFRU_SCALE_FACTOR") ? std::optional<float>(scale_factor) : std::nullopt))
+		                          args.has("NFRU_SCALE_FACTOR") ? std::optional<float>(scale_factor) : std::nullopt,
+		                          nfru_hdr,
+		                          exposure_override,
+		                          alternate_exposure,
+		                          color_format,
+		                          hdr_pq ? reference_white_nits : 0.0f))
 		{
 			return false;
 		}
@@ -229,6 +335,19 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 			return false;
 
 		create_nfru_output(dataset_display_size);
+		if (nfru_hdr)
+		{
+			if (frame_inputs.front().color.image->get_format() != color_format ||
+			    nfru_output.image->get_format() != color_format ||
+			    dataset_loader->get_color_format() != color_format ||
+			    dataset_loader->uses_tonemap())
+			{
+				LOGE("NFRU HDR replay did not create the required {} HDR color path", hdr_format_name);
+				return false;
+			}
+			LOGI("NFRU HDR replay: input={} output={} encoding={} loader_tonemap=false display_tonemap={} reference_white_nits={}",
+			     hdr_format_name, hdr_format_name, hdr_pq ? "PQ_ST2084" : "LINEAR", hdr_display_tonemap ? "true" : "false", reference_white_nits);
+		}
 
 		std::filesystem::path output_root = output_dir.empty() ? std::filesystem::path(dataset_dir) / "result" : std::filesystem::path(output_dir);
 		if (!output_dir.empty() && output_root.is_relative())
@@ -326,7 +445,7 @@ bool NFRUSample::prepare(const vkb::ApplicationOptions &options)
 		display_pipeline = std::make_unique<vkb::PostProcessingPipeline>(
 		    get_render_context(), std::move(postprocessing_vertex_shader));
 		display_pipeline->add_pass().add_subpass(
-		    vkb::ShaderSource("display.frag.spv"));
+		    vkb::ShaderSource(nfru_hdr ? "display_hdr.frag.spv" : "display.frag.spv"));
 	}
 
 	get_stats().request_stats({vkb::StatIndex::frame_times});
@@ -377,7 +496,7 @@ void NFRUSample::create_frame_inputs(VkExtent2D color_extent, VkExtent2D depth_m
 		inputs.depth.view = std::make_unique<vkb::core::ImageView>(*inputs.depth.image, VK_IMAGE_VIEW_TYPE_2D);
 
 		inputs.color.image = std::make_unique<vkb::core::Image>(
-		    get_device(), color_3d, VK_FORMAT_R8G8B8A8_UNORM,
+		    get_device(), color_3d, color_format,
 		    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 		        VK_IMAGE_USAGE_SAMPLED_BIT |
 		        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -425,7 +544,7 @@ void NFRUSample::create_nfru_output(VkExtent2D extent)
 		usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
 	nfru_output.image = std::make_unique<vkb::core::Image>(
-	    get_device(), ext3d, VK_FORMAT_R8G8B8A8_UNORM, usage, VMA_MEMORY_USAGE_GPU_ONLY);
+	    get_device(), ext3d, color_format, usage, VMA_MEMORY_USAGE_GPU_ONLY);
 	nfru_output.image->set_debug_name("NFRU Output");
 	nfru_output.view = std::make_unique<vkb::core::ImageView>(*nfru_output.image, VK_IMAGE_VIEW_TYPE_2D);
 }
@@ -464,10 +583,10 @@ const vkb::core::ImageView *NFRUSample::draw_realtime(vkb::core::CommandBufferC 
 {
 	const size_t current_index  = nfru_frame_index % resource_count;
 	const size_t previous_index = (current_index + resource_count - 1) % resource_count;
-	auto        &current        = frame_inputs[current_index];
-	auto        &previous       = frame_inputs[previous_index];
+	auto &       current        = frame_inputs[current_index];
+	auto &       previous       = frame_inputs[previous_index];
 
-	FrameInputs                &render_inputs  = frame_is_generated ? current : *reference_frame_inputs;
+	FrameInputs &               render_inputs  = frame_is_generated ? current : *reference_frame_inputs;
 	const vkb::core::ImageView *rendered_color = render_frame_inputs(command_buffer, render_inputs);
 	const vkb::core::ImageView *display_source = rendered_color;
 
@@ -501,6 +620,7 @@ const vkb::core::ImageView *NFRUSample::draw_realtime(vkb::core::CommandBufferC 
 	{
 		ReadbackSlot &slot = readback_slots[swapchain_frame_index];
 		slot.need_save     = true;
+		slot.decode_pq     = hdr_pq && !nfru_debug_view;
 		if (frame_is_generated)
 		{
 			copy_to_readback(command_buffer, *nfru_output.view, *slot.buffer);
@@ -528,15 +648,15 @@ const vkb::core::ImageView *NFRUSample::draw_dataset(vkb::core::CommandBufferC &
 	NFRUFrameParams frame_params{};
 	const size_t    current_index  = nfru_frame_index % resource_count;
 	const size_t    previous_index = (current_index + resource_count - 1) % resource_count;
-	auto           &current        = frame_inputs[current_index];
-	auto           &previous       = frame_inputs[previous_index];
+	auto &          current        = frame_inputs[current_index];
+	auto &          previous       = frame_inputs[previous_index];
 	if (!dataset_loader->load_frame(static_cast<int>(scene_frame_index), swapchain_frame_index, frame_params))
 	{
 		LOGE("Failed to load dataset frame {}", scene_frame_index);
 		close();
 		return nullptr;
 	}
-	frame_should_save = frame_should_save && !frame_params.reset;
+	frame_should_save = frame_should_save && (nfru_hdr || !frame_params.reset);
 
 	// Transition dataset inputs from UNDEFINED or SHADER_READ_ONLY_OPTIMAL to
 	// TRANSFER_DST_OPTIMAL before uploading the frame.
@@ -563,13 +683,16 @@ const vkb::core::ImageView *NFRUSample::draw_dataset(vkb::core::CommandBufferC &
 		close();
 		return nullptr;
 	}
+	display_exposure = frame_params.exposure;
 
-	// Save the interpolated output. Frame 0 is the reset frame (skipped).
+	// HDR validation also reads back reset-copy output; startup frame zero remains skipped.
 	if (frame_should_save)
 	{
 		ReadbackSlot &slot = readback_slots[swapchain_frame_index];
 		copy_to_readback(command_buffer, *nfru_output.view, *slot.buffer);
-		slot.need_save    = true;
+		slot.need_save = true;
+		// Reset frames copy regular PQ color; generated debug views contain raw UNORM values.
+		slot.decode_pq    = hdr_pq && (!nfru_debug_view || frame_params.reset);
 		slot.frame_number = dataset_loader->interpolated_source_frame(static_cast<int>(scene_frame_index));
 		slot.output_dir   = interp_output_dir;
 	}
@@ -579,12 +702,12 @@ const vkb::core::ImageView *NFRUSample::draw_dataset(vkb::core::CommandBufferC &
 }
 
 void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
-                      vkb::RenderTarget         &swapchain_render_target)
+                      vkb::RenderTarget &        swapchain_render_target)
 {
-	uint32_t swapchain_frame_index = get_render_context().get_active_frame_index();
-	auto    &swapchain_views       = swapchain_render_target.get_views();
-	auto     swapchain_extent      = swapchain_render_target.get_extent();
-	const bool has_swapchain       = get_render_context().has_swapchain();
+	uint32_t   swapchain_frame_index = get_render_context().get_active_frame_index();
+	auto &     swapchain_views       = swapchain_render_target.get_views();
+	auto       swapchain_extent      = swapchain_render_target.get_extent();
+	const bool has_swapchain         = get_render_context().has_swapchain();
 
 	// The frame fence guarantees the pending GPU-to-buffer copy is complete.
 	{
@@ -607,9 +730,9 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 			barrier.src_access_mask = 0;
 			barrier.dst_access_mask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 			barrier.src_stage_mask  = current_layout == VK_IMAGE_LAYOUT_UNDEFINED ?
-			                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
-			                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-			barrier.dst_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT :
+                                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			barrier.dst_stage_mask  = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 			command_buffer.image_memory_barrier(swapchain_views[0], barrier);
 			swapchain_render_target.set_layout(0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		}
@@ -617,8 +740,8 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 
 	// Produce this frame's display source from realtime rendering or dataset replay.
 	const vkb::core::ImageView *display_source = mode == Mode::Realtime ?
-	                                                 draw_realtime(command_buffer, swapchain_frame_index) :
-	                                                 draw_dataset(command_buffer, swapchain_frame_index);
+                                                     draw_realtime(command_buffer, swapchain_frame_index) :
+                                                     draw_dataset(command_buffer, swapchain_frame_index);
 	if (!display_source)
 		return;
 
@@ -639,6 +762,23 @@ void NFRUSample::draw(vkb::core::CommandBufferC &command_buffer,
 		auto &postprocessing_subpass = postprocessing_pass.get_subpass(0);
 
 		postprocessing_subpass.bind_sampled_image("color_sampler", vkb::core::SampledImage(*display_source));
+		if (nfru_hdr)
+		{
+			struct DisplayHdrPushConstants
+			{
+				float    exposure;
+				uint32_t apply_tonemap;
+				float    reference_white_nits;
+				uint32_t pq_enabled;
+			};
+			static_assert(sizeof(DisplayHdrPushConstants) == 16);
+			const DisplayHdrPushConstants params{
+			    display_exposure,
+			    (hdr_display_tonemap && !nfru_debug_view) ? 1u : 0u,
+			    reference_white_nits,
+			    (hdr_pq && hdr_display_tonemap && !nfru_debug_view) ? 1u : 0u};
+			postprocessing_subpass.set_push_constants(params);
+		}
 
 		display_pipeline->draw(command_buffer, swapchain_render_target);
 	}
@@ -732,7 +872,7 @@ void NFRUSample::create_nfru_context(VkExtent2D display_size, VkExtent2D render_
 	ffx::CreateContextDescFrameGeneration context_description{};
 	context_description.displaySize      = {display_size.width, display_size.height};
 	context_description.renderSize       = {render_size.width, render_size.height};
-	context_description.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+	context_description.backBufferFormat = ffx_color_format;
 	context_description.fpMessage        = nfru_message_callback;
 
 	context_description.flags = (depth_inverted ? FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED : 0u) |
@@ -744,6 +884,8 @@ void NFRUSample::create_nfru_context(VkExtent2D display_size, VkExtent2D render_
 	}
 
 	context_description.flags |= frag_or_comp_config.context_flags;
+	if (nfru_hdr)
+		context_description.flags |= FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE;
 	if (enable_mv_hints)
 		context_description.flags |= FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS;
 	if (mode == Mode::Dataset && dataset_loader && dataset_loader->uses_motion_vectors_jitter_cancellation())
@@ -759,7 +901,11 @@ void NFRUSample::create_nfru_context(VkExtent2D display_size, VkExtent2D render_
 
 	std::memcpy(context_description.initialViewProjection, initial_view_projection_values, sizeof(context_description.initialViewProjection));
 
-	auto result = ffx::CreateContext(nfru_context, nullptr, context_description, backend_description);
+	ffx::CreateContextDescFrameGenerationHdr hdr_description{};
+	hdr_description.colorEncoding = hdr_pq ? FFX_API_FG_COLOR_ENCODING_PQ_ST2084 : FFX_API_FG_COLOR_ENCODING_LINEAR;
+	hdr_description.referenceWhiteNits = reference_white_nits;
+	auto result                   = nfru_hdr ? ffx::CreateContext(nfru_context, nullptr, context_description, hdr_description, backend_description) :
+                                               ffx::CreateContext(nfru_context, nullptr, context_description, backend_description);
 	if (result != ffx::ReturnCode::Ok)
 	{
 		LOGE("ffx::CreateContext(FG) failed: {}", static_cast<uint32_t>(result));
@@ -867,7 +1013,7 @@ bool NFRUSample::dispatch_nfru(vkb::core::CommandBufferC &command_buffer, FrameI
 		prepare_description.frameID                       = nfru_frame_index;
 		prepare_description.jitterOffset                  = {frame_params.jitter_x, frame_params.jitter_y};
 		prepare_description.motionVectorScale             = {frame_params.motion_vector_scale_x,
-		                                                     frame_params.motion_vector_scale_y};
+                                                 frame_params.motion_vector_scale_y};
 		prepare_description.mvSimilarityRelativeThreshold = 0.002f;
 		prepare_description.frameTimeDelta                = frame_params.frame_time_delta_ms;
 		prepare_description.cameraNear                    = frame_params.camera_near;
@@ -875,9 +1021,9 @@ bool NFRUSample::dispatch_nfru(vkb::core::CommandBufferC &command_buffer, FrameI
 		prepare_description.cameraFovAngleVertical        = frame_params.camera_fov_angle_vertical;
 		prepare_description.viewSpaceToMetersFactor       = frame_params.view_space_to_meters_factor;
 		prepare_description.depth                         = wrap_resource(*current.depth.image,
-		                                                                  frag_or_comp_config.input_read_state);
+                                                  frag_or_comp_config.input_read_state);
 		prepare_description.motionVectors                 = wrap_resource(*current.motion_vectors.image,
-		                                                                  frag_or_comp_config.input_read_state);
+                                                          frag_or_comp_config.input_read_state);
 		if (!nfru_manage_history)
 		{
 			prepare_description.colorTm1 = wrap_resource(*previous.color.image, frag_or_comp_config.input_read_state);
@@ -885,7 +1031,10 @@ bool NFRUSample::dispatch_nfru(vkb::core::CommandBufferC &command_buffer, FrameI
 		}
 		std::memcpy(prepare_description.viewProjection, frame_params.view_projection, sizeof(prepare_description.viewProjection));
 
-		auto result = ffx::Dispatch(nfru_context, prepare_description);
+		ffx::DispatchDescFrameGenerationPrepareHdr hdr_description{};
+		hdr_description.exposure = frame_params.exposure;
+		auto result              = nfru_hdr ? ffx::Dispatch(nfru_context, prepare_description, hdr_description) :
+                                              ffx::Dispatch(nfru_context, prepare_description);
 		if (result != ffx::ReturnCode::Ok)
 		{
 			LOGE("NFRU Prepare failed (fid={}): {}", nfru_frame_index, static_cast<uint32_t>(result));
@@ -902,9 +1051,9 @@ bool NFRUSample::dispatch_nfru(vkb::core::CommandBufferC &command_buffer, FrameI
 		ffx::DispatchDescFrameGeneration dispatch_description{};
 		dispatch_description.commandList        = reinterpret_cast<void *>(command_buffer.get_handle());
 		dispatch_description.presentColor       = wrap_resource(*current.color.image,
-		                                                        frag_or_comp_config.input_read_state);
+                                                          frag_or_comp_config.input_read_state);
 		dispatch_description.outputs[0]         = wrap_resource(*nfru_output.image,
-		                                                        frag_or_comp_config.output_write_state);
+                                                        frag_or_comp_config.output_write_state);
 		dispatch_description.numGeneratedFrames = 1;
 		dispatch_description.reset              = reset;
 		dispatch_description.frameID            = nfru_frame_index;
@@ -936,6 +1085,11 @@ void NFRUSample::draw_gui()
 	    [this]() {
 		    ImGui::Text("Mode: %s", mode == Mode::Realtime ? "Realtime" : "Dataset");
 		    ImGui::Text("Selectable stages: %s", use_fragment_path ? "Fragment" : "Compute");
+		    if (nfru_hdr)
+		    {
+			    ImGui::Text("Color path: HDR (%s %s)", hdr_pq ? "PQ_ST2084" : "LINEAR", hdr_format_name.c_str());
+			    ImGui::Text("Exposure: %.4f", display_exposure);
+		    }
 		    ImGui::Separator();
 
 		    if (mode == Mode::Dataset)
@@ -969,6 +1123,11 @@ void NFRUSample::draw_gui()
 		    ImGui::Checkbox("NFRU Debug Logging", &nfru_debug_checking);
 		    if (nfru_debug_checking != debug_checking_prev)
 			    configure_nfru();
+
+		    if (nfru_hdr)
+		    {
+			    ImGui::Checkbox("HDR Display Tonemap", &hdr_display_tonemap);
+		    }
 
 		    if (save_exr_enabled)
 		    {
@@ -1246,7 +1405,7 @@ void NFRUSample::initialize_external_history(vkb::core::CommandBufferC &command_
 void NFRUSample::create_readback_buffers(VkExtent2D extent, size_t count)
 {
 	size_t     buffer_size  = 0;
-	const bool valid_format = vkb::sample::exr::vk_format_buffer_size(extent, VK_FORMAT_R8G8B8A8_UNORM, buffer_size);
+	[[maybe_unused]] const bool valid_format = vkb::sample::exr::vk_format_buffer_size(extent, color_format, buffer_size);
 	assert(valid_format);
 
 	readback_slots.resize(count);
@@ -1260,11 +1419,11 @@ void NFRUSample::create_readback_buffers(VkExtent2D extent, size_t count)
 	LOGI("Created {} NFRU EXR readback buffers ({} bytes each)", count, buffer_size);
 }
 
-void NFRUSample::copy_to_readback(vkb::core::CommandBufferC  &command_buffer,
+void NFRUSample::copy_to_readback(vkb::core::CommandBufferC & command_buffer,
                                   const vkb::core::ImageView &source_view,
-                                  vkb::core::BufferC         &destination)
+                                  vkb::core::BufferC &        destination)
 {
-	const auto       &source_image = source_view.get_image();
+	const auto &      source_image = source_view.get_image();
 	VkBufferImageCopy region{};
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;
@@ -1301,8 +1460,9 @@ bool NFRUSample::save_completed_readback(ReadbackSlot &slot, VkExtent2D extent)
 	snprintf(filename, sizeof(filename), "%04llu.exr", static_cast<unsigned long long>(slot.frame_number));
 	slot.buffer->invalidate();
 	return vkb::sample::exr::save_vk_format_to_exr((slot.output_dir + "/" + filename).c_str(),
-	                                               VK_FORMAT_R8G8B8A8_UNORM, slot.buffer->get_data(),
-	                                               static_cast<size_t>(slot.buffer->get_size()), extent);
+	                                               color_format, slot.buffer->get_data(),
+	                                               static_cast<size_t>(slot.buffer->get_size()), extent,
+	                                               slot.decode_pq ? reference_white_nits : 0.0f);
 }
 
 std::unique_ptr<vkb::VulkanSampleC> create_nfru()

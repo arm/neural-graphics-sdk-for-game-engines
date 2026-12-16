@@ -57,7 +57,10 @@ void downsample_all_input(int32_t2 output_pixel)
     float2 selected_uv;
     SelectNearestDepthCoord(output_pixel, output_size, selected_depth, selected_uv);
 
-    StorePreprocessColourP1(output_pixel, SampleOfColourP1(selected_uv));
+    if (HdrEnabled())
+        StorePreprocessColourP1(output_pixel, FFX_MIN16_F3(SampleCurrentBackbufferLinear(selected_uv)));
+    else
+        StorePreprocessColourP1(output_pixel, SampleOfColourP1(selected_uv));
     StoreDepthTm1Next(output_pixel, selected_depth);
     StoreReducedMotionP1(output_pixel, LoadInputMotionTp1Raw(FfxInt32x2(floor(selected_uv * FfxFloat32x2(textureSize(r_motion_tp1, 0))))));
 }

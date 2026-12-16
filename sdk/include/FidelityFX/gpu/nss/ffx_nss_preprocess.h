@@ -231,8 +231,7 @@ int32_t2 ReflectIndex(int32_t2 coord, int32_t2 size)
 int32_t2 ProcessCoordToInputCoord(int32_t2 process_coord)
 {
 #if NSS_PREPROCESS_HALF_RES_INPUT
-    float2 scaled = (float2(process_coord) + float2(0.5)) * InvScale();
-    return clamp(int32_t2(floor(scaled)), int32_t2(0), InputDims() - int32_t2(1));
+    return clamp(process_coord * int32_t(2) + int32_t2(1), int32_t2(0), InputDims() - int32_t2(1));
 #else
     return clamp(process_coord, int32_t2(0), InputDims() - int32_t2(1));
 #endif
@@ -258,12 +257,16 @@ float2 MotionToPaddedUvDelta(float2 motion)
 // Motion load (preprocess): apply MotionVectorScale() to raw texel
 // ---------------------------------------------------------------------------
 #if defined(NSS_BIND_SRV_INPUT_MOTION_VECTORS)
-float2 LoadMotion(int32_t2 pixel)
+float2 LoadMotionResolved(int32_t2 pixel)
 {
-    pixel    = clamp(pixel, int32_t2(0), InputDims() - int32_t2(1));
     float2 v = CancelMotionVectorJitter(texelFetch(_MotionTex, pixel, 0).xy * MotionVectorScale());
     v *= float(dot(v, v) > kMotionThresholdSq);
     return v;
+}
+
+float2 LoadMotion(int32_t2 pixel)
+{
+    return LoadMotionResolved(clamp(pixel, int32_t2(0), InputDims() - int32_t2(1)));
 }
 #endif
 
@@ -287,56 +290,61 @@ float3 GetViewSpacePosition(int32_t2 viewport_pos, int32_t2 viewport_size, float
 // Depth dilation: 4×4 neighborhood search
 // Keep update order identical to the nss reference shader.
 // ---------------------------------------------------------------------------
+void SelectPreprocessNearestNibble(bool valid, int32_t candidate_nibble, float candidate_depth, inout int32_t nearest_nibble, inout float nearest_depth)
+{
+    bool take      = valid && (NSS_NEAREST_STEP(nearest_depth, candidate_depth) > 0.0);
+    nearest_nibble = take ? candidate_nibble : nearest_nibble;
+    nearest_depth  = take ? candidate_depth : nearest_depth;
+}
+
+int32_t2 DecodeNearestDepthCoordNibble(int32_t nibble)
+{
+    return int32_t2((nibble & 3) - 1, (nibble >> 2) - 1);
+}
+
+int32_t FindNearestDepthNibble_4x4_FromQuads(int32_t2 px, int32_t2 size, float4 q00, float4 q10, float4 q01, float4 q11, out float nearest_depth)
+{
+    bool vx_m1 = px.x > 0;
+    bool vx_p1 = px.x + 1 < size.x;
+    bool vx_p2 = px.x + 2 < size.x;
+    bool vy_m1 = px.y > 0;
+    bool vy_p1 = px.y + 1 < size.y;
+    bool vy_p2 = px.y + 2 < size.y;
+
+    // Keep the first selection as mix: the Mali compiler otherwise clobbers the
+    // initial depth register across the remaining conditional selections.
+    bool    take_4         = vx_m1 && (NSS_NEAREST_STEP(q00.w, q00.z) > 0.0);
+    int32_t nearest_nibble = take_4 ? 4 : 5;
+    float   best_depth     = mix(q00.w, q00.z, float(take_4));
+
+    SelectPreprocessNearestNibble(vy_m1, 1, q00.y, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_m1 && vy_m1, 0, q00.x, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p1, 6, q10.z, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p1 && vy_m1, 2, q10.x, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p2 && vy_m1, 3, q10.y, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p2, 7, q10.w, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vy_p1, 9, q01.y, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_m1 && vy_p1, 8, q01.x, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vy_p2, 13, q01.w, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_m1 && vy_p2, 12, q01.z, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p1 && vy_p1, 10, q11.x, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p2 && vy_p1, 11, q11.y, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p1 && vy_p2, 14, q11.z, nearest_nibble, best_depth);
+    SelectPreprocessNearestNibble(vx_p2 && vy_p2, 15, q11.w, nearest_nibble, best_depth);
+
+    nearest_depth = best_depth;
+    return nearest_nibble;
+}
+
 void FindNearestDepth_4x4_FromPixel(int32_t2 px, int32_t2 size, out float nearest_depth, out int32_t2 nearest_offset)
 {
-    float  nearest_depth_local = 0.0;
-    float2 nearest_offset_f    = float2(0.0);
-
-#define NSS_UPDATE_NEAREST_STEP_PRE(OFF_X, OFF_Y, DEPTH)                              \
-    {                                                                                 \
-        int32_t2 _offset_i  = int32_t2((OFF_X), (OFF_Y));                             \
-        int32_t2 _pos_i     = px + _offset_i;                                         \
-        float    _on_screen = float(IsOnScreen(_pos_i, size));                        \
-        float    _d         = (DEPTH);                                                \
-        float    _take      = _on_screen * NSS_NEAREST_STEP(nearest_depth_local, _d); \
-        nearest_depth_local = mix(nearest_depth_local, _d, _take);                    \
-        nearest_offset_f    = mix(nearest_offset_f, float2(_offset_i), _take);        \
-    }
-
-    float2 inv_size = InvInputDims();
-
-    // q00 covers offsets: (-1,-1), (0,-1), (-1,0), (0,0)
-    float4 q00          = GatherDepthQuadTLBR(px + int32_t2(-1, -1), inv_size);
-    nearest_depth_local = q00.w;                 // (0,0)
-    NSS_UPDATE_NEAREST_STEP_PRE(-1, +0, q00.z);  // (-1,  0)
-    NSS_UPDATE_NEAREST_STEP_PRE(+0, -1, q00.y);  // ( 0, -1)
-    NSS_UPDATE_NEAREST_STEP_PRE(-1, -1, q00.x);  // (-1, -1)
-
-    // q10 covers offsets: (1,-1), (2,-1), (1,0), (2,0)
-    float4 q10 = GatherDepthQuadTLBR(px + int32_t2(+1, -1), inv_size);
-    NSS_UPDATE_NEAREST_STEP_PRE(+1, +0, q10.z);  // ( 1,  0)
-    NSS_UPDATE_NEAREST_STEP_PRE(+1, -1, q10.x);  // ( 1, -1)
-    NSS_UPDATE_NEAREST_STEP_PRE(+2, -1, q10.y);  // ( 2, -1)
-    NSS_UPDATE_NEAREST_STEP_PRE(+2, +0, q10.w);  // ( 2,  0)
-
-    // q01 covers offsets: (-1,1), (0,1), (-1,2), (0,2)
-    float4 q01 = GatherDepthQuadTLBR(px + int32_t2(-1, +1), inv_size);
-    NSS_UPDATE_NEAREST_STEP_PRE(+0, +1, q01.y);  // ( 0,  1)
-    NSS_UPDATE_NEAREST_STEP_PRE(-1, +1, q01.x);  // (-1,  1)
-    NSS_UPDATE_NEAREST_STEP_PRE(+0, +2, q01.w);  // ( 0,  2)
-    NSS_UPDATE_NEAREST_STEP_PRE(-1, +2, q01.z);  // (-1,  2)
-
-    // q11 covers offsets: (1,1), (2,1), (1,2), (2,2)
-    float4 q11 = GatherDepthQuadTLBR(px + int32_t2(+1, +1), inv_size);
-    NSS_UPDATE_NEAREST_STEP_PRE(+1, +1, q11.x);  // ( 1,  1)
-    NSS_UPDATE_NEAREST_STEP_PRE(+2, +1, q11.y);  // ( 2,  1)
-    NSS_UPDATE_NEAREST_STEP_PRE(+1, +2, q11.z);  // ( 1,  2)
-    NSS_UPDATE_NEAREST_STEP_PRE(+2, +2, q11.w);  // ( 2,  2)
-
-#undef NSS_UPDATE_NEAREST_STEP_PRE
-
-    nearest_depth  = nearest_depth_local;
-    nearest_offset = int32_t2(nearest_offset_f);
+    float2  inv_size = InvInputDims();
+    float4  q00      = GatherDepthQuadTLBR(px + int32_t2(-1, -1), inv_size);
+    float4  q10      = GatherDepthQuadTLBR(px + int32_t2(+1, -1), inv_size);
+    float4  q01      = GatherDepthQuadTLBR(px + int32_t2(-1, +1), inv_size);
+    float4  q11      = GatherDepthQuadTLBR(px + int32_t2(+1, +1), inv_size);
+    int32_t nibble   = FindNearestDepthNibble_4x4_FromQuads(px, size, q00, q10, q01, q11, nearest_depth);
+    nearest_offset   = DecodeNearestDepthCoordNibble(nibble);
 }
 
 void FindNearestDepth_4x4(float2 uv, out float nearest_depth, out int32_t2 nearest_offset)
@@ -743,23 +751,6 @@ float EncodeNearestDepthCoordUNorm(int32_t2 nearest_offset)
     return float(code) / 255.0;
 }
 
-// Encode a single [-1,2]² offset into a 4-bit nibble (for packed-quad mode).
-int32_t EncodeNearestDepthCoordNibble(int32_t2 offset)
-{
-    int32_t2 clamped = clamp(offset, int32_t2(-1), int32_t2(2));
-    return ((clamped.y + 1) << 2) | (clamped.x + 1);
-}
-
-// Pack four [-1,2]² offsets into RG8 (2 nibbles per byte).
-float4 EncodeNearestOffsetQuadUNormRG8(int32_t2 offset_00, int32_t2 offset_10, int32_t2 offset_01, int32_t2 offset_11)
-{
-    // Low-quality packed quad path stores four {-1..2}^2 offsets in RG8:
-    // R = lane00 | lane10<<4, G = lane01 | lane11<<4.
-    int32_t byte_r = EncodeNearestDepthCoordNibble(offset_00) | (EncodeNearestDepthCoordNibble(offset_10) << 4);
-    int32_t byte_g = EncodeNearestDepthCoordNibble(offset_01) | (EncodeNearestDepthCoordNibble(offset_11) << 4);
-    return float4(float(byte_r), float(byte_g), 0.0, 255.0) / 255.0;
-}
-
 // ---------------------------------------------------------------------------
 // using the SDK's existing UAV bindings.
 // ---------------------------------------------------------------------------
@@ -863,53 +854,6 @@ void WriteNearestOffsetOut(int32_t2 coord, float4 encoded)
 #endif
 
 // ---------------------------------------------------------------------------
-// Mid/low 2x2 history reprojection
-// A half-res preprocess pixel represents a 2x2 input footprint, so a single
-// depth-dilated motion/history sample is too brittle. Build one lane record per
-// input pixel in the 2x2 footprint, reproject each independently, and average
-// the four warped history colours for a more representative low/mid history.
-// High quality stays on the single full-res history reprojection path.
-// ---------------------------------------------------------------------------
-#if NSS_PREPROCESS
-struct PreProcessLaneData
-{
-    int32_t2 input_coord;
-    int32_t2 nearest_offset;
-    float    depth_dilated;
-    float2   motion;
-    float2   uv;
-    float2   reproj_uv;
-};
-
-PreProcessLaneData BuildPreProcessLaneData(int32_t2 input_coord)
-{
-    PreProcessLaneData lane;
-    lane.input_coord = clamp(input_coord, int32_t2(0), InputDims() - int32_t2(1));
-    lane.uv          = (float2(lane.input_coord) + float2(0.5)) * InvInputDims();
-
-    lane.depth_dilated  = 0.0;
-    lane.nearest_offset = int32_t2(0);
-    FindNearestDepth_4x4_FromPixel(lane.input_coord, InputDims(), lane.depth_dilated, lane.nearest_offset);
-
-    int32_t2 nearest_input_coord = clamp(lane.input_coord + lane.nearest_offset, int32_t2(0), InputDims() - int32_t2(1));
-    lane.motion                  = LoadMotion(nearest_input_coord);
-    // Motion is backward direction in pixel space to match the expected upscaling convention.
-    lane.reproj_uv = lane.uv + (lane.motion * InvInputDims());
-    return lane;
-}
-
-half3 AverageWarpedHistory2x2(PreProcessLaneData lane_00, PreProcessLaneData lane_10, PreProcessLaneData lane_01, PreProcessLaneData lane_11)
-{
-    return (WarpHistory(lane_00.reproj_uv) + WarpHistory(lane_10.reproj_uv) + WarpHistory(lane_01.reproj_uv) + WarpHistory(lane_11.reproj_uv)) * 0.25HF;
-}
-
-int32_t2 HalfResProcessCoordToBaseInputCoord(int32_t2 process_coord)
-{
-    return clamp(process_coord * int32_t2(2), int32_t2(0), InputDims() - int32_t2(1));
-}
-#endif
-
-// ---------------------------------------------------------------------------
 // Main preprocess entry point (v6 algorithm)
 // ---------------------------------------------------------------------------
 #if NSS_PREPROCESS
@@ -917,47 +861,99 @@ void Preprocess(int32_t2 tensor_input_pixel)
 {
     int32_t2 padded_coord = tensor_input_pixel;
     //-------------------------------------------------------------------------
-    // 1) Dispatch/padding guard
+    // 1) Dispatch/padding guard (fragment viewport already matches PaddedDims())
     //-------------------------------------------------------------------------
+#if defined(NSS_BIND_UAV_LUMA_DERIV) || defined(NSS_BIND_UAV_NEAREST_DEPTH_COORD)
     if (any(greaterThanEqual(padded_coord, PaddedDims())))
     {
         return;
     }
+#endif
 
     int32_t2 process_dims  = GetProcessDims();
     int32_t2 process_coord = ReflectIndex(padded_coord, process_dims);
-    int32_t2 ref_coord     = ProcessCoordToInputCoord(process_coord);
-    float2   uv            = (float2(ref_coord) + float2(0.5)) * InvInputDims();
     float2   uv_pad        = (float2(padded_coord) + float2(0.5)) * InvPaddedDims();
-
-    half3 lr_warped_history_h;
+    half     history_valid = NotHistoryReset();
 
     //-------------------------------------------------------------------------
     // 2) Half-resolution lane history and packed-offset output
     //-------------------------------------------------------------------------
 #if NSS_PREPROCESS_HALF_RES_INPUT
-    {
-        int32_t2 history_base_input_coord = HalfResProcessCoordToBaseInputCoord(process_coord);
-        int32_t2 history_lane_input_00    = history_base_input_coord;
-        int32_t2 history_lane_input_10    = min(history_base_input_coord + int32_t2(1, 0), InputDims() - int32_t2(1));
-        int32_t2 history_lane_input_01    = min(history_base_input_coord + int32_t2(0, 1), InputDims() - int32_t2(1));
-        int32_t2 history_lane_input_11    = min(history_base_input_coord + int32_t2(1, 1), InputDims() - int32_t2(1));
+    int32_t2 input_size       = InputDims();
+    int32_t2 max_input_coord  = input_size - int32_t2(1);
+    float2   inv_input_dims   = InvInputDims();
+    int32_t2 base_input_coord = clamp(process_coord * int32_t2(2), int32_t2(0), max_input_coord);
+    int32_t2 lane_input_00    = base_input_coord;
+    int32_t2 lane_input_10    = min(base_input_coord + int32_t2(1, 0), max_input_coord);
+    int32_t2 lane_input_01    = min(base_input_coord + int32_t2(0, 1), max_input_coord);
+    int32_t2 lane_input_11    = min(base_input_coord + int32_t2(1, 1), max_input_coord);
 
-        PreProcessLaneData history_lane_00 = BuildPreProcessLaneData(history_lane_input_00);
-        PreProcessLaneData history_lane_10 = BuildPreProcessLaneData(history_lane_input_10);
-        PreProcessLaneData history_lane_01 = BuildPreProcessLaneData(history_lane_input_01);
-        PreProcessLaneData history_lane_11 = BuildPreProcessLaneData(history_lane_input_11);
-#if NSS_PACKED_NEAREST_OFFSET_QUAD
-        if (!any(greaterThanEqual(padded_coord, process_dims)))
-        {
-            float4 encoded_quad = EncodeNearestOffsetQuadUNormRG8(
-                history_lane_00.nearest_offset, history_lane_10.nearest_offset, history_lane_01.nearest_offset, history_lane_11.nearest_offset);
-            WriteNearestOffsetOut(padded_coord, encoded_quad);
-        }
-#endif  // NSS_PACKED_NEAREST_OFFSET_QUAD
-        lr_warped_history_h = AverageWarpedHistory2x2(history_lane_00, history_lane_10, history_lane_01, history_lane_11);
+    // Nine gathers cover all four overlapping 4x4 depth neighborhoods.
+    float4  g00 = GatherDepthQuadTLBR(base_input_coord + int32_t2(-1, -1), inv_input_dims);
+    float4  g10 = GatherDepthQuadTLBR(base_input_coord + int32_t2(+1, -1), inv_input_dims);
+    float4  g01 = GatherDepthQuadTLBR(base_input_coord + int32_t2(-1, +1), inv_input_dims);
+    float4  g11 = GatherDepthQuadTLBR(base_input_coord + int32_t2(+1, +1), inv_input_dims);
+    float   lane_depth_unused;
+    int32_t nibble_00 = FindNearestDepthNibble_4x4_FromQuads(lane_input_00, input_size, g00, g10, g01, g11, lane_depth_unused);
+
+    float4  g20       = GatherDepthQuadTLBR(base_input_coord + int32_t2(+2, -1), inv_input_dims);
+    float4  g21       = GatherDepthQuadTLBR(base_input_coord + int32_t2(+2, +1), inv_input_dims);
+    float4  q00_10    = float4(g00.y, g10.x, g00.w, g10.z);
+    float4  q01_10    = float4(g01.y, g11.x, g01.w, g11.z);
+    int32_t nibble_10 = FindNearestDepthNibble_4x4_FromQuads(lane_input_10, input_size, q00_10, g20, q01_10, g21, lane_depth_unused);
+
+    float4  g02       = GatherDepthQuadTLBR(base_input_coord + int32_t2(-1, +2), inv_input_dims);
+    float4  g12       = GatherDepthQuadTLBR(base_input_coord + int32_t2(+1, +2), inv_input_dims);
+    float4  q00_01    = float4(g00.z, g00.w, g01.x, g01.y);
+    float4  q10_01    = float4(g10.z, g10.w, g11.x, g11.y);
+    int32_t nibble_01 = FindNearestDepthNibble_4x4_FromQuads(lane_input_01, input_size, q00_01, q10_01, g02, g12, lane_depth_unused);
+
+    float4  g22       = GatherDepthQuadTLBR(base_input_coord + int32_t2(+2, +2), inv_input_dims);
+    float4  q00_11    = float4(g00.w, g10.z, g01.y, g11.x);
+    float4  q10_11    = float4(g20.z, g20.w, g21.x, g21.y);
+    float4  q01_11    = float4(g02.y, g12.x, g02.w, g12.z);
+    int32_t nibble_11 = FindNearestDepthNibble_4x4_FromQuads(lane_input_11, input_size, q00_11, q10_11, q01_11, g22, lane_depth_unused);
+
+    int32_t packed_quad_nibbles = nibble_00 | (nibble_10 << 4) | (nibble_01 << 8) | (nibble_11 << 12);
+    float2  motion_00           = LoadMotionResolved(lane_input_00 + DecodeNearestDepthCoordNibble(nibble_00));
+    float2  motion_10           = LoadMotionResolved(lane_input_10 + DecodeNearestDepthCoordNibble(nibble_10));
+    float2  motion_01           = LoadMotionResolved(lane_input_01 + DecodeNearestDepthCoordNibble(nibble_01));
+    float2  motion_11           = LoadMotionResolved(lane_input_11 + DecodeNearestDepthCoordNibble(nibble_11));
+    float2  uv_00               = (float2(lane_input_00) + float2(0.5)) * inv_input_dims;
+    float2  uv_10               = (float2(lane_input_10) + float2(0.5)) * inv_input_dims;
+    float2  uv_01               = (float2(lane_input_01) + float2(0.5)) * inv_input_dims;
+    float2  uv_11               = (float2(lane_input_11) + float2(0.5)) * inv_input_dims;
+    float2  reproj_uv_00        = uv_00 + motion_00 * inv_input_dims;
+    float2  reproj_uv_10        = uv_10 + motion_10 * inv_input_dims;
+    float2  reproj_uv_01        = uv_01 + motion_01 * inv_input_dims;
+    float2  reproj_uv_11        = uv_11 + motion_11 * inv_input_dims;
+
+    int32_t2 ref_coord = ProcessCoordToInputCoord(process_coord);
+    bool     ref_x1    = ref_coord.x != lane_input_00.x;
+    bool     ref_y1    = ref_coord.y != lane_input_00.y;
+    float2   uv        = ref_y1 ? (ref_x1 ? uv_11 : uv_01) : (ref_x1 ? uv_10 : uv_00);
+    float2   motion    = ref_y1 ? (ref_x1 ? motion_11 : motion_01) : (ref_x1 ? motion_10 : motion_00);
+    float2   reproj_uv = ref_y1 ? (ref_x1 ? reproj_uv_11 : reproj_uv_01) : (ref_x1 ? reproj_uv_10 : reproj_uv_00);
+    if (any(notEqual(input_size & int32_t2(1), int32_t2(0))) && any(greaterThan(ref_coord, lane_input_11)))
+    {
+        // FP32 rounding can select the unmatched final input pixel at large odd sizes.
+        float    reference_depth_unused;
+        int32_t2 reference_offset;
+        FindNearestDepth_4x4_FromPixel(ref_coord, input_size, reference_depth_unused, reference_offset);
+        uv        = (float2(ref_coord) + float2(0.5)) * inv_input_dims;
+        motion    = LoadMotion(ref_coord + reference_offset);
+        reproj_uv = uv + motion * inv_input_dims;
     }
-#endif  // NSS_PREPROCESS_HALF_RES_INPUT
+    float2 unjitter_uv         = uv - JitterOffset().xy * inv_input_dims;
+    float2 reproj_pad_uv       = uv_pad + MotionToPaddedUvDelta(motion);
+    float2 disocclusion_uv     = (float2(process_coord) + float2(0.5)) * InvOutputDims();
+    half   disocclusion_mask   = half(textureLod(_DisocclusionMaskLQTex, disocclusion_uv, 0.0).r) * history_valid;
+    half3  unjittered_colour_h = LoadColourUnjittered(unjitter_uv);
+    half3  lr_warped_history_h =
+        ((WarpHistory(reproj_uv_00) + WarpHistory(reproj_uv_10) + WarpHistory(reproj_uv_01) + WarpHistory(reproj_uv_11)) * 0.25HF) * half3(history_valid);
+#else
+    int32_t2 ref_coord         = ProcessCoordToInputCoord(process_coord);
+    float2   uv                = (float2(ref_coord) + float2(0.5)) * InvInputDims();
 
     //-------------------------------------------------------------------------
     // 3) Depth dilation and nearest-coordinate selection
@@ -970,7 +966,7 @@ void Preprocess(int32_t2 tensor_input_pixel)
     // 4) Motion sampling and reprojection setup
     //-------------------------------------------------------------------------
     int32_t2 nearest_input_coord = clamp(ref_coord + nearest_offset, int32_t2(0), InputDims() - int32_t2(1));
-    float2   motion              = LoadMotion(nearest_input_coord);
+    float2   motion              = LoadMotionResolved(nearest_input_coord);
 
     // Motion is backward direction in pixel space to match the expected upscaling convention.
     float2   reproj_uv      = uv + (motion * InvInputDims());
@@ -982,23 +978,14 @@ void Preprocess(int32_t2 tensor_input_pixel)
     //-------------------------------------------------------------------------
     // 5) Disocclusion
     //-------------------------------------------------------------------------
-    half history_valid = NotHistoryReset();
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    float2 disocclusion_uv   = (float2(process_coord) + float2(0.5)) * InvOutputDims();
-    half   disocclusion_mask = half(textureLod(_DisocclusionMaskLQTex, disocclusion_uv, 0.0).r);
-#else
-    half  disocclusion_mask    = half(ComputeDepthClipInt(reproj_270p_uv, depth_dilated, RenderSize(), DeviceToViewDepth()));
-#endif
-    disocclusion_mask *= history_valid;
+    half disocclusion_mask = half(ComputeDepthClipInt(reproj_270p_uv, depth_dilated, RenderSize(), DeviceToViewDepth())) * history_valid;
 
     //-------------------------------------------------------------------------
     // 6) Feature preparation for network input tensor
     //-------------------------------------------------------------------------
-    half3 unjittered_colour_h = LoadColourUnjittered(unjitter_uv);
-#if !NSS_PREPROCESS_HALF_RES_INPUT
-    lr_warped_history_h = WarpHistory(reproj_uv);
+    half3  unjittered_colour_h    = LoadColourUnjittered(unjitter_uv);
+    half3  lr_warped_history_h    = WarpHistory(reproj_uv) * half3(history_valid);
 #endif  // NSS_PREPROCESS_HALF_RES_INPUT
-    lr_warped_history_h *= half3(history_valid);
     half4 deriv_tm1   = LoadDerivativeTm1(reproj_pad_uv) * half4(history_valid);
     half  instability = 0.HF;
 #if NSS_YCOCG_LUMA_DERIVATIVE
@@ -1010,7 +997,7 @@ void Preprocess(int32_t2 tensor_input_pixel)
 #endif  // NSS_PREPROCESS_HALF_RES_INPUT
     half4 luma = CalculateLumaDerivative(ref_coord, derivative_uv, derivative_inv_dims, deriv_tm1, disocclusion_mask, instability);
 #else
-    half4 luma                 = CalculateLumaDerivative(unjittered_colour_h, deriv_tm1, disocclusion_mask, instability);
+    half4  luma                   = CalculateLumaDerivative(unjittered_colour_h, deriv_tm1, disocclusion_mask, instability);
 #endif  // NSS_YCOCG_LUMA_DERIVATIVE
     instability *= history_valid;
     half4 feedback_h      = WarpFeedback(reproj_pad_uv, disocclusion_mask) * half4(history_valid);
@@ -1024,6 +1011,13 @@ void Preprocess(int32_t2 tensor_input_pixel)
     //-------------------------------------------------------------------------
     // 8) Write per-frame auxiliary outputs for non-padded region only
     //-------------------------------------------------------------------------
+#if NSS_PACKED_NEAREST_OFFSET_QUAD
+    float4 encoded_nearest_offset = float4(float(packed_quad_nibbles & 0xFF), float((packed_quad_nibbles >> 8) & 0xFF), 0.0, 255.0) / 255.0;
+#else
+    float4 encoded_nearest_offset = float4(EncodeNearestDepthCoordUNorm(nearest_offset), 0.0, 0.0, 1.0);
+#endif
+
+#if defined(NSS_BIND_UAV_LUMA_DERIV) || defined(NSS_BIND_UAV_NEAREST_DEPTH_COORD)
     if (any(greaterThanEqual(padded_coord, process_dims)))
     {
         WriteLumaDerivativeOut(padded_coord, EmptyDerivativeStateForStorage());
@@ -1032,8 +1026,11 @@ void Preprocess(int32_t2 tensor_input_pixel)
 
     WriteLumaDerivativeOut(padded_coord, luma);
 
-#if !NSS_PACKED_NEAREST_OFFSET_QUAD
-    WriteNearestOffsetOut(padded_coord, float4(EncodeNearestDepthCoordUNorm(nearest_offset), 0.0, 0.0, 1.0));
+    WriteNearestOffsetOut(padded_coord, encoded_nearest_offset);
+#else
+    bool   is_padded              = any(greaterThanEqual(padded_coord, process_dims));
+    WriteLumaDerivativeOut(padded_coord, is_padded ? EmptyDerivativeStateForStorage() : luma);
+    WriteNearestOffsetOut(padded_coord, is_padded ? float4(0.0, 0.0, 0.0, 1.0) : encoded_nearest_offset);
 #endif
 }
 #endif

@@ -55,7 +55,7 @@ public:
 
     static void LogVersions(ffxApiMessage callback) noexcept;
     static void LogResolutionValidationError(ffxApiMessage callback, FfxNfruResolutionValidationError error) noexcept;
-    static void LogUnsupportedBackBufferFormat(ffxApiMessage callback) noexcept;
+    static void LogUnsupportedBackBufferFormat(ffxApiMessage callback, bool hdrEnabled = false) noexcept;
 
     ffxReturnCode_t LogContextCreationError(const char*           source,
                                             const char*           stage,
@@ -78,6 +78,9 @@ public:
     ffxReturnCode_t LogOpticalFlowError(uint64_t frameId, FfxNfruOfStage stage, FfxErrorCode errorCode, bool verbose) noexcept;
     ffxReturnCode_t LogFrameInterpolationError(uint64_t frameId, FfxNfruFiStage stage, FfxErrorCode errorCode, bool verbose) noexcept;
     void            LogDebugViewIgnored(uint64_t frameId) noexcept;
+    void            LogHdrExposureDefault(uint64_t frameId, bool missing) noexcept;
+    void            LogHdrExposure(uint64_t frameId, float exposure) const noexcept;
+    ffxReturnCode_t LogHdrDescriptorMisuse(const char* phase) const noexcept;
 
     void LogContextCreated(const ffxApiCreateContextDescFrameGeneration& desc,
                            const NfruLogContextInfo&                     info,
@@ -112,4 +115,5 @@ private:
     ffxApiMessage  callback_;
     ErrorSignature lastError_;
     bool           debugViewWarningLogged_;
+    bool           hdrExposureWarningLogged_;
 };

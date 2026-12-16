@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+SPDX-License-Identifier: MIT
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="350" viewBox="0 0 780 350" role="img" aria-labelledby="title description">
+  <title id="title">NFRU presentation integration through the NG Vulkan Layer</title>
+  <desc id="description">The application either supplies an application-owned NFRU image through the SDK Layer API using ffxConfigure or obtains an SDK output image using ffxQuery and writes NFRU output directly to it. Optional UI is supplied using ffxConfigure. The application presents the rendered frame through the NG Vulkan Layer; the SDK FI swapchain provides UI composition, frame pacing, and presentation.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 9 5 L 0 9 Z" fill="#333e48"/>
+    </marker>
+  </defs>
+  <rect width="780" height="350" fill="#ffffff"/>
+  <g font-family="Lato, Arial, sans-serif" fill="#333e48">
+    <g stroke="#7d868c" stroke-width="1.3">
+      <rect x="20" y="10" width="580" height="94" fill="#ffffff"/>
+      <rect x="40" y="52" width="172" height="34" fill="#e5eceb"/>
+      <rect x="224" y="52" width="172" height="34" fill="#e5eceb"/>
+      <rect x="408" y="52" width="172" height="34" fill="#e5eceb"/>
+      <rect x="20" y="166" width="580" height="48" fill="#e5eceb"/>
+      <rect x="20" y="252" width="580" height="88" fill="#ffffff"/>
+      <rect x="40" y="294" width="172" height="30" fill="#e5eceb"/>
+      <rect x="224" y="294" width="172" height="30" fill="#e5eceb"/>
+      <rect x="408" y="294" width="172" height="30" fill="#e5eceb"/>
+    </g>
+    <g font-size="16" text-anchor="middle">
+      <text x="310" y="35">Application</text>
+      <text x="310" y="196">NG Vulkan Layer</text>
+      <text x="310" y="278">SDK FI Swapchain</text>
+    </g>
+    <g font-size="13" text-anchor="middle">
+      <text x="126" y="74">NFRU output</text>
+      <text x="310" y="74">UI image (optional)</text>
+      <text x="494" y="74">Rendered frame</text>
+      <text x="126" y="314">UI composition (optional)</text>
+      <text x="310" y="314">Frame pacing</text>
+      <text x="494" y="314">Presentation</text>
+    </g>
+    <g fill="none" stroke="#333e48" stroke-width="1.3" marker-end="url(#arrow)">
+      <path d="M 222 104 V 164"/>
+      <path d="M 494 104 V 164"/>
+      <path d="M 310 214 V 250"/>
+      <path d="M 600 190 H 634 V 70 H 602" stroke-dasharray="5,4"/>
+    </g>
+    <g font-size="12" text-anchor="middle">
+      <text x="143" y="139">ffxConfigure</text>
+      <text x="406" y="139">vkQueuePresentKHR</text>
+    </g>
+    <g font-size="12">
+      <text x="646" y="112">ffxQuery</text>
+      <text x="646" y="132">Direct output</text>
+      <text x="646" y="152">(SDK output image)</text>
+    </g>
+  </g>
+</svg>

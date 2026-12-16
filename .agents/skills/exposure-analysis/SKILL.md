@@ -53,8 +53,8 @@ Workspace rules:
   side-by-side Karis-tonemapped preview and 64-bin luminance histogram charts.
 - **Gotcha — scene skew vs. wrong `Exposure`**: a genuinely dark cave or bright
   sky naturally skews luminance; treat elevated dark/bright fractions as
-  diagnostic leads and test candidate `--exposure` values with
-  [dataset-replay](../dataset-replay/SKILL.md).
+  diagnostic leads and test candidate `Exposure` values (via `--batch-config`
+  or `config.json`) with [dataset-replay](../dataset-replay/SKILL.md).
 - **Gotcha — NFRU**: NFRU has no SDK `exposure` API input or internal HDR
   tonemapping pass (`NOT_APPLICABLE`); metadata `Exposure` positivity for sample
   replay loading is checked by [dataset-spec-check](../dataset-spec-check/SKILL.md).

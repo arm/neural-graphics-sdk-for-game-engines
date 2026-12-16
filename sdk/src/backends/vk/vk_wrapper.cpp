@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#pragma once
-
 #include <FidelityFX/host/backends/vk/vk_wrapper.h>
 
 /// @brief Helper class for loading Vulkan function pointers
@@ -251,4 +249,36 @@ const VkFunctionTable& VulkanWrapper()
     const auto& vktb = GetVulkanFunctionTable();
     FFX_ASSERT(vktb.initialized && "Vulkan function table not initialized!");
     return vktb;
+}
+
+static VkFunctionTable& GetFiVulkanFunctionTable()
+{
+    static VkFunctionTable table;
+    return table;
+}
+
+bool InitFiVulkanWrapper(const VkDeviceContext& deviceContext)
+{
+    auto& table = GetFiVulkanFunctionTable();
+    if (table.initialized)
+        return true;
+    if (!LoadVulkanFunctions(deviceContext, table))
+    {
+        table = VkFunctionTable{};
+        return false;
+    }
+    return true;
+}
+
+void ResetFiVulkanWrapper()
+{
+    GetFiVulkanFunctionTable() = VkFunctionTable{};
+}
+
+const VkFunctionTable& FiVulkanWrapper()
+{
+    const auto& table = GetFiVulkanFunctionTable();
+    // Layer-driven FI uses downstream dispatch. Standalone SDK swapchains keep
+    // the application's backend dispatch when no Layer initialized this table.
+    return table.initialized ? table : VulkanWrapper();
 }

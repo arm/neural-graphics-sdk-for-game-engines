@@ -88,4 +88,13 @@ namespace ffx
     {
     };
 
+    template <>
+    struct struct_type<ffxApiQueryDescNssPrerequisites> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES>
+    {
+    };
+
+    struct QueryDescNssPrerequisites : public InitHelper<ffxApiQueryDescNssPrerequisites>
+    {
+    };
+
 }  // namespace ffx

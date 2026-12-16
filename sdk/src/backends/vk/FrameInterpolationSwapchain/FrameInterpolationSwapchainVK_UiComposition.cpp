@@ -61,52 +61,57 @@ VkDescriptorSet       s_uiCompositionDescriptorSets[c_uiCompositionRingBufferSiz
 VkImageView           s_uiCompositionImageViews[c_uiCompositionTotalViewCount];
 VkFramebuffer         s_uiCompositionFramebuffers[c_uiCompositionRingBufferSize];
 
-void releaseUiBlitGpuResources(const VkAllocationCallbacks* pAllocator)
+void releaseUiBlitGpuResources(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
+    if (device == VK_NULL_HANDLE || device != s_uiCompositionDevice)
+        return;
+
+    for (uint32_t i = 0; i < FFX_COUNTOF(s_uiCompositionFramebuffers); ++i)
+    {
+        FiVulkanWrapper().vkDestroyFramebuffer(device, s_uiCompositionFramebuffers[i], pAllocator);
+        s_uiCompositionFramebuffers[i] = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < FFX_COUNTOF(s_uiCompositionImageViews); ++i)
+    {
+        FiVulkanWrapper().vkDestroyImageView(device, s_uiCompositionImageViews[i], pAllocator);
+        s_uiCompositionImageViews[i] = VK_NULL_HANDLE;
+    }
     for (uint32_t i = 0; i < FFX_COUNTOF(s_uiCompositionDescriptorSets); ++i)
     {
-        VulkanWrapper().vkFreeDescriptorSets(s_uiCompositionDevice, s_uiCompositionDescriptorPool, 1, &s_uiCompositionDescriptorSets[i]);
         s_uiCompositionDescriptorSets[i] = VK_NULL_HANDLE;
     }
 
-    VulkanWrapper().vkDestroyDescriptorPool(s_uiCompositionDevice, s_uiCompositionDescriptorPool, pAllocator);
+    FiVulkanWrapper().vkDestroyDescriptorPool(s_uiCompositionDevice, s_uiCompositionDescriptorPool, pAllocator);
     s_uiCompositionDescriptorPool = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyPipeline(s_uiCompositionDevice, s_uiCompositionPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(s_uiCompositionDevice, s_uiCompositionPipeline, pAllocator);
     s_uiCompositionPipeline = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipeline(s_uiCompositionDevice, s_uiCompositionPremulPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(s_uiCompositionDevice, s_uiCompositionPremulPipeline, pAllocator);
     s_uiCompositionPremulPipeline = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyPipelineLayout(s_uiCompositionDevice, s_uiCompositionPipelineLayout, pAllocator);
+    FiVulkanWrapper().vkDestroyPipelineLayout(s_uiCompositionDevice, s_uiCompositionPipelineLayout, pAllocator);
     s_uiCompositionPipelineLayout = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyDescriptorSetLayout(s_uiCompositionDevice, s_uiCompositionDescriptorSetLayout, pAllocator);
+    FiVulkanWrapper().vkDestroyDescriptorSetLayout(s_uiCompositionDevice, s_uiCompositionDescriptorSetLayout, pAllocator);
     s_uiCompositionDescriptorSetLayout = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyRenderPass(s_uiCompositionDevice, s_uiCompositionRenderPass, pAllocator);
+    FiVulkanWrapper().vkDestroyRenderPass(s_uiCompositionDevice, s_uiCompositionRenderPass, pAllocator);
     s_uiCompositionRenderPass = nullptr;
 
-    for (uint32_t i = 0; i < FFX_COUNTOF(s_uiCompositionImageViews); ++i)
-    {
-        VulkanWrapper().vkDestroyImageView(s_uiCompositionDevice, s_uiCompositionImageViews[i], pAllocator);
-        s_uiCompositionImageViews[i] = VK_NULL_HANDLE;
-    }
-    for (uint32_t i = 0; i < FFX_COUNTOF(s_uiCompositionFramebuffers); ++i)
-    {
-        VulkanWrapper().vkDestroyFramebuffer(s_uiCompositionDevice, s_uiCompositionFramebuffers[i], pAllocator);
-        s_uiCompositionFramebuffers[i] = VK_NULL_HANDLE;
-    }
+    s_uiCompositionAttachmentFormat   = VK_FORMAT_UNDEFINED;
+    s_uiCompositionDescriptorSetIndex = 0;
+    s_uiCompositionDevice             = VK_NULL_HANDLE;
 }
 
 void DestroyUiCompositionPipeline(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
-    VulkanWrapper().vkDestroyRenderPass(device, s_uiCompositionRenderPass, pAllocator);
+    FiVulkanWrapper().vkDestroyRenderPass(device, s_uiCompositionRenderPass, pAllocator);
     s_uiCompositionRenderPass = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipelineLayout(device, s_uiCompositionPipelineLayout, pAllocator);
+    FiVulkanWrapper().vkDestroyPipelineLayout(device, s_uiCompositionPipelineLayout, pAllocator);
     s_uiCompositionPipelineLayout = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipeline(device, s_uiCompositionPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(device, s_uiCompositionPipeline, pAllocator);
     s_uiCompositionPipeline = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipeline(device, s_uiCompositionPremulPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(device, s_uiCompositionPremulPipeline, pAllocator);
     s_uiCompositionPremulPipeline = VK_NULL_HANDLE;
 }
 
@@ -157,7 +162,7 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
         renderPassCreateInfo.dependencyCount        = 0;
         renderPassCreateInfo.pDependencies          = nullptr;
 
-        res = VulkanWrapper().vkCreateRenderPass(device, &renderPassCreateInfo, pAllocator, &s_uiCompositionRenderPass);
+        res = FiVulkanWrapper().vkCreateRenderPass(device, &renderPassCreateInfo, pAllocator, &s_uiCompositionRenderPass);
     }
 
     // create pipeline layout
@@ -172,7 +177,7 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
         layoutInfo.pushConstantRangeCount     = 0;
         layoutInfo.pPushConstantRanges        = nullptr;
 
-        res = VulkanWrapper().vkCreatePipelineLayout(device, &layoutInfo, pAllocator, &s_uiCompositionPipelineLayout);
+        res = FiVulkanWrapper().vkCreatePipelineLayout(device, &layoutInfo, pAllocator, &s_uiCompositionPipelineLayout);
     }
 
     // create VS module
@@ -252,7 +257,7 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
         rasterizationStateCreateInfo.depthBiasConstantFactor                = 0.0f;
         rasterizationStateCreateInfo.depthBiasClamp                         = 0.0f;
         rasterizationStateCreateInfo.depthBiasSlopeFactor                   = 0.0f;
-        rasterizationStateCreateInfo.lineWidth                              = 0.0f;
+        rasterizationStateCreateInfo.lineWidth                              = 1.0f;
 
         VkPipelineDepthStencilStateCreateInfo depthStencilStateCreateInfo = {};
         depthStencilStateCreateInfo.sType                                 = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -365,7 +370,7 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
             shaderStageCreateInfos[0].module = moduleVS;
             shaderStageCreateInfos[1].module = modulePS;
 
-            res = VulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_uiCompositionPipeline);
+            res = FiVulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_uiCompositionPipeline);
         }
 
         if (res == VK_SUCCESS)
@@ -373,15 +378,15 @@ VkResult CreateUiCompositionPipeline(VkDevice device, VkFormat fmt, const VkAllo
             shaderStageCreateInfos[0].module = modulePremulVS;
             shaderStageCreateInfos[1].module = modulePremulPS;
 
-            res = VulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_uiCompositionPremulPipeline);
+            res = FiVulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_uiCompositionPremulPipeline);
         }
     }
 
     // cleanup
-    VulkanWrapper().vkDestroyShaderModule(device, moduleVS, pAllocator);
-    VulkanWrapper().vkDestroyShaderModule(device, modulePS, pAllocator);
-    VulkanWrapper().vkDestroyShaderModule(device, modulePremulVS, pAllocator);
-    VulkanWrapper().vkDestroyShaderModule(device, modulePremulPS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, moduleVS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, modulePS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, modulePremulVS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, modulePremulPS, pAllocator);
 
     if (res == VK_SUCCESS)
     {
@@ -404,12 +409,9 @@ FfxErrorCodes verifyUiBlitGpuResources(VkDevice device, VkFormat fmt, const VkAl
         if (s_uiCompositionDevice != VK_NULL_HANDLE)
         {
             // new device
-            releaseUiBlitGpuResources(pAllocator);
+            releaseUiBlitGpuResources(s_uiCompositionDevice, pAllocator);
         }
-        else
-        {
-            s_uiCompositionDevice = device;
-        }
+        s_uiCompositionDevice = device;
     }
 
     VkResult res = VK_SUCCESS;
@@ -429,7 +431,7 @@ FfxErrorCodes verifyUiBlitGpuResources(VkDevice device, VkFormat fmt, const VkAl
         info.poolSizeCount              = 1;
         info.pPoolSizes                 = &poolSize;
 
-        res = VulkanWrapper().vkCreateDescriptorPool(device, &info, pAllocator, &s_uiCompositionDescriptorPool);
+        res = FiVulkanWrapper().vkCreateDescriptorPool(device, &info, pAllocator, &s_uiCompositionDescriptorPool);
     }
 
     // create set layout
@@ -455,7 +457,7 @@ FfxErrorCodes verifyUiBlitGpuResources(VkDevice device, VkFormat fmt, const VkAl
         info.bindingCount                    = 2;
         info.pBindings                       = bindings;
 
-        res = VulkanWrapper().vkCreateDescriptorSetLayout(device, &info, pAllocator, &s_uiCompositionDescriptorSetLayout);
+        res = FiVulkanWrapper().vkCreateDescriptorSetLayout(device, &info, pAllocator, &s_uiCompositionDescriptorSetLayout);
     }
 
     // create sets
@@ -470,7 +472,7 @@ FfxErrorCodes verifyUiBlitGpuResources(VkDevice device, VkFormat fmt, const VkAl
         {
             if (res == VK_SUCCESS && s_uiCompositionDescriptorSets[i] == VK_NULL_HANDLE)
             {
-                res = VulkanWrapper().vkAllocateDescriptorSets(device, &info, &s_uiCompositionDescriptorSets[i]);
+                res = FiVulkanWrapper().vkAllocateDescriptorSets(device, &info, &s_uiCompositionDescriptorSets[i]);
             }
         }
     }
@@ -589,7 +591,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
                    srcStageMask);
 
         if (barrierCount > 0)
-            VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
+            FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 
         VkImageCopy imageCopy;
         imageCopy.srcSubresource.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -609,7 +611,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
         imageCopy.extent.width                  = backBufferWidth;
         imageCopy.extent.height                 = backBufferHeight;
         imageCopy.extent.depth                  = params->currentBackBuffer.description.depth;
-        VulkanWrapper().vkCmdCopyImage(
+        FiVulkanWrapper().vkCmdCopyImage(
             commandBuffer, backbufferImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, renderTargetImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageCopy);
 
         if (barrierCount > 0)
@@ -617,7 +619,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
             for (uint32_t i = 0; i < barrierCount; ++i)
                 flipBarrier(barriers[i]);
 
-            VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
+            FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
         }
     }
     else
@@ -625,7 +627,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
         uint32_t viewOffset = s_uiCompositionDescriptorSetIndex * c_uiCompositionViewCount;
         // create views
         auto createView = [device, pAllocator](VkImage image, FfxSurfaceFormat format, uint32_t viewIndex) {
-            VulkanWrapper().vkDestroyImageView(device, s_uiCompositionImageViews[viewIndex], pAllocator);
+            FiVulkanWrapper().vkDestroyImageView(device, s_uiCompositionImageViews[viewIndex], pAllocator);
             s_uiCompositionImageViews[viewIndex] = VK_NULL_HANDLE;
 
             VkImageViewCreateInfo viewCreateInfo           = {};
@@ -645,7 +647,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
             viewCreateInfo.subresourceRange.baseArrayLayer = 0;
             viewCreateInfo.subresourceRange.layerCount     = 1;
 
-            return VulkanWrapper().vkCreateImageView(device, &viewCreateInfo, pAllocator, &s_uiCompositionImageViews[viewIndex]);
+            return FiVulkanWrapper().vkCreateImageView(device, &viewCreateInfo, pAllocator, &s_uiCompositionImageViews[viewIndex]);
         };
 
         res = createView(backbufferImage, params->currentBackBuffer.description.format, viewOffset);
@@ -684,12 +686,12 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
             writes[i].pBufferInfo      = nullptr;
             writes[i].pTexelBufferView = nullptr;
         }
-        VulkanWrapper().vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+        FiVulkanWrapper().vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
 
         // create framebuffer
         if (s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex] != VK_NULL_HANDLE)
         {
-            VulkanWrapper().vkDestroyFramebuffer(device, s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex], pAllocator);
+            FiVulkanWrapper().vkDestroyFramebuffer(device, s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex], pAllocator);
             s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex] = VK_NULL_HANDLE;
         }
 
@@ -703,7 +705,8 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
         framebufferCreateInfo.width                   = renderTargetWidth;
         framebufferCreateInfo.height                  = renderTargetHeight;
         framebufferCreateInfo.layers                  = 1;
-        res = VulkanWrapper().vkCreateFramebuffer(device, &framebufferCreateInfo, pAllocator, &s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex]);
+        res =
+            FiVulkanWrapper().vkCreateFramebuffer(device, &framebufferCreateInfo, pAllocator, &s_uiCompositionFramebuffers[s_uiCompositionDescriptorSetIndex]);
         if (res != VK_SUCCESS)
         {
             return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "a Vulkan operation in UI composition setup failed");
@@ -730,7 +733,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
                    srcStageMask);
 
         if (barrierCount > 0)
-            VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
+            FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 
         VkRenderPassBeginInfo beginInfo    = {};
         beginInfo.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -743,21 +746,21 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
         beginInfo.renderArea.extent.height = renderTargetHeight;
         beginInfo.clearValueCount          = 0;
         beginInfo.pClearValues             = nullptr;
-        VulkanWrapper().vkCmdBeginRenderPass(commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+        FiVulkanWrapper().vkCmdBeginRenderPass(commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
 
         if (params->usePremulAlpha)
-            VulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_uiCompositionPremulPipeline);
+            FiVulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_uiCompositionPremulPipeline);
         else
-            VulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_uiCompositionPipeline);
+            FiVulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_uiCompositionPipeline);
 
-        VulkanWrapper().vkCmdBindDescriptorSets(commandBuffer,
-                                                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                s_uiCompositionPipelineLayout,
-                                                0,
-                                                1,
-                                                &s_uiCompositionDescriptorSets[s_uiCompositionDescriptorSetIndex],
-                                                0,
-                                                nullptr);
+        FiVulkanWrapper().vkCmdBindDescriptorSets(commandBuffer,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                  s_uiCompositionPipelineLayout,
+                                                  0,
+                                                  1,
+                                                  &s_uiCompositionDescriptorSets[s_uiCompositionDescriptorSetIndex],
+                                                  0,
+                                                  nullptr);
 
         VkViewport viewport;
         viewport.x        = 0.0f;
@@ -766,24 +769,24 @@ FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallback
         viewport.height   = static_cast<float>(renderTargetHeight);
         viewport.minDepth = 0.0f;
         viewport.maxDepth = 1.0f;
-        VulkanWrapper().vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+        FiVulkanWrapper().vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
         VkRect2D scissor;
         scissor.offset.x      = 0;
         scissor.offset.y      = 0;
         scissor.extent.width  = renderTargetWidth;
         scissor.extent.height = renderTargetHeight;
-        VulkanWrapper().vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-        VulkanWrapper().vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        FiVulkanWrapper().vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+        FiVulkanWrapper().vkCmdDraw(commandBuffer, 3, 1, 0, 0);
 
-        VulkanWrapper().vkCmdEndRenderPass(commandBuffer);
+        FiVulkanWrapper().vkCmdEndRenderPass(commandBuffer);
 
         if (barrierCount > 0)
         {
             for (uint32_t i = 0; i < barrierCount; ++i)
                 flipBarrier(barriers[i]);
 
-            VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
+            FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
         }
         s_uiCompositionDescriptorSetIndex = (s_uiCompositionDescriptorSetIndex + 1) % c_uiCompositionRingBufferSize;
     }

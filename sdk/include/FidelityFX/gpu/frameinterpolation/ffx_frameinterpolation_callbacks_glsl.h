@@ -32,8 +32,11 @@
 #include "ffx_frameinterpolation_common.h"
 #include "ffx_frameinterpolation_shader_specialization.h"
 
-#ifndef FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS
 layout(constant_id = FFX_FI_SPEC_ID_JITTER_MOTION_VECTORS) const uint FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS = 0u;
+layout(constant_id = FFX_FI_SPEC_ID_HDR_ENABLED) const uint FFX_ARM_FRAMEINTERPOLATION_OPTION_HDR_ENABLED                     = 0u;
+
+#ifndef FFX_ARM_FRAMEINTERPOLATION_OPTION_HDR_PQ_ENABLED
+layout(constant_id = FFX_FI_SPEC_ID_HDR_PQ_ENABLED) const uint FFX_ARM_FRAMEINTERPOLATION_OPTION_HDR_PQ_ENABLED = 0u;
 #endif
 
 #define COUNTER_SPD                          0
@@ -89,6 +92,9 @@ layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION,
     FfxFloat32x2 _OfInputSizeRcp;
     FfxFloat32   _DepthClipScale;
     FfxFloat32   _DepthClipPower;
+    FfxFloat32x4 _HdrExposure;
+    FfxFloat32   _HdrReferenceWhiteNits;
+    FfxUInt32    _HdrPreprocessColourIsLinear;
 }
 cbFI;
 
@@ -240,6 +246,7 @@ FfxFloat32 ConvertFromDeviceDepthToViewSpace(FfxFloat32 fDeviceDepth)
     return deviceToViewDepth[1] / (fDeviceDepth - deviceToViewDepth[0]);
 }
 
+#include "ffx_frameinterpolation_hdr_math.h"
 #endif  // defined(FFX_ARM_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION)
 
 ///////////////////////////////////////////////
@@ -260,6 +267,22 @@ FfxInt32x2 ClampTexelCoord(FfxInt32x2 iPxPos, utexture2D texture)
 {
     return clamp(iPxPos, FfxInt32x2(0), FfxInt32x2(textureSize(texture, 0)) - FfxInt32x2(1));
 }
+
+#if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_CB_FRAMEINTERPOLATION)
+FfxFloat32x3 SampleExternalColorLinear(texture2D source, FfxFloat32x2 uv)
+{
+    if (!HdrPqEnabled())
+        return textureLod(sampler2D(source, s_LinearClamp), uv, 0.0).rgb;
+    FfxFloat32x2 position = uv * FfxFloat32x2(textureSize(source, 0)) - 0.5;
+    FfxInt32x2   base     = FfxInt32x2(floor(position));
+    FfxFloat32x2 weight   = fract(position);
+    FfxFloat32x3 c00      = HdrDecode(texelFetch(source, ClampTexelCoord(base, source), 0).rgb);
+    FfxFloat32x3 c10      = HdrDecode(texelFetch(source, ClampTexelCoord(base + FfxInt32x2(1, 0), source), 0).rgb);
+    FfxFloat32x3 c01      = HdrDecode(texelFetch(source, ClampTexelCoord(base + FfxInt32x2(0, 1), source), 0).rgb);
+    FfxFloat32x3 c11      = HdrDecode(texelFetch(source, ClampTexelCoord(base + FfxInt32x2(1, 1), source), 0).rgb);
+    return mix(mix(c00, c10, weight.x), mix(c01, c11, weight.x), weight.y);
+}
+#endif
 
 ///////////////////////////////////////////////
 // declare SRVs and SRV accessors
@@ -405,6 +428,25 @@ FFX_MIN16_F2 SampleWarpedFilledFlowTM1(FFX_PARAMETER_IN FfxFloat32x2 fUv)
 #ifdef FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREVIOUS_INTERPOLATION_SOURCE
 layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREVIOUS_INTERPOLATION_SOURCE) uniform mediump texture2D r_previous_interpolation_source;
 
+FfxFloat32x3 LoadPreviousBackbufferLinear(FfxInt32x2 pixel)
+{
+    FfxFloat32x3 color = texelFetch(r_previous_interpolation_source, ClampTexelCoord(pixel, r_previous_interpolation_source), 0).rgb;
+#if FFX_ARM_FRAMEINTERPOLATION_OPTION_MANAGE_PREVIOUS_COLOR
+    return color;
+#else
+    return HdrDecode(color);
+#endif
+}
+
+FfxFloat32x3 SamplePreviousBackbufferLinear(FfxFloat32x2 uv)
+{
+#if FFX_ARM_FRAMEINTERPOLATION_OPTION_MANAGE_PREVIOUS_COLOR
+    return textureLod(sampler2D(r_previous_interpolation_source, s_LinearClamp), uv, 0.0).rgb;
+#else
+    return SampleExternalColorLinear(r_previous_interpolation_source, uv);
+#endif
+}
+
 FFX_MIN16_F3 SamplePreviousBackbuffer(FFX_PARAMETER_IN FfxFloat32x2 fUv)
 {
     return FFX_MIN16_F3(textureLod(sampler2D(r_previous_interpolation_source, s_LinearClamp), fUv, 0.0).xyz);
@@ -413,6 +455,16 @@ FFX_MIN16_F3 SamplePreviousBackbuffer(FFX_PARAMETER_IN FfxFloat32x2 fUv)
 
 #ifdef FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_CURRENT_INTERPOLATION_SOURCE
 layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_CURRENT_INTERPOLATION_SOURCE) uniform mediump texture2D r_current_interpolation_source;
+
+FfxFloat32x3 LoadCurrentBackbufferLinear(FfxInt32x2 pixel)
+{
+    return HdrDecode(texelFetch(r_current_interpolation_source, pixel, 0).rgb);
+}
+
+FfxFloat32x3 SampleCurrentBackbufferLinear(FfxFloat32x2 uv)
+{
+    return SampleExternalColorLinear(r_current_interpolation_source, uv);
+}
 
 FFX_MIN16_F3 LoadCurrentBackbuffer(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
 {
@@ -434,6 +486,11 @@ FFX_MIN16_F3 SampleOfColourP1(FFX_PARAMETER_IN FfxFloat32x2 fUv)
 
 #ifdef FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREPROCESS_COLOUR_P1
 layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREPROCESS_COLOUR_P1) uniform mediump texture2D r_preprocess_colour_p1;
+FfxFloat32x3 LoadPreprocessColourP1Linear(FfxInt32x2 pixel)
+{
+    FfxFloat32x3 color = texelFetch(r_preprocess_colour_p1, ClampTexelCoord(pixel, r_preprocess_colour_p1), 0).rgb;
+    return cbFI._HdrPreprocessColourIsLinear != 0u ? color : HdrDecode(color);
+}
 FfxInt32x2 PreprocessColourP1Size()
 {
     return textureSize(r_preprocess_colour_p1, 0);
@@ -446,6 +503,15 @@ FFX_MIN16_F3 LoadPreprocessColourP1Pixel(FFX_PARAMETER_IN FfxInt32x2 iPxPos)
 
 #ifdef FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREPROCESS_COLOUR_M1
 layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_SRV_PREPROCESS_COLOUR_M1) uniform mediump texture2D r_preprocess_colour_m1;
+FfxFloat32x3 LoadPreprocessColourM1Linear(FfxInt32x2 pixel)
+{
+    FfxFloat32x3 color = texelFetch(r_preprocess_colour_m1, ClampTexelCoord(pixel, r_preprocess_colour_m1), 0).rgb;
+#if !FFX_ARM_FRAMEINTERPOLATION_OPTION_MANAGE_PREVIOUS_COLOR
+    if (cbFI._HdrPreprocessColourIsLinear == 0u)
+        return HdrDecode(color);
+#endif
+    return color;
+}
 FfxInt32x2 PreprocessColourM1Size()
 {
     return textureSize(r_preprocess_colour_m1, 0);
@@ -737,6 +803,14 @@ void StoreOfColourP1(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MI
 }
 #endif
 
+#if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OF_COLOUR_M1)
+layout(location = FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OF_COLOUR_M1) out FfxFloat32x4 rw_of_colour_m1;
+void StoreOfColourM1(FfxInt32x2 pixel, FfxFloat32x3 color)
+{
+    rw_of_colour_m1 = FfxFloat32x4(color, 1.0);
+}
+#endif
+
 #if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_REDUCED_MOTION_P1)
 layout(set = 0, binding = FFX_ARM_FRAMEINTERPOLATION_BIND_UAV_REDUCED_MOTION_P1, rg16f) uniform mediump image2D rw_reduced_motion_p1;
 void StoreReducedMotionP1(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F2 val)
@@ -818,6 +892,10 @@ void StoreFrameinterpolationOutput(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAM
 }
 #elif defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OUTPUT)
 layout(location = FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OUTPUT) out mediump FfxFloat32x4 rw_output;
+void StoreFrameinterpolationOutputLinear(FfxInt32x2 pixel, FfxFloat32x3 color)
+{
+    rw_output = FfxFloat32x4(color, 1.0);
+}
 void StoreFrameinterpolationOutput(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F4 val)
 {
     rw_output = FfxFloat32x4(val);
@@ -838,6 +916,10 @@ void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PA
 }
 #elif defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_PREVIOUS_INTERPOLATION_SOURCE)
 layout(location = FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_PREVIOUS_INTERPOLATION_SOURCE) out mediump FfxFloat32x4 rw_previous_interpolation_source;
+void StorePreviousInterpolationSourceLinear(FfxInt32x2 pixel, FfxFloat32x3 color)
+{
+    rw_previous_interpolation_source = FfxFloat32x4(color, 1.0);
+}
 void StorePreviousInterpolationSource(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FFX_MIN16_F4 val)
 {
     // iPxPos is implicit in the fragment-shader variant (gl_FragCoord drives the write).

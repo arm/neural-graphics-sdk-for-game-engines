@@ -14,12 +14,13 @@ modifying the source dataset.
 ## Agent workflow
 
 The [dataset-replay skill](../../.agents/skills/dataset-replay/SKILL.md) uses
-this tool to run single or batch parameter sweeps (`JitterScale`,
+this tool to run single or batch parameter configurations (`JitterScale`,
 `MotionVectorScale`, `FlipDepth`, `MotionVectorsJitterCancellation`,
 `TransposeViewProjectionOnLoad`, `Exposure`, `Tonemap`) via `vulkan_samples --offscreen`,
 verify runtime logs and saved EXR frames, and emit `results/replay-manifest.json`
-plus `replay-summary.md`. For full multi-stage integration debugging with
-offline diagnostics, video encoding, and `<workspace>/index.html`, see
+plus `replay-summary.md`. For full
+multi-stage integration debugging with offline diagnostics, video encoding, and
+`<workspace>/index.html`, see
 [tools/integration_debug/README.md](../integration_debug/README.md).
 
 ## Prerequisites
@@ -72,48 +73,44 @@ For NFRU, the expected saved-frame count excludes the first source frame and
 every consumed even source frame marked `Reset`. These frames initialize history
 and do not produce saved interpolation outputs.
 
-### Defaults and sweep selection
+### Configuration precedence and variant selection
 
 - `--sample` defaults to `auto`, which infers `nfru` when NFRU motion/optical-flow/output directories (`{scale}/motion_m2`, `{scale}/motion_t-2`, `optical_flow_p2`, or `result/nfru_{scale}`) are present and `nss` otherwise. Explicit `--sample nss` or `--sample nfru` overrides auto-detection.
 - `--scale` selects an input ratio in `[1.0, 3.0]`, for example `x1`, `x1_5`, or `1.5`. When omitted, replay selects `x2` if available, or the dataset's first declared ratio otherwise.
-- With `--variant-plan` (or `--from-validation-report`), use the plan's
-  `replay_recommendation` for the selected sequence. Confirmed dimensions and
-  confirmed vector axes stay fixed; only unresolved candidates expand.
-  Explicit CLI axes override the corresponding recommendation, while other
-  recommendations remain in effect. A fully resolved baseline plus
-  `--exposure 0.5 1 2` therefore produces **3**, not 12, variants.
-- Without `--variant-plan` and with no parameter options, replay all source
-  frames once using the dataset's documented defaults (`JitterScale=[1,1]`,
-  `MotionVectorScale=[1,1]`, `FlipDepth=false`, and `<sequence>.json` settings).
-- Explicit parameter options sweep or override only the requested axes while
-  unspecified axes stay at their baseline values.
-- `--jitter-scale` or `--mv-scale` without values sweeps those four sign pairs.
-  Supply numeric pairs explicitly to test amplitudes other than `+1` or `-1`.
-- `--reverse-z` overrides the effective SDK depth-convention state
-  (`depthInverted`) without modifying source metadata; with no values it sweeps
-  `false,true`. Batch variants accept `reverse_z` (or `ReverseZ`). When
-  explicitly set, `ReverseZ` is independent of `FlipDepth`; when omitted,
-  `depthInverted` preserves legacy `sequence.ReverseZ XOR FlipDepth`.
-- `--flip-depth` controls the depth-pixel transform action (uploading
-  `1.0 - depth` when `true`); without values it sweeps `false,true`. Thus
-  `--flip-depth --mv-scale` produces **8** variants, with baseline
-  `JitterScale=[1,1]`, not 32 variants.
-- `--mv-jitter-cancellation` overrides the optional sequence
-  `MotionVectorsJitterCancellation` boolean (legacy default `false`); with no
-  values it compares `false,true`. `--transpose-view-projection` selects the
-  NFRU matrix-loading override, also accepting a `false,true` comparison.
-  Both values can be supplied in batch variants as
-  `motion_vectors_jitter_cancellation` and `transpose_view_projection`.
+- Parameter precedence is:
+  `--batch-config` > `--variant-plan` (`variant-plan.json`) > `<dataset>/config.json` > `<sequence>.json` > `sample_default`.
+- With `--variant-plan` (or `--from-validation-report`), parameters planned by
+  the variant plan for the selected sequence take precedence: confirmed
+  dimensions and confirmed vector axes stay fixed, while unresolved candidates
+  expand as a sweep (never locked out by `<dataset>/config.json`).
+- For parameters not planned by `variant-plan.json` (most notably `Exposure`,
+  and any key omitted or left unresolved as `null`), or when running standalone
+  without `--variant-plan`, `<dataset>/config.json` is validated and merged
+  over `<sequence>.json` and `sample_default` (matching `vulkan_samples` and
+  `exposure-analysis`).
+- Without `--variant-plan`, `--batch-config`, or `<dataset>/config.json`, replay
+  runs once using `<sequence>.json` declarations and documented defaults
+  (`JitterScale=[1,1]`, `MotionVectorScale=[1,1]`, `FlipDepth=false`).
+- Single-variant parameter overrides are configured through `<dataset>/config.json`;
+  multi-variant sweeps or explicit overrides are supplied via `--batch-config`
+  JSON entries (`jitter_scale`, `motion_vector_scale`, `reverse_z` / `ReverseZ`,
+  `flip_depth`, `motion_vectors_jitter_cancellation`,
+  `transpose_view_projection`, `exposure`, `tonemap`).
+- `ReverseZ` overrides the effective SDK depth-convention state
+  (`depthInverted`) without modifying source metadata; `FlipDepth` controls the
+  depth-pixel transform action (uploading `1.0 - depth` when `true`). When
+  `ReverseZ` is explicitly set, it is independent of `FlipDepth`; when
+  omitted, `depthInverted` preserves legacy `sequence.ReverseZ XOR FlipDepth`.
 - `--frames N` is an explicit source-step limit for a smoke test. Omit it for
   all frames. NFRU consumes even source frames, so 60 metadata frames yield
   30 source steps and normally 29 saved interpolations. NSS saves one output
   per source step. Increase `--timeout` for long captures if necessary.
 - When `<sequence>.json` contains non-positive `Exposure <= 0` and no explicit
-  `--exposure` override is given, NFRU variants default to
-  `Exposure = e^2` (`~7.389056`) for Reinhard tonemapping on load, while NSS
-  variants default to `Exposure = 1.0`.
-- Batch configuration files list exact variants and do not add default axes.
-  Missing values use the recommended baseline when a report is supplied.
+  `Exposure` is provided via `--batch-config` or `<dataset>/config.json`, NFRU
+  variants default to `Exposure = e^2` (`~7.389056`) for Reinhard tonemapping
+  on load, while NSS variants default to `Exposure = 1.0`.
+- Batch configuration files list exact variants and inherit unset axes from
+  `--variant-plan`, then `<dataset>/config.json`, then defaults.
 
 Validation reports must match the source dataset, sample/profile, scale and
 sequence and describe a complete scan. Malformed, unrelated or missing
@@ -124,9 +121,9 @@ with a contiguous aligned prefix of at least two replay steps) continue
 automatically with the resolved/sweep variants (bounded to the contiguous aligned prefix determined by
 `Dataset Spec Check` when trailing frames are missing); unreplayable
 specification failures (`replayable: false` from `Dataset Spec Check`) stop
-before replay. Baked-in matrix jitter and
-declaration errors should be corrected at capture, not hidden by replay
-variants.
+before replay and print blocking `check_id`s and remediation steps. Baked-in
+matrix jitter and declaration errors should be corrected at capture, not hidden
+by replay variants.
 
 ### Single variant replay
 
@@ -135,20 +132,7 @@ python tools/dataset_replay/replay_dataset.py DATASET_PATH \
   --sample nss \
   --sequence 0000 \
   --scale x2 \
-  --jitter-scale 1,1 \
   --output-dir agents_output/replay-run
-```
-
-### Explicit eight-variant motion/depth comparison
-
-```bash
-python tools/dataset_replay/replay_dataset.py DATASET_PATH \
-  --sample nss \
-  --sequence 0000 \
-  --scale x2 \
-  --mv-scale \
-  --flip-depth \
-  --output-dir agents_output/replay-sweep
 ```
 
 ### Explicit batch configuration file
@@ -169,25 +153,22 @@ To replay unresolved candidates produced by `validate_dataset.py plan-variants`:
 python tools/dataset_replay/replay_dataset.py DATASET_PATH \
   --sample nss \
   --variant-plan agents_output/capture/reports/variant-plan.json \
-  --exposure 0.5 1 2 \
   --output-dir agents_output/replay-exposure
 ```
 
-An explicit `--jitter-scale` without values still forces all four signs even
-when the plan confirmed a direction. Default output is
-`agents_output/dataset-replay-<timestamp>`; use a fresh `--output-dir` if
-`results/` already exists.
+Default output is `agents_output/dataset-replay-<timestamp>`; use a fresh
+`--output-dir` if `results/` already exists.
 
 ## Outputs
 
-Generated variant configs are complete external configs, not overlays of
-`<dataset>/config.json`. Sequence metadata and sample defaults supply omitted
-values. If a dataset-root config exists, the runner warns that it is not
-merged and records its path as `ignored_dataset_config` in the manifest.
-Request intended Exposure/Tonemap or other settings explicitly through replay
-options or `--batch-config`; an existing root config is never modified.
+Generated variant configs are complete external configs under
+`results/<variant_id>/config.json`. When `<dataset>/config.json` exists, it is
+merged into generated variant configs for parameters not planned by
+`--variant-plan` (such as `Exposure`, or all keys when `--variant-plan` is
+omitted) without modifying the read-only source file, and its path is recorded
+as `dataset_config` in `replay-manifest.json`.
 Variant parameters record `exposure_override` so video generation can
-distinguish a fixed requested exposure from the sequence's per-frame values.
+distinguish a constant configured exposure from per-frame sequence values.
 
 Runtime verification requires the logged effective `depthInverted` and
 `motionVectorsJitterCancellation` flags to match every variant, including

@@ -290,6 +290,25 @@ def build_variant_plan_from_reports(
             if isinstance(sid, str) and isinstance(ics, str) and sid in sequence_ids:
                 input_color_spaces[sid] = ics
 
+    blocking_findings: list[dict[str, Any]] = []
+    if not replayable:
+        blocking_sources = spec_reports if spec_reports else [p for _, p in loaded]
+        seen_blocking: dict[tuple[str, str | None], dict[str, Any]] = {}
+        for src_payload in blocking_sources:
+            src_blocking = src_payload.get("blocking_findings")
+            if not isinstance(src_blocking, list):
+                continue
+            for item in src_blocking:
+                if not isinstance(item, dict) or not item.get("check_id"):
+                    continue
+                item_seq = item.get("sequence")
+                if sequence_filter is not None and item_seq not in (None, sequence_filter):
+                    continue
+                key = (str(item["check_id"]), item_seq)
+                if key not in seen_blocking:
+                    seen_blocking[key] = dict(item)
+        blocking_findings = list(seen_blocking.values())
+
     return {
         "schema_version": 1,
         "skill": "plan-variants",
@@ -300,6 +319,7 @@ def build_variant_plan_from_reports(
         "complete_scan": complete_scan,
         "replayable": replayable,
         "replayable_ranges": replayable_ranges,
+        "blocking_findings": blocking_findings,
         "input_color_spaces": input_color_spaces,
         "spec_status": spec_status,
         "integration_status": integration_status,

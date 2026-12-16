@@ -55,37 +55,37 @@ VkFramebuffer    s_debugPacingFramebuffers[c_debugPacingRingBufferSize];
 
 void releaseDebugPacingGpuResources(const VkAllocationCallbacks* pAllocator)
 {
-    VulkanWrapper().vkDestroyDescriptorPool(s_debugPacingDevice, s_debugPacingDescriptorPool, pAllocator);
+    FiVulkanWrapper().vkDestroyDescriptorPool(s_debugPacingDevice, s_debugPacingDescriptorPool, pAllocator);
     s_debugPacingDescriptorPool = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyPipeline(s_debugPacingDevice, s_debugPacingPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(s_debugPacingDevice, s_debugPacingPipeline, pAllocator);
     s_debugPacingPipeline = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyPipelineLayout(s_debugPacingDevice, s_debugPacingPipelineLayout, pAllocator);
+    FiVulkanWrapper().vkDestroyPipelineLayout(s_debugPacingDevice, s_debugPacingPipelineLayout, pAllocator);
     s_debugPacingPipelineLayout = VK_NULL_HANDLE;
 
-    VulkanWrapper().vkDestroyRenderPass(s_debugPacingDevice, s_debugPacingRenderPass, pAllocator);
+    FiVulkanWrapper().vkDestroyRenderPass(s_debugPacingDevice, s_debugPacingRenderPass, pAllocator);
     s_debugPacingRenderPass = nullptr;
 
     for (uint32_t i = 0; i < FFX_COUNTOF(s_debugPacingImageRTViews); ++i)
     {
-        VulkanWrapper().vkDestroyImageView(s_debugPacingDevice, s_debugPacingImageRTViews[i], pAllocator);
+        FiVulkanWrapper().vkDestroyImageView(s_debugPacingDevice, s_debugPacingImageRTViews[i], pAllocator);
         s_debugPacingImageRTViews[i] = VK_NULL_HANDLE;
     }
     for (uint32_t i = 0; i < FFX_COUNTOF(s_debugPacingFramebuffers); ++i)
     {
-        VulkanWrapper().vkDestroyFramebuffer(s_debugPacingDevice, s_debugPacingFramebuffers[i], pAllocator);
+        FiVulkanWrapper().vkDestroyFramebuffer(s_debugPacingDevice, s_debugPacingFramebuffers[i], pAllocator);
         s_debugPacingFramebuffers[i] = VK_NULL_HANDLE;
     }
 }
 
 void DestroyDebugPacingPipeline(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
-    VulkanWrapper().vkDestroyRenderPass(device, s_debugPacingRenderPass, pAllocator);
+    FiVulkanWrapper().vkDestroyRenderPass(device, s_debugPacingRenderPass, pAllocator);
     s_debugPacingRenderPass = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipelineLayout(device, s_debugPacingPipelineLayout, pAllocator);
+    FiVulkanWrapper().vkDestroyPipelineLayout(device, s_debugPacingPipelineLayout, pAllocator);
     s_debugPacingPipelineLayout = VK_NULL_HANDLE;
-    VulkanWrapper().vkDestroyPipeline(device, s_debugPacingPipeline, pAllocator);
+    FiVulkanWrapper().vkDestroyPipeline(device, s_debugPacingPipeline, pAllocator);
     s_debugPacingPipeline = VK_NULL_HANDLE;
 }
 
@@ -136,7 +136,7 @@ VkResult CreateDebugPacingPipeline(VkDevice device, VkFormat fmt, const VkAlloca
         renderPassCreateInfo.dependencyCount        = 0;
         renderPassCreateInfo.pDependencies          = nullptr;
 
-        res = VulkanWrapper().vkCreateRenderPass(device, &renderPassCreateInfo, pAllocator, &s_debugPacingRenderPass);
+        res = FiVulkanWrapper().vkCreateRenderPass(device, &renderPassCreateInfo, pAllocator, &s_debugPacingRenderPass);
     }
 
     // create pipeline layout
@@ -156,7 +156,7 @@ VkResult CreateDebugPacingPipeline(VkDevice device, VkFormat fmt, const VkAlloca
         layoutInfo.pushConstantRangeCount     = 1;
         layoutInfo.pPushConstantRanges        = &pushConstant;
 
-        res = VulkanWrapper().vkCreatePipelineLayout(device, &layoutInfo, pAllocator, &s_debugPacingPipelineLayout);
+        res = FiVulkanWrapper().vkCreatePipelineLayout(device, &layoutInfo, pAllocator, &s_debugPacingPipelineLayout);
     }
 
     // create VS module
@@ -222,7 +222,7 @@ VkResult CreateDebugPacingPipeline(VkDevice device, VkFormat fmt, const VkAlloca
         rasterizationStateCreateInfo.depthBiasConstantFactor                = 0.0f;
         rasterizationStateCreateInfo.depthBiasClamp                         = 0.0f;
         rasterizationStateCreateInfo.depthBiasSlopeFactor                   = 0.0f;
-        rasterizationStateCreateInfo.lineWidth                              = 0.0f;
+        rasterizationStateCreateInfo.lineWidth                              = 1.0f;
 
         VkPipelineDepthStencilStateCreateInfo depthStencilStateCreateInfo = {};
         depthStencilStateCreateInfo.sType                                 = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -330,12 +330,12 @@ VkResult CreateDebugPacingPipeline(VkDevice device, VkFormat fmt, const VkAlloca
         info.basePipelineHandle           = VK_NULL_HANDLE;
         info.basePipelineIndex            = -1;
 
-        res = VulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_debugPacingPipeline);
+        res = FiVulkanWrapper().vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, pAllocator, &s_debugPacingPipeline);
     }
 
     // cleanup
-    VulkanWrapper().vkDestroyShaderModule(device, moduleVS, pAllocator);
-    VulkanWrapper().vkDestroyShaderModule(device, modulePS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, moduleVS, pAllocator);
+    FiVulkanWrapper().vkDestroyShaderModule(device, modulePS, pAllocator);
 
     if (res == VK_SUCCESS)
     {
@@ -353,7 +353,7 @@ uint32_t findMemoryType(VkPhysicalDevice physicalDevice, uint32_t memoryTypeBits
 {
     // need physical device
     VkPhysicalDeviceMemoryProperties memProperties;
-    VulkanWrapper().vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+    FiVulkanWrapper().vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
 
     for (uint32_t i = 0; i < memProperties.memoryTypeCount; ++i)
     {
@@ -400,7 +400,7 @@ FfxErrorCodes verifyDebugPacingGpuResources(VkPhysicalDevice physicalDevice, VkD
         info.poolSizeCount              = 1;
         info.pPoolSizes                 = &poolSize;
 
-        res = VulkanWrapper().vkCreateDescriptorPool(device, &info, pAllocator, &s_debugPacingDescriptorPool);
+        res = FiVulkanWrapper().vkCreateDescriptorPool(device, &info, pAllocator, &s_debugPacingDescriptorPool);
     }
 
     if (res == VK_SUCCESS)
@@ -461,7 +461,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     };
 
     // create views
-    VulkanWrapper().vkDestroyImageView(device, s_debugPacingImageRTViews[s_debugPacingRingIndex], pAllocator);
+    FiVulkanWrapper().vkDestroyImageView(device, s_debugPacingImageRTViews[s_debugPacingRingIndex], pAllocator);
     s_debugPacingImageRTViews[s_debugPacingRingIndex] = VK_NULL_HANDLE;
 
     VkImageViewCreateInfo viewCreateInfo           = {};
@@ -481,7 +481,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     viewCreateInfo.subresourceRange.baseArrayLayer = 0;
     viewCreateInfo.subresourceRange.layerCount     = 1;
 
-    res = VulkanWrapper().vkCreateImageView(device, &viewCreateInfo, pAllocator, &s_debugPacingImageRTViews[s_debugPacingRingIndex]);
+    res = FiVulkanWrapper().vkCreateImageView(device, &viewCreateInfo, pAllocator, &s_debugPacingImageRTViews[s_debugPacingRingIndex]);
     if (res != VK_SUCCESS)
     {
         return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "a Vulkan operation in debug pacing setup failed");
@@ -490,7 +490,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     // create framebuffer
     if (s_debugPacingFramebuffers[s_debugPacingRingIndex] != VK_NULL_HANDLE)
     {
-        VulkanWrapper().vkDestroyFramebuffer(device, s_debugPacingFramebuffers[s_debugPacingRingIndex], pAllocator);
+        FiVulkanWrapper().vkDestroyFramebuffer(device, s_debugPacingFramebuffers[s_debugPacingRingIndex], pAllocator);
         s_debugPacingFramebuffers[s_debugPacingRingIndex] = VK_NULL_HANDLE;
     }
 
@@ -504,7 +504,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     framebufferCreateInfo.width                   = backBufferWidth;
     framebufferCreateInfo.height                  = backBufferHeight;
     framebufferCreateInfo.layers                  = 1;
-    res = VulkanWrapper().vkCreateFramebuffer(device, &framebufferCreateInfo, pAllocator, &s_debugPacingFramebuffers[s_debugPacingRingIndex]);
+    res = FiVulkanWrapper().vkCreateFramebuffer(device, &framebufferCreateInfo, pAllocator, &s_debugPacingFramebuffers[s_debugPacingRingIndex]);
     if (res != VK_SUCCESS)
     {
         return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "a Vulkan operation in debug pacing setup failed");
@@ -531,7 +531,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     if (barrier.oldLayout != barrier.newLayout)
     {
         srcStageMask = srcStageMask | getVKPipelineStageFlagsFromResourceState2(params->currentBackBuffer.state);
-        VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, srcStageMask, dstStageMask, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     }
 
     VkRenderPassBeginInfo beginInfo    = {};
@@ -545,11 +545,12 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     beginInfo.renderArea.extent.height = backBufferHeight;
     beginInfo.clearValueCount          = 0;
     beginInfo.pClearValues             = nullptr;
-    VulkanWrapper().vkCmdBeginRenderPass(commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+    FiVulkanWrapper().vkCmdBeginRenderPass(commandBuffer, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
 
-    VulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_debugPacingPipeline);
+    FiVulkanWrapper().vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, s_debugPacingPipeline);
 
-    VulkanWrapper().vkCmdPushConstants(commandBuffer, s_debugPacingPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t), &s_debugPacingFrameIndex);
+    FiVulkanWrapper().vkCmdPushConstants(
+        commandBuffer, s_debugPacingPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t), &s_debugPacingFrameIndex);
 
     VkViewport viewport;
     viewport.x        = 0.0f;
@@ -558,22 +559,22 @@ FFX_API FfxErrorCode ffxFrameInterpolationDebugPacing(const FfxPresentCallbackDe
     viewport.height   = static_cast<float>(backBufferHeight);
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
-    VulkanWrapper().vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    FiVulkanWrapper().vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
     VkRect2D scissor;
     scissor.offset.x      = 0;
     scissor.offset.y      = 0;
     scissor.extent.width  = backBufferWidth;
     scissor.extent.height = backBufferHeight;
-    VulkanWrapper().vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-    VulkanWrapper().vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+    FiVulkanWrapper().vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+    FiVulkanWrapper().vkCmdDraw(commandBuffer, 3, 1, 0, 0);
 
-    VulkanWrapper().vkCmdEndRenderPass(commandBuffer);
+    FiVulkanWrapper().vkCmdEndRenderPass(commandBuffer);
 
     if (barrier.oldLayout != barrier.newLayout)
     {
         flipBarrier(barrier);
-        VulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        FiVulkanWrapper().vkCmdPipelineBarrier(commandBuffer, dstStageMask, srcStageMask, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     }
 
     s_debugPacingFrameIndex = (s_debugPacingFrameIndex + 1) % FFX_FRAME_INTERPOLATION_SWAP_CHAIN_MAX_BUFFER_COUNT;

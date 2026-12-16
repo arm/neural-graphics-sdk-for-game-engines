@@ -66,6 +66,8 @@ enum FfxApiCreateContextNssFlags
          << 9),  ///< A bit indicating that the exposure value should be read from the <c><i>exposureTexture</i></c> resource instead of the scalar <c><i>exposure</i></c>. The caller must supply <c><i>exposureTexture</i></c> each dispatch.
     FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION =
         (1 << 10),  ///< Input motion vectors include camera jitter. Leave unset for de-jittered motion vectors.
+    FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS =
+        (1 << 11),  ///< Opt into fused fragment preparation/scatter for Balanced/Performance. Requires fragmentStoresAndAtomics and RG16F motion.
 };
 
 /// @ingroup ffxNss
@@ -179,6 +181,19 @@ struct ffxApiQueryDescNssGetCPUMemoryUsage
     ffxQueryDescHeader                 header;
     struct FfxApiEffectCpuMemoryUsage* cpuMemoryUsageNss;
 };
+
+/// @ingroup ffxNss
+#define FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES 0x000F0009u
+
+/// Context-independent NSS baseline prerequisite query; pass with <c>context == NULL</c> (non-null returns <c>FFX_API_RETURN_ERROR_PARAMETER</c>)
+/// and a single backend prerequisite descriptor in <c>header.pNext</c>.
+/// <c>pOutResult</c> must be non-null; descriptors and handles are not retained, and concurrent calls are thread-safe.
+/// @ingroup ffxNss
+typedef struct ffxApiQueryDescNssPrerequisites
+{
+    ffxQueryDescHeader        header;      ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES.
+    FfxApiPrerequisiteResult* pOutResult;  ///< Non-null output storage for prerequisite support status and reason flags.
+} ffxApiQueryDescNssPrerequisites;
 
 #ifdef __cplusplus
 }

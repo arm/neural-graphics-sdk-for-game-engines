@@ -34,6 +34,15 @@ python build.py -t Release -b vk_windows_x64 --build-tests
 Record the exact build command, configuration, exit code, and build log. Confirm
 the resulting test binary timestamp before running tests.
 
+When validating C/C++ source or header changes and `clang-tidy` is available on
+the host, also run diff-scoped static analysis (`python scripts/run_clang_tidy.py --configure --fetch-sample-deps --diff-base <base-rev>`,
+appending `--files <new-c-cpp-files...>` for any untracked new first-party C/C++
+files not yet staged in Git, `python scripts/run_clang_tidy.py --configure --fetch-sample-deps --files <changed-files...>`, or
+`python scripts/run_clang_tidy.py -p <build-dir> --files <changed-files...>` when
+reusing an existing compilation database with generated headers; `--fetch-sample-deps`
+downloads `samples/third_party` only when the resolved scope touches `samples/` or
+`sdk/tools/capture/`) using the root `.clang-tidy` configuration.
+
 ## 2. Configure Vulkan and ML emulation environment
 
 Determine whether the selected suite needs only CPU/API validation or a

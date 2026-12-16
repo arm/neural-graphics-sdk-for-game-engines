@@ -23,9 +23,13 @@
 # SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 # SPDX-License-Identifier: MIT
 
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.23)
 message(STATUS "Start configure neural-graphics-sdk-for-game-engines")
 project (neural_graphics_sdk)
+
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "Export compilation database for single-config generators")
+endif()
 
 include(sdk/cmake/release_build.cmake)
 
@@ -166,6 +170,15 @@ if(NOT FFX_BUILD_AS_DLL)
     set(FFX_BUILD_COMPONENT_AS_DLL OFF)
 endif()
 
+# Build the NG-feature Vulkan layer (VkLayer_arm_NG) alongside shared SDK builds by default.
+# Do not cache an automatic value so toggling FFX_BUILD_AS_DLL in an existing build tree stays consistent.
+if(NOT DEFINED FFX_BUILD_NGLAYER)
+    set(FFX_BUILD_NGLAYER ${FFX_BUILD_AS_DLL})
+endif()
+if(FFX_BUILD_NGLAYER AND NOT FFX_BUILD_AS_DLL)
+    message(FATAL_ERROR "FFX_BUILD_NGLAYER=ON requires a shared SDK build (FFX_BUILD_AS_DLL=ON).")
+endif()
+
 set(FFX_GLSL ON)
 set(FFX_NSS ON)
 set(FFX_FI ON)
@@ -197,8 +210,12 @@ if(FFX_BUILD_SAMPLES)
     add_subdirectory(samples)
 endif()
 
-# Build the NG-feature Vulkan layer (VkLayer_arm_NG) alongside the SDK.
-option(FFX_BUILD_NGLAYER "Build the NG-feature Vulkan layer alongside the SDK." ON)
+# Build the NG-feature Vulkan layer (VkLayer_arm_NG) alongside shared SDK builds.
 if(FFX_BUILD_NGLAYER)
     add_subdirectory(layer)
+    if(TARGET sdk_unit_test AND FFX_BUILD_AS_DLL)
+        target_compile_definitions(sdk_unit_test PRIVATE NGSDK_TEST_LAYER_MODULE="$<TARGET_FILE:NGLayer>")
+        add_dependencies(sdk_unit_test NGLayer)
+        target_link_libraries(sdk_unit_test PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()

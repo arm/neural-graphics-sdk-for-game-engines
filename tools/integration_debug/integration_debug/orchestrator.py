@@ -40,6 +40,7 @@ from dataset_replay import (  # noqa: E402
     ReplayRequest,
     build_variants,
     normalize_scale_factor,
+    read_dataset_config,
     run_replay,
 )
 from dataset_validator import (  # noqa: E402
@@ -120,14 +121,6 @@ class IntegrationDebugConfig:
     enable_video: bool = True
     dry_run_replay: bool = False
     batch_config_path: Path | None = None
-    jitter_scales: Sequence[str | Sequence[Any]] | None = None
-    mv_scales: Sequence[str | Sequence[Any]] | None = None
-    reverse_z_values: Sequence[str | bool] | None = None
-    flip_depth_values: Sequence[str | bool] | None = None
-    exposures: Sequence[str | float | int] | None = None
-    tonemap_values: Sequence[str | bool] | None = None
-    mv_jitter_cancellation_values: Sequence[str | bool] | None = None
-    transpose_view_projection_values: Sequence[str | bool] | None = None
 
 
 def _resolve_dataset_profile(dataset_root: Path, technique: str, scale: str | None, sequence: str) -> tuple[str, str]:
@@ -195,6 +188,31 @@ def _render_single_summary_markdown(summary: dict[str, Any]) -> str:
                 links.append(f"[{sub_art}]({sub_art})")
         link_cell = " · ".join(links) if links else "—"
         lines.append(f"| {stage_label} | `{stage_info.get('status')}` | {link_cell} |")
+    if summary.get("replayable") is False:
+        lines.extend(["", "## Unreplayable Blocking Issues", ""])
+        blocking = summary.get("blocking_findings") or []
+        if blocking:
+            for item in blocking:
+                if not isinstance(item, dict):
+                    continue
+                cid = item.get("check_id") or "unknown"
+                sev = item.get("severity") or "error"
+                cnt = int(item.get("count") or 1)
+                seq = item.get("sequence")
+                meta_parts = [f"`{sev}`"]
+                if cnt > 1:
+                    meta_parts.append(f"{cnt} occurrences")
+                if seq:
+                    meta_parts.append(f"seq `{seq}`")
+                lines.append(
+                    f"- **`{cid}`** ({', '.join(meta_parts)}): {item.get('message') or ''}"
+                )
+                if item.get("remediation"):
+                    lines.append(f"  - **Remediation**: {item['remediation']}")
+        else:
+            lines.append(
+                "- Dataset Spec Check marked `replayable=false`; inspect [reports/spec-check.md](reports/spec-check.md) and resolve capture errors before replaying."
+            )
     if summary.get("notes"):
         lines.extend(["", "## Notes", ""])
         for note in summary["notes"]:
@@ -608,12 +626,26 @@ def _run_single_dataset_debug(
         }
 
     can_replay = bool(variant_plan.get("replayable"))
+    blocking_findings = [
+        dict(item)
+        for item in (variant_plan.get("blocking_findings") or [])
+        if isinstance(item, dict)
+    ]
     replay_manifest: dict[str, Any] | None = None
     post_payload: dict[str, Any] | None = None
     video_manifest: dict[str, Any] | None = None
 
     # Stage 3 & Stage 4: Optional Dataset Replay (with output EXR check) and Video Generation
-    if not want_replay:
+    if not can_replay:
+        blocking_ids = ", ".join(
+            str(b.get("check_id")) for b in blocking_findings if b.get("check_id")
+        )
+        reason_suffix = f" (blocking: {blocking_ids})" if blocking_ids else ""
+        notes.append(
+            f"Dataset Spec Check determined this dataset is not replayable (replayable=false{reason_suffix}); "
+            "Dataset Replay and Video Generation were skipped while offline diagnostic artifacts were preserved."
+        )
+    elif not want_replay:
         rec_variants = (
             ((variant_plan.get("replay_recommendation") or {}).get("sequences") or {})
             .get(cfg.sequence, {})
@@ -630,11 +662,6 @@ def _run_single_dataset_debug(
             f"Dataset Replay and Video Generation were skipped by default ({len(rec_variants)} candidate variant(s) planned{prefix_desc}). "
             f"After reviewing index.html and reports/variant-plan.md, run with --replay --output-dir {workspace_dir} to execute replay in place."
         )
-    elif not can_replay:
-        notes.append(
-            "Dataset Spec Check determined this dataset has no replayable contiguous frame prefix (replayable=false); "
-            "Dataset Replay and Video Generation were skipped while offline diagnostic artifacts were preserved."
-        )
     else:
         rr = ((variant_plan.get("replayable_ranges") or {}).get(cfg.sequence)) or {}
         if isinstance(rr, dict) and rr.get("replayable") and rr.get("truncated"):
@@ -644,17 +671,11 @@ def _run_single_dataset_debug(
                 f"(frames {rr.get('first_frame')}..{rr.get('last_frame')}); replaying that prefix."
             )
         recommendation = variant_plan["replay_recommendation"]["sequences"].get(cfg.sequence)
+        dataset_config, _ = read_dataset_config(dataset_root, sample=sample)
         variants = build_variants(
-            jitter_scales=cfg.jitter_scales,
-            mv_scales=cfg.mv_scales,
-            reverse_z_values=cfg.reverse_z_values,
-            flip_depth_values=cfg.flip_depth_values,
-            exposures=cfg.exposures,
-            tonemap_values=cfg.tonemap_values,
-            mv_jitter_cancellation_values=cfg.mv_jitter_cancellation_values,
-            transpose_view_projection_values=cfg.transpose_view_projection_values,
             batch_config_path=cfg.batch_config_path,
             validation_recommendation=recommendation,
+            dataset_config=dataset_config,
         )
         replay_req = ReplayRequest(
             dataset_path=dataset_root,
@@ -670,6 +691,7 @@ def _run_single_dataset_debug(
             timeout_seconds=cfg.timeout_seconds,
             dry_run=cfg.dry_run_replay,
             validation_report_path=plan_json_path,
+            dataset_config_merged=True,
         )
         replay_manifest = run_replay(
             replay_req,
@@ -800,6 +822,7 @@ def _run_single_dataset_debug(
         "scale": scale_dir,
         "status": overall_status,
         "replayable": bool(variant_plan.get("replayable")),
+        "blocking_findings": blocking_findings,
         "stages": stages,
         "notes": notes,
         "errors": err_total,

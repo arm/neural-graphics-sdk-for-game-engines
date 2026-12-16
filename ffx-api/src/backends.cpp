@@ -186,3 +186,60 @@ void* GetDevice(const ffxApiHeader* desc)
     ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_INFO, "No device descriptor was provided; provider selection will use a null device.");
     return nullptr;
 }
+
+ffxReturnCode_t GetBackendPhysicalDeviceCapabilities(const ffxQueryDescHeader* header, FfxPhysicalDeviceCapabilities* outCapabilities)
+{
+    VERIFY(header != nullptr && outCapabilities != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+    *outCapabilities = {};
+
+    bool backendFound = false;
+#ifdef FFX_BACKEND_VK
+    const ffxQueryBackendVKPrerequisitesDesc* vkDesc = nullptr;
+#endif
+
+    for (const auto* it = header->pNext; it; it = it->pNext)
+    {
+        switch (it->type)
+        {
+#ifdef FFX_BACKEND_VK
+        case FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES:
+            if (backendFound)
+            {
+                ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "more than one backend prerequisite descriptor was provided");
+                return FFX_API_RETURN_ERROR;
+            }
+            backendFound = true;
+            vkDesc       = reinterpret_cast<const ffxQueryBackendVKPrerequisitesDesc*>(it);
+            break;
+#endif
+        default:
+            break;
+        }
+    }
+
+    VERIFY(backendFound, FFX_API_RETURN_ERROR_PARAMETER);
+
+#ifdef FFX_BACKEND_VK
+    if (vkDesc != nullptr)
+    {
+        VERIFY(vkDesc->vkInstance != VK_NULL_HANDLE && vkDesc->vkPhysicalDevice != VK_NULL_HANDLE && vkDesc->vkGetInstanceProcAddr != nullptr,
+               FFX_API_RETURN_ERROR_PARAMETER);
+
+        const VkPhysicalDeviceContext physCtx{
+            vkDesc->vkPhysicalDevice,
+            vkDesc->vkInstance,
+            vkDesc->vkGetInstanceProcAddr,
+            vkDesc->instanceApiVersion,
+        };
+        const FfxErrorCode probeErr = ffxGetPhysicalDeviceCapabilitiesVK(&physCtx, outCapabilities);
+        if (probeErr != FFX_OK)
+        {
+            ffxLogError(probeErr, "ffxGetPhysicalDeviceCapabilitiesVK failed", "GetBackendPhysicalDeviceCapabilities");
+            return (probeErr == FFX_ERROR_OUT_OF_MEMORY) ? FFX_API_RETURN_ERROR_MEMORY : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+        }
+        return FFX_API_RETURN_OK;
+    }
+#endif  // FFX_BACKEND_VK
+
+    return FFX_API_RETURN_ERROR_PARAMETER;
+}

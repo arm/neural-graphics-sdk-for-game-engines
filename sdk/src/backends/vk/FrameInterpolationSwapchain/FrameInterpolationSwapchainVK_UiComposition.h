@@ -34,4 +34,7 @@ VkPipelineStageFlags getVKPipelineStageFlagsFromResourceState2(FfxResourceStates
 VkImageLayout        getVKImageLayoutFromResourceState(FfxResourceStates state);
 VkFormat             ffxGetVkFormatFromSurfaceFormat(FfxSurfaceFormat fmt);
 
+// Caller must drain composition before releasing the cached views and pipelines.
+void releaseUiBlitGpuResources(VkDevice device, const VkAllocationCallbacks* pAllocator);
+
 FFX_API FfxErrorCode ffxFrameInterpolationUiComposition(const FfxPresentCallbackDescription* params, void* unusedUserCtx);

@@ -55,6 +55,12 @@ namespace ffx
         }
     }  // namespace detail
 
+    template <class Header>
+    Header* LinkHeaders(Header& hdr);
+
+    template <class First, class Second>
+    First* LinkHeaders(First& first, Second& second);
+
     template <class First, class Second, class... Rest>
     First* LinkHeaders(First& first, Second& second, Rest&... rest)
     {

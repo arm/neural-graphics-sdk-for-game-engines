@@ -45,6 +45,7 @@
 #include "FidelityFX/host/ffx_util.h"
 
 #include "ffx_logging.h"
+#include "ffx_string_utils.h"
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wunused-variable"
@@ -61,7 +62,8 @@ static constexpr const char* ffxLogComponentName()
 static std::atomic<uint64_t> g_nextLogContextId{1};
 static std::atomic<bool>     g_nssVersionLogged{false};
 static std::atomic<bool>     g_unsupportedDeviceLogged{false};
-static constexpr size_t      NSS_LOG_MESSAGE_CAPACITY = 1024;
+static constexpr size_t      NSS_LOG_MESSAGE_CAPACITY        = 1024;
+static constexpr size_t      NSS_LOG_CONTEXT_PREFIX_CAPACITY = 64;
 
 using NssCpuClock = std::chrono::steady_clock;
 
@@ -145,6 +147,8 @@ static const ResourceBinding srvTextureBindingTable[] = {
     {FFX_NSS_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK_LQ, "r_disocclusion_mask_lq"},
     {FFX_NSS_RESOURCE_IDENTIFIER_OFFSET_LUT, "r_offset_lut"},
     {FFX_NSS_RESOURCE_IDENTIFIER_INPUT_EXPOSURE, "r_input_exposure"},
+    {FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_DEPTH, "r_prepared_depth"},
+    {FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_MOTION, "r_prepared_motion"},
 
     // Aliased tensors
     {FFX_NSS_RESOURCE_IDENTIFIER_FEEDBACK_TENSOR, "r_temporal_feedback_tensor"},
@@ -172,6 +176,8 @@ static const ResourceBinding uavBufferBindingTable[] = {
 };
 
 static const ResourceBinding rtTextureBindingTable[] = {
+    {FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_DEPTH, "rw_prepared_depth"},
+    {FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_MOTION, "rw_prepared_motion"},
     {FFX_NSS_RESOURCE_IDENTIFIER_LUMA_DERIV, "rw_luma_deriv"},
     {FFX_NSS_RESOURCE_IDENTIFIER_UPSCALED_OUTPUT, "rw_upscaled_output"},
     {FFX_NSS_RESOURCE_IDENTIFIER_HISTORY_UPSCALED_COLOR, "rw_prev_upscaled_color"},
@@ -205,7 +211,7 @@ static bool nssUsesFragmentStage(uint32_t pipelineFlags, uint32_t computeFlag)
 
 static void printMessage(const FfxNssContext_Private* context, const FfxMsgType type, const char* message)
 {
-    char        contextualMessage[NSS_LOG_MESSAGE_CAPACITY];
+    char        contextualMessage[NSS_LOG_MESSAGE_CAPACITY + NSS_LOG_CONTEXT_PREFIX_CAPACITY];
     const char* logMessage = message;
     if (context && message)
     {
@@ -617,6 +623,7 @@ static uint32_t getPipelinePermutationFlags(FfxNssContext_Private* context)
 #endif
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE) ? NSS_SHADER_PERMUTATION_EXPOSURE_TEXTURE : 0;
     flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_LOW_DYNAMIC_RANGE) ? NSS_SHADER_PERMUTATION_LDR_MODE : 0;
+    flags |= (contextFlags & FFX_NSS_CONTEXT_FLAG_COMPACT_INPUTS) ? NSS_SHADER_PERMUTATION_COMPACT_INPUTS : 0;
     flags |= (computeSupportTensor) ? NSS_SHADER_PERMUTATION_COMPUTE_SUPPORT_TENSOR : 0;
     flags |= (fragmentSupportTensor) ? NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR : 0;
 
@@ -731,8 +738,7 @@ static FfxErrorCode createPipelineStates(FfxNssContext_Private* context, const F
     const auto CreatePipeline                   = [&](FfxPass pass, const char* name, FfxPipelineState* pipeline, bool useFragment) -> FfxErrorCode {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, pipeline, context->effectContextId);
 
-        strncpy(pipelineDescription.name, name, FFX_RESOURCE_NAME_SIZE - 1);
-        pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(pipelineDescription.name, name);
 
         FfxRootConstantDescription rootConstantDescs[1] = {
             {sizeof(NssConstants) / sizeof(uint32_t), useFragment ? FFX_BIND_PIXEL_SHADER_STAGE : FFX_BIND_COMPUTE_SHADER_STAGE}};
@@ -783,7 +789,10 @@ static FfxErrorCode createPipelineStates(FfxNssContext_Private* context, const F
     const bool preProcessUseFragment  = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_PRE_PROCESS_COMPUTE);
     const bool postProcessUseFragment = nssUsesFragmentStage(context->pipelineFlags, NSS_SHADER_PERMUTATION_POST_PROCESS_COMPUTE);
 
-    FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_DEPTH_SCATTER, "NSS-DepthScatter", &context->pipelineNssDepthScatter, false));
+    if (context->pipelineFlags & NSS_SHADER_PERMUTATION_COMPACT_INPUTS)
+        FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_COMPACT_PREPARE, "NSS-CompactPrepareScatter", &context->pipelineNssCompactPrepare, true));
+    else
+        FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_DEPTH_SCATTER, "NSS-DepthScatter", &context->pipelineNssDepthScatter, false));
     if (context->useDisocclusionMaskPass)
     {
         FFX_VALIDATE(CreatePipeline(FFX_NSS_PASS_DISOCCLUSION_MASK, "NSS-DisocclusionMask", &context->pipelineNssDisocclusionMask, preProcessUseFragment));
@@ -800,10 +809,9 @@ static FfxErrorCode createPipelineStates(FfxNssContext_Private* context, const F
 
     // DATA GRAPH
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssDataGraph, context->effectContextId);
-    strncpy(pipelineDescription.name, "NSS-Graph", FFX_RESOURCE_NAME_SIZE - 1);
-    pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
-    pipelineDescription.dataGraphTensorInfo              = dataGraphTensorInfo;
-    pipelineDescription.dataGraphTensorInfoCount         = dataGraphTensorInfoCount;
+    ffxCopyBoundedString(pipelineDescription.name, "NSS-Graph");
+    pipelineDescription.dataGraphTensorInfo      = dataGraphTensorInfo;
+    pipelineDescription.dataGraphTensorInfoCount = dataGraphTensorInfoCount;
     FFX_VALIDATE(context->contextDescription.backendInterface.fpCreateDataGraphPipeline(&context->contextDescription.backendInterface,
                                                                                         FFX_EFFECT_NSS,
                                                                                         FFX_NSS_PASS_DATA_GRAPH,
@@ -1013,6 +1021,17 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
     // We only need the disocclusion pass for mid/low quality
     context->useDisocclusionMaskPass = !isQualityMode;
 
+    if (context->pipelineFlags & NSS_SHADER_PERMUTATION_COMPACT_INPUTS)
+    {
+        if (isQualityMode || renderSize.width < 4 || renderSize.height < 4 || !capabilities.fragmentStoresAndAtomicsSupported)
+        {
+            printMessage(context,
+                         FFX_MESSAGE_TYPE_ERROR,
+                         "Compact NSS inputs require Balanced/Performance quality, render dimensions of at least four, and fragmentStoresAndAtomics.");
+            return FFX_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
     FfxSurfaceFormat tensorFormatSingleChannel = ((contextDescription->flags & FFX_NSS_CONTEXT_FLAG_QUANTIZED) == FFX_NSS_CONTEXT_FLAG_QUANTIZED)
                                                      ? FFX_SURFACE_FORMAT_R8_SINT
                                                      : FFX_SURFACE_FORMAT_R32_FLOAT;
@@ -1024,7 +1043,8 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
     const FfxResourceUsage     postProcessOutputImageUsage      = postProcessUseFragment ? FFX_RESOURCE_USAGE_RENDERTARGET : FFX_RESOURCE_USAGE_UAV;
     const bool                 preprocessSupportTensor  = preProcessUseFragment ? capabilities.fragmentSupportTensor : capabilities.computeSupportTensor;
     const bool                 postprocessSupportTensor = postProcessUseFragment ? capabilities.fragmentSupportTensor : capabilities.computeSupportTensor;
-    constexpr FfxResourceUsage tensorUsage              = FFX_RESOURCE_USAGE_UAV;
+    constexpr FfxResourceUsage inputTensorUsage         = FFX_RESOURCE_USAGE_UAV;
+    constexpr FfxResourceUsage outputTensorUsage        = FFX_RESOURCE_USAGE_READ_ONLY;
 
     // When preprocess doesn't support native tensor ops, the shader access the tensor via a buffer alias (std430 SSBO) or image alias.
     const FfxResourceFlags preprocessTensorFlags = preprocessSupportTensor ? FFX_RESOURCE_FLAGS_NONE : FFX_RESOURCE_FLAGS_BUFFER_ALIASED;
@@ -1096,7 +1116,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
         {FFX_NSS_RESOURCE_IDENTIFIER_PREPROCESS_INPUT_TENSOR,
          "NSS_PreprocessInputTensor",
          FFX_RESOURCE_TYPE_TENSOR,
-         tensorUsage,
+         inputTensorUsage,
          tensorFormatSingleChannel,
          context->dataGraphSize.width,
          context->dataGraphSize.height,
@@ -1143,7 +1163,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
         {FFX_NSS_RESOURCE_IDENTIFIER_FEEDBACK_TENSOR,
          "NSS_FeedbackTensor",
          FFX_RESOURCE_TYPE_TENSOR,
-         tensorUsage,
+         outputTensorUsage,
          tensorFormatSingleChannel,
          context->dataGraphSize.width,
          context->dataGraphSize.height,
@@ -1157,7 +1177,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
         {FFX_NSS_RESOURCE_IDENTIFIER_KPN_TENSOR,
          "NSS_KpnCoefficientsTensor",
          FFX_RESOURCE_TYPE_TENSOR,
-         tensorUsage,
+         outputTensorUsage,
          tensorFormatSingleChannel,
          context->kpnDimension.width,
          context->kpnDimension.height,
@@ -1185,7 +1205,7 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
     // - optional dynamic LUT if context->useDynamicOffsetLut is true.
     // - optional disocclusion mask if context->useDisocclusionMaskPass is true.
     // - 2 optional history as ring buffer if manageHistory is enabled.
-    constexpr uint32_t             MAX_INTERNAL_SURFACE_COUNT                      = FFX_COUNTOF(PersistentInternalSurfaceDesc) + 4;
+    constexpr uint32_t             MAX_INTERNAL_SURFACE_COUNT                      = FFX_COUNTOF(PersistentInternalSurfaceDesc) + 6;
     FfxInternalResourceDescription internalSurfaceDesc[MAX_INTERNAL_SURFACE_COUNT] = {};
     uint32_t                       internalSurfaceCount                            = 0;
 
@@ -1215,6 +1235,27 @@ static FfxErrorCode nssCreate(FfxNssContext_Private* context, const FfxNssContex
 
     if (context->useDisocclusionMaskPass)
     {
+        if (context->pipelineFlags & NSS_SHADER_PERMUTATION_COMPACT_INPUTS)
+        {
+            const FfxSurfaceFormat motionFormat =
+                (context->pipelineFlags & NSS_SHADER_PERMUTATION_DISABLE_16BIT) ? FFX_SURFACE_FORMAT_R32G32_FLOAT : FFX_SURFACE_FORMAT_R16G16_FLOAT;
+            const FfxSurfaceFormat formats[] = {FFX_SURFACE_FORMAT_R32G32_FLOAT, motionFormat};
+            const uint32_t         ids[]     = {FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_DEPTH, FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_MOTION};
+            const char*            names[]   = {"NSS_prepared_depth", "NSS_prepared_motion"};
+            for (uint32_t i = 0; i < FFX_COUNTOF(ids); ++i)
+            {
+                addInternalSurface({ids[i],
+                                    names[i],
+                                    FFX_RESOURCE_TYPE_TEXTURE2D,
+                                    FFX_RESOURCE_USAGE_RENDERTARGET,
+                                    formats[i],
+                                    context->depthScatterSize.width,
+                                    context->depthScatterSize.height,
+                                    1,
+                                    FFX_RESOURCE_FLAGS_NONE,
+                                    {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED}});
+            }
+        }
         addInternalSurface({FFX_NSS_RESOURCE_IDENTIFIER_DISOCCLUSION_MASK_LQ,
                             "NSS_disocclusion_mask",
                             FFX_RESOURCE_TYPE_TEXTURE2D,
@@ -1303,6 +1344,7 @@ static FfxErrorCode nssRelease(FfxNssContext_Private* context)
     releaseJitterAnalyzer(context);
 
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssDepthScatter, context->effectContextId);
+    ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssCompactPrepare, context->effectContextId);
     if (context->useDisocclusionMaskPass)
     {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineNssDisocclusionMask, context->effectContextId);
@@ -1356,16 +1398,25 @@ static void setupDeviceDepthToViewSpaceDepthParams(FfxNssContext_Private* contex
     const bool bInverted = (context->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_DEPTH_INVERTED) == FFX_NSS_CONTEXT_FLAG_DEPTH_INVERTED;
     const bool bInfinite = (context->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_DEPTH_INFINITE) == FFX_NSS_CONTEXT_FLAG_DEPTH_INFINITE;
 
-    // make sure it has no impact if near and far plane values are swapped in dispatch params
-    // the flags "inverted" and "infinite" will decide what transform to use
-    float fMin = FFX_MINIMUM(params->cameraNear, params->cameraFar);
-    float fMax = FFX_MAXIMUM(params->cameraNear, params->cameraFar);
+    // An infinite far plane is represented by a separate flag. Do not use the
+    // far-plane sentinel in the min/max ordering; the infinite projection
+    // formula only needs the near plane.
+    float fMin = params->cameraNear;
+    float fMax = params->cameraNear;
 
-    if (bInverted)
+    if (!bInfinite)
     {
-        float tmp = fMin;
-        fMin      = fMax;
-        fMax      = tmp;
+        // Make sure it has no impact if near and far plane values are swapped in dispatch params;
+        // the flags "inverted" and "infinite" will decide what transform to use.
+        fMin = FFX_MINIMUM(params->cameraNear, params->cameraFar);
+        fMax = FFX_MAXIMUM(params->cameraNear, params->cameraFar);
+
+        if (bInverted)
+        {
+            float tmp = fMin;
+            fMin      = fMax;
+            fMax      = tmp;
+        }
     }
 
     // a 0 0 0   x
@@ -1373,7 +1424,7 @@ static void setupDeviceDepthToViewSpaceDepthParams(FfxNssContext_Private* contex
     // 0 0 c d   z
     // 0 0 e 0   1
 
-    const float fQ = fMax / (fMin - fMax);
+    const float fQ = bInfinite ? 0.0f : fMax / (fMin - fMax);
     const float d  = -1.0f;  // for clarity
 
     const float matrix_elem_c[2][2] = {
@@ -1584,8 +1635,7 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
     if (debugName != nullptr)
     {
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.jobLabel, debugName, FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.jobLabel, debugName);
 #endif
     }
 
@@ -1595,10 +1645,8 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
         const FfxResourceInternal currentResource   = context->srvResources[currentResourceId];
         dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
+                             pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -1606,10 +1654,8 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex],
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex],
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         {
@@ -1641,10 +1687,7 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
         const FfxResourceInternal currentResource                                = context->srvResources[currentResourceId];
         dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name,
-                pipeline->srvTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1654,10 +1697,7 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
         const FfxResourceInternal currentResource                                = context->uavResources[currentResourceId];
         dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name,
-                pipeline->uavTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1669,10 +1709,8 @@ static FfxErrorCode scheduleDispatch(FfxNssContext_Private*           context,
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex],
-                pipeline->constantBufferBindings[currentRootConstantIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex],
+                             pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         dispatchJob.computeJobDescriptor.cbs[currentRootConstantIndex] =
             context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
@@ -1694,8 +1732,7 @@ static FfxErrorCode scheduleFragment(FfxNssContext_Private*           context,
     if (debugName != nullptr)
     {
 #ifdef FFX_DEBUG
-        strncpy(fragmentJob.jobLabel, debugName, FFX_RESOURCE_NAME_SIZE - 1);
-        fragmentJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(fragmentJob.jobLabel, debugName);
 #endif
     }
 
@@ -1758,10 +1795,8 @@ static FfxErrorCode scheduleFragment(FfxNssContext_Private*           context,
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-        strncpy(fragmentJob.fragmentJobDescriptor.cbNames[currentRootConstantIndex],
-                pipeline->constantBufferBindings[currentRootConstantIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        fragmentJob.fragmentJobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(fragmentJob.fragmentJobDescriptor.cbNames[currentRootConstantIndex],
+                             pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         fragmentJob.fragmentJobDescriptor.cbs[currentRootConstantIndex] =
             context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
@@ -1779,8 +1814,7 @@ static FfxErrorCode scheduleDataGraph(FfxNssContext_Private*           context,
     if (debugName != nullptr)
     {
 #ifdef FFX_DEBUG
-        strncpy(dataGraphJob.jobLabel, debugName, FFX_RESOURCE_NAME_SIZE - 1);
-        dataGraphJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dataGraphJob.jobLabel, debugName);
 #endif
     }
 
@@ -1790,10 +1824,7 @@ static FfxErrorCode scheduleDataGraph(FfxNssContext_Private*           context,
         const FfxResourceInternal currentResource                                    = context->srvResources[currentResourceId];
         dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name,
-                pipeline->srvTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1803,10 +1834,7 @@ static FfxErrorCode scheduleDataGraph(FfxNssContext_Private*           context,
         const FfxResourceInternal currentResource                                    = context->uavResources[currentResourceId];
         dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name,
-                pipeline->uavTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -2085,9 +2113,21 @@ static FfxErrorCode nssDispatch(FfxNssContext_Private* context, const FfxNssDisp
         clearJob.clearUintJobDescriptor.target = context->uavResources[FFX_NSS_RESOURCE_IDENTIFIER_INPUT_DEPTH_TM1];
         FFX_VALIDATE(context->contextDescription.backendInterface.fpScheduleGpuJob(&context->contextDescription.backendInterface, &clearJob));
 
-        const int32_t dispatchX = FFX_DIVIDE_ROUNDING_UP(context->depthScatterSize.width, FFX_NSS_THREAD_GROUP_WIDTH);
-        const int32_t dispatchY = FFX_DIVIDE_ROUNDING_UP(context->depthScatterSize.height, FFX_NSS_THREAD_GROUP_HEIGHT);
-        FFX_VALIDATE(scheduleDispatch(context, params, &context->pipelineNssDepthScatter, dispatchX, dispatchY, "DepthScatter"));
+        if (context->pipelineFlags & NSS_SHADER_PERMUTATION_COMPACT_INPUTS)
+        {
+            FFX_VALIDATE(scheduleFragment(context,
+                                          params,
+                                          &context->pipelineNssCompactPrepare,
+                                          context->depthScatterSize.width,
+                                          context->depthScatterSize.height,
+                                          "CompactPrepareScatter"));
+        }
+        else
+        {
+            const int32_t dispatchX = FFX_DIVIDE_ROUNDING_UP(context->depthScatterSize.width, FFX_NSS_THREAD_GROUP_WIDTH);
+            const int32_t dispatchY = FFX_DIVIDE_ROUNDING_UP(context->depthScatterSize.height, FFX_NSS_THREAD_GROUP_HEIGHT);
+            FFX_VALIDATE(scheduleDispatch(context, params, &context->pipelineNssDepthScatter, dispatchX, dispatchY, "DepthScatter"));
+        }
     }
 
     if (context->useDisocclusionMaskPass)
@@ -2217,7 +2257,8 @@ FfxErrorCode ffxNssContextCreate(FfxNssContext* context, const FfxNssContextDesc
     }
 
     const FfxInterface& backend = contextDescription->backendInterface;
-    const bool requiresGraphics = !NSS_ENABLE_COMPUTE_JOB_STAGES || (contextDescription->flags & FFX_NSS_COMPUTE_STAGE_FLAGS) != FFX_NSS_COMPUTE_STAGE_FLAGS;
+    const bool requiresGraphics = !NSS_ENABLE_COMPUTE_JOB_STAGES || (contextDescription->flags & FFX_NSS_COMPUTE_STAGE_FLAGS) != FFX_NSS_COMPUTE_STAGE_FLAGS ||
+                                  (contextDescription->flags & FFX_NSS_CONTEXT_FLAG_COMPACT_INPUTS) != 0;
     const struct
     {
         bool        present;
@@ -2476,6 +2517,11 @@ FfxErrorCode ffxNssContextDispatch(FfxNssContext* context, const FfxNssDispatchD
     if ((contextPrivate->contextDescription.flags & FFX_NSS_CONTEXT_FLAG_MANAGE_HISTORY) == 0 && !dispatchParams->outputTm1.resource)
     {
         return reportError(FFX_ERROR_INVALID_POINTER, "dispatch requires output history");
+    }
+    if ((contextPrivate->pipelineFlags & NSS_SHADER_PERMUTATION_COMPACT_INPUTS) &&
+        dispatchParams->motionVectors.description.format != FFX_SURFACE_FORMAT_R16G16_FLOAT)
+    {
+        return reportError(FFX_ERROR_INVALID_ARGUMENT, "Compact NSS inputs require R16G16_FLOAT motion to preserve its precision.");
     }
 
     // dispatch the NSS passes.

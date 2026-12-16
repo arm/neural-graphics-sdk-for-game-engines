@@ -44,6 +44,15 @@ namespace ffx
     };
 
     template <>
+    struct struct_type<ffxQueryBackendVKPrerequisitesDesc> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES>
+    {
+    };
+
+    struct QueryBackendVKPrerequisitesDesc : public InitHelper<ffxQueryBackendVKPrerequisitesDesc>
+    {
+    };
+
+    template <>
     struct struct_type<ffxCreateContextDescFrameGenerationSwapChainVK> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK>
     {
     };

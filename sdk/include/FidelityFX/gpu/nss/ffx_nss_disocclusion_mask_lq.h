@@ -8,6 +8,13 @@
 
 #include "nss/ffx_nss_common_glsl.h"
 
+#if NSS_COMPACT_INPUTS
+layout(set = 0, binding = 5) uniform highp texture2D r_prepared_depth;
+layout(set = 0, binding = 6) uniform mediump texture2D r_prepared_motion;
+#define _PreparedDepthTex  sampler2D(r_prepared_depth, s_PointClamp)
+#define _PreparedMotionTex sampler2D(r_prepared_motion, s_PointClamp)
+#endif
+
 #if defined(NSS_BIND_SRV_INPUT_DEPTH_TM1)
 layout(set = 0, binding = NSS_BIND_SRV_INPUT_DEPTH_TM1) uniform highp utexture2D r_prev_depth;
 #define _DepthTm1Tex usampler2D(r_prev_depth, s_PointClamp)
@@ -69,8 +76,17 @@ void WriteDisocclusionMaskLqOut(int32_t2 pixel, float mask)
 
 void DisocclusionFindDepthMotion4x4(int32_t2 dst_pos, out float closest_depth, out float2 closest_motion, out float local_view_depth_range)
 {
-    int32_t2 src_base = int32_t2(float2(dst_pos) * (float2(InputDims()) * InvDepthSize()));
-    int32_t2 src_pos  = clamp(src_base, int32_t2(0), InputDims() - int32_t2(1));
+#if NSS_COMPACT_INPUTS
+    float2 prepared_depth  = texelFetch(_PreparedDepthTex, dst_pos, 0).xy;
+    closest_depth          = prepared_depth.x;
+    closest_motion         = CancelMotionVectorJitter(texelFetch(_PreparedMotionTex, dst_pos, 0).xy * MotionVectorScale());
+    local_view_depth_range = prepared_depth.y;
+#else
+    int32_t2 depth_size     = MaskOutputDims();
+    int32_t2 shift          = int32_t2(1) + int32_t2(greaterThanEqual(InputDims(), depth_size * int32_t(3)));
+    int32_t2 src_rem        = InputDims() - (depth_size << shift);
+    int32_t2 src_base       = (dst_pos << shift) + int32_t2(float2(dst_pos * src_rem) * InvDepthSize() + float2(1e-6));
+    int32_t2 src_pos        = clamp(src_base, int32_t2(0), InputDims() - int32_t2(1));
 
     closest_depth  = texelFetch(_DepthTex, src_pos, 0).r;
     closest_motion = texelFetch(_MotionTex, src_pos, 0).xy * MotionVectorScale();
@@ -100,14 +116,19 @@ void DisocclusionFindDepthMotion4x4(int32_t2 dst_pos, out float closest_depth, o
         }
     }
 
-    closest_motion         = CancelMotionVectorJitter(closest_motion);
-    local_view_depth_range = max_view_depth - min_view_depth;
+    closest_motion           = CancelMotionVectorJitter(closest_motion);
+    local_view_depth_range   = max_view_depth - min_view_depth;
+#endif
 }
 
 float DisocclusionComputeDepthClip(float2 uv, float current_depth, float local_view_depth_range, int32_t2 depth_size)
 {
     const float bilinear_weight_threshold = 0.1;
-    float       current_view_depth        = GetViewSpaceDepth(current_depth);
+#if NSS_COMPACT_INPUTS
+    float current_view_depth = current_depth;
+#else
+    float current_view_depth = GetViewSpaceDepth(current_depth);
+#endif
     // Allow same-surface 4x4 depth slope before treating the min-depth envelope as a disocclusion.
     float    local_depth_tolerance = local_view_depth_range * NSS_LQ_DISOCCLUSION_DEPTH_GRADIENT_TOLERANCE_SCALE;
     float2   sample_px             = (uv * float2(depth_size)) - float2(0.5);

@@ -37,6 +37,7 @@ static constexpr const char* ffxLogComponentName()
 #include "ffx_provider_framegeneration.h"
 #if defined(FFX_BACKEND_VK)
 #include "vk/ffx_provider_framegenerationswapchain_vk.h"
+#include "vk/ffx_provider_layer_vk.h"
 #elif defined(FFX_BACKEND_DX12)
 #include "dx12/ffx_provider_framegenerationswapchain_dx12.h"
 #include <d3d12.h>
@@ -50,13 +51,15 @@ static constexpr const char* ffxLogComponentName()
 #endif
 
 #include <array>
+#include <initializer_list>
 #include <optional>
 
-static constexpr ffxProvider* providers[] = {
+static constexpr std::initializer_list<ffxProvider*> providers = {
 #if defined(FFX_FI)
     &ffxProvider_FrameGeneration::Instance,
 #if defined(FFX_BACKEND_VK)
     &ffxProvider_FrameGenerationSwapChain_VK::Instance,
+    &ffxProvider_Layer_VK::Instance,
 #else
     &ffxProvider_FrameGenerationSwapChain_DX12::Instance,
 #endif  // FFX_BACKEND_DX12
@@ -65,16 +68,14 @@ static constexpr ffxProvider* providers[] = {
     &ffxProvider_Nss::Instance,
 #endif
 };
-static constexpr size_t providerCount = sizeof(providers) / sizeof(ffxProvider*);
-
 static std::array<std::optional<ffxProviderExternal>, 10> externalProviders = {};
 
 const ffxProvider* GetffxProvider(ffxStructType_t descType, uint64_t overrideId, void* device)
 {
-    for (size_t i = 0; i < providerCount; ++i)
+    for (const auto* provider : providers)
     {
-        if (providers[i]->GetId() == overrideId || (overrideId == 0 && providers[i]->CanProvide(descType)))
-            return providers[i];
+        if (provider->GetId() == overrideId || (overrideId == 0 && provider->CanProvide(descType)))
+            return provider;
     }
 
     return nullptr;
@@ -96,18 +97,18 @@ uint64_t GetProviderVersions(ffxStructType_t descType, void* device, uint64_t ca
 {
     uint64_t count = 0;
 
-    for (size_t i = 0; i < providerCount; ++i)
+    for (const auto* provider : providers)
     {
         if (count >= capacity)
             break;
-        if (providers[i]->CanProvide(descType))
+        if (provider->CanProvide(descType))
         {
             auto index = count;
             count++;
             if (versionIds)
-                versionIds[index] = providers[i]->GetId();
+                versionIds[index] = provider->GetId();
             if (versionNames)
-                versionNames[index] = providers[i]->GetVersionName();
+                versionNames[index] = provider->GetVersionName();
         }
     }
 

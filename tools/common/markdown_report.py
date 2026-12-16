@@ -560,6 +560,8 @@ def render_variant_plan_markdown(payload: dict[str, Any]) -> str:
 
 def render_replay_markdown(manifest: dict[str, Any], *, markdown_dir: Path | None = None) -> str:
     variants = manifest.get("variants") or []
+    dataset_cfg = manifest.get("dataset_config")
+    ignored_cfg = manifest.get("ignored_dataset_config")
     lines = [
         "# Dataset Replay Summary",
         "",
@@ -568,12 +570,18 @@ def render_replay_markdown(manifest: dict[str, Any], *, markdown_dir: Path | Non
         f"- **Sample**: `{manifest.get('sample')}` · **Sequence**: `{manifest.get('sequence')}` · **Scale**: `{manifest.get('scale')}`",
         f"- **Requested Steps**: `{manifest.get('requested_frames')}` · **Expected Saved Frames / Variant**: `{manifest.get('expected_saved_frames')}`",
         f"- **Dataset Declared `ReverseZ`**: `{manifest.get('dataset_reverse_z')}`",
+    ]
+    if dataset_cfg:
+        lines.append(f"- **Dataset `config.json`**: `{dataset_cfg}`")
+    elif ignored_cfg:
+        lines.append(f"- **Dataset `config.json` (not merged)**: `{ignored_cfg}`")
+    lines.extend([
         "",
         "## Variants",
         "",
         "| Variant ID | Status | Saved Frames | JitterScale | MVScale | ReverseZ | FlipDepth | MVJitterCancel | VPTranspose | Tonemap | Exposure |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
+    ])
     for variant in variants:
         params = variant.get("parameters") or {}
         lines.append(

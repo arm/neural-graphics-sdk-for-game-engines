@@ -4,7 +4,7 @@ samples/third_party/astc	Source
 samples/third_party/fmt	src;include;support
 samples/third_party/glfw	src;include;CMake;deps/wayland
 samples/third_party/glm	glm
-samples/third_party/hwcpipe	backend;hwcpipe;device;cmake;third_party
+samples/third_party/hwcpipe	backend;hwcpipe;cmake;third_party
 samples/third_party/imgui	
 samples/third_party/ktx	include;lib;other_include;utils;LICENSES;external/basisu/encoder;external/basisu/transcoder;external/basisu/zstd;external/dfdutils;external/etcdec;external/lodepng
 samples/third_party/stb	

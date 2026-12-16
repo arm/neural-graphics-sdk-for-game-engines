@@ -148,6 +148,14 @@ class NFRUSample : public vkb::VulkanSampleC
 	bool                       use_fragment_path   = true;
 	bool                       enable_mv_hints     = false;
 	bool                       nfru_manage_history = true;
+	bool                       nfru_hdr            = false;
+	bool                       hdr_display_tonemap = true;
+	bool                       hdr_pq              = false;
+	float                      reference_white_nits = 203.0f;
+	float                      display_exposure    = 1.0f;
+	VkFormat                   color_format        = VK_FORMAT_R8G8B8A8_UNORM;
+	FfxApiSurfaceFormat        ffx_color_format    = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+	std::string                hdr_format_name     = "RGBA16F";
 	bool                       nfru_initialized{false};
 	bool                       nfru_has_successful_dispatch{false};
 	vkb::FfxMemoryUsageTracker memory_usage_tracker{};
@@ -184,9 +192,9 @@ class NFRUSample : public vkb::VulkanSampleC
 
 	// Realtime mode
 	std::unique_ptr<vkb::RenderPipeline> scene_pipeline;
-	vkb::TemporalForwardSubpass         *temporal_subpass        = nullptr;
-	vkb::sg::PerspectiveCamera          *camera                  = nullptr;
-	vkb::sg::Node                       *camera_node             = nullptr;
+	vkb::TemporalForwardSubpass *        temporal_subpass        = nullptr;
+	vkb::sg::PerspectiveCamera *         camera                  = nullptr;
+	vkb::sg::Node *                      camera_node             = nullptr;
 	float                                nfru_delta_time_seconds = 0.0f;
 	VkExtent2D                           render_extent{};
 
@@ -200,6 +208,7 @@ class NFRUSample : public vkb::VulkanSampleC
 	{
 		std::unique_ptr<vkb::core::BufferC> buffer;
 		bool                                need_save{false};
+		bool                                decode_pq{false};
 		uint64_t                            frame_number{0};
 		std::string                         output_dir;
 	};
@@ -213,9 +222,9 @@ class NFRUSample : public vkb::VulkanSampleC
 	std::string interp_output_dir{"result/nfru/interpolated"};
 
 	void create_readback_buffers(VkExtent2D extent, size_t count);
-	void copy_to_readback(vkb::core::CommandBufferC  &command_buffer,
+	void copy_to_readback(vkb::core::CommandBufferC & command_buffer,
 	                      const vkb::core::ImageView &source_view,
-	                      vkb::core::BufferC         &destination);
+	                      vkb::core::BufferC &        destination);
 	bool save_completed_readback(ReadbackSlot &slot, VkExtent2D extent);
 
 	// Dataset mode. The loader owns one color/depth/motion staging triplet per

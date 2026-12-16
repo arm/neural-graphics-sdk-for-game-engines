@@ -53,6 +53,20 @@ struct ffxCreateBackendVKDesc
     PFN_vkGetInstanceProcAddr  vkGetInstanceProcAddr;
 };
 
+#define FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES 0x00000008u
+
+/// Vulkan backend physical-device descriptor chained once via <c>header.pNext</c> for prerequisite queries.
+/// <c>vkInstance</c>, <c>vkPhysicalDevice</c>, and <c>vkGetInstanceProcAddr</c> must be non-null; handles and descriptors are not retained.
+typedef struct ffxQueryBackendVKPrerequisitesDesc
+{
+    ffxQueryDescHeader        header;                 ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES.
+    VkInstance                vkInstance;             ///< Non-null Vulkan instance created with the intended layers.
+    VkPhysicalDevice          vkPhysicalDevice;       ///< Non-null physical device used by the program.
+    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;  ///< Non-null function pointer to get instance procedure addresses.
+    uint32_t
+        instanceApiVersion;  ///< Application instance Vulkan version (pass VK_API_VERSION_1_0 if VkApplicationInfo::apiVersion was 0), or 0 when unavailable to use physical-device apiVersion.
+} ffxQueryBackendVKPrerequisitesDesc;
+
 #define FFX_API_EFFECT_ID_FGSC_VK 0x00040000u
 
 #define FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK 0x40001u
@@ -335,6 +349,8 @@ static inline FfxApiResourceDescription ffxApiGetImageResourceDescriptionVK(cons
     // Unordered access use
     if ((createInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0)
         resourceDescription.usage |= FFX_API_RESOURCE_USAGE_UAV;
+    if ((createInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
+        resourceDescription.usage |= FFX_API_RESOURCE_USAGE_RENDERTARGET;
 
     // Resource-specific supplemental use flags
     resourceDescription.usage |= additionalUsages;

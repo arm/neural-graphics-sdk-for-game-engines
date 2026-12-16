@@ -96,15 +96,30 @@ std::vector<uint8_t> StdFileSystem::read_chunk(const Path &path, size_t offset, 
 
 	auto size = stat_file(path).size;
 
-	if (offset + count > size)
+	if (offset > size || count > size - offset)
+	{
+		return {};
+	}
+
+	if (count == 0)
 	{
 		return {};
 	}
 
 	// read file contents
-	file.seekg(offset, std::ios::beg);
+	file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+	if (!file)
+	{
+		throw std::runtime_error("Failed to seek file for reading at path: " + path.string());
+	}
+
 	std::vector<uint8_t> data(count);
-	file.read(reinterpret_cast<char *>(data.data()), count);
+	file.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(count));
+	const auto bytes_read = file.gcount();
+	if (file.bad() || bytes_read < 0 || static_cast<size_t>(bytes_read) != count)
+	{
+		throw std::runtime_error("Failed to read file at path: " + path.string());
+	}
 
 	return data;
 }
@@ -113,7 +128,7 @@ void StdFileSystem::write_file(const Path &path, const std::vector<uint8_t> &dat
 {
 	// create directory if it doesn't exist
 	auto parent = path.parent_path();
-	if (!std::filesystem::exists(parent))
+	if (!parent.empty() && !std::filesystem::exists(parent))
 	{
 		create_directory(parent);
 	}
@@ -125,7 +140,16 @@ void StdFileSystem::write_file(const Path &path, const std::vector<uint8_t> &dat
 		throw std::runtime_error("Failed to open file for writing at path: " + path.string());
 	}
 
-	file.write(reinterpret_cast<const char *>(data.data()), data.size());
+	if (!data.empty())
+	{
+		file.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+	}
+
+	file.flush();
+	if (!file)
+	{
+		throw std::runtime_error("Failed to write file at path: " + path.string());
+	}
 }
 
 void StdFileSystem::remove(const Path &path)

@@ -208,6 +208,12 @@ void Astc::decode(BlockDim blockdim, VkExtent3D extent, const uint8_t *compresse
 	set_depth(decoded.dim_z);
 }
 
+namespace
+{
+// Serialize optional ASTC disk-cache operations across parallel GLTFLoader worker threads.
+std::mutex g_astc_cache_mutex;
+}        // namespace
+
 Astc::Astc(const Image &image) :
     Image{image.get_name()}
 {
@@ -229,11 +235,11 @@ Astc::Astc(const Image &image) :
 			LOGD("Device does not support ASTC format and cache is disabled. ASTC image {} will be decoded.", get_name())
 			return false;
 		}
+		std::lock_guard<std::mutex> lock(g_astc_cache_mutex);
 		try
 		{
 			if (!fs->exists(path))
 			{
-				LOGW("Device does not support ASTC format and cache file {} does not exist. ASTC image {} will be decoded.", path.string(), get_name())
 				return false;
 			}
 			else
@@ -244,6 +250,10 @@ Astc::Astc(const Image &image) :
 
 			auto copy_from_file = [fs, path](void *dst, size_t *offset, size_t content_size) {
 				const auto bin_content = fs->read_chunk(path, *offset, content_size);
+				if (bin_content.size() < content_size)
+				{
+					throw std::runtime_error("Unexpected end of ASTC cache file");
+				}
 				std::memcpy(dst, &bin_content[0], content_size);
 				*offset += content_size;
 			};
@@ -280,44 +290,64 @@ Astc::Astc(const Image &image) :
 
 			return true;
 		}
-		catch (const std::runtime_error &e)
+		catch (const std::exception &e)
 		{
-			LOGE("ERROR loading file {} from cache. Error: <{}>", path.string(), e.what())
-			// file is truncated
+			LOGW("Failed loading ASTC cache file {} (falling back to CPU decode): {}", path.string(), e.what())
+			// file is truncated or unreadable
 			return false;
 		}
 	};
 
-	auto save_to_file = [fs, file_cache_header, bytes_per_pixel, use_cache](const Path &path, uint8_t *dst_data, uint32_t width, uint32_t height, uint32_t depth) {
-		if (!use_cache)
+	auto save_to_file = [fs, file_cache_header, bytes_per_pixel, use_cache](const std::vector<Path> &candidate_paths, uint8_t *dst_data, uint32_t width, uint32_t height, uint32_t depth) {
+		if (!use_cache || candidate_paths.empty())
 		{
 			return;
 		}
-		try
+
+		auto image_size = width * height * depth * bytes_per_pixel;
+
+		std::vector<uint8_t> astc_file_content;
+		astc_file_content.reserve(sizeof(file_cache_header) + (3 * sizeof(std::uint32_t)) + image_size);
+
+		auto append_to_file = [](std::vector<uint8_t> &dst_file, const std::uint8_t *content, size_t content_size) {
+			dst_file.insert(dst_file.end(), content, content + content_size);
+		};
+
+		append_to_file(astc_file_content, (uint8_t *) &file_cache_header, sizeof(file_cache_header));
+		append_to_file(astc_file_content, (uint8_t *) &width, sizeof(uint32_t));
+		append_to_file(astc_file_content, (uint8_t *) &height, sizeof(uint32_t));
+		append_to_file(astc_file_content, (uint8_t *) &depth, sizeof(uint32_t));
+		append_to_file(astc_file_content, (uint8_t *) dst_data, image_size);
+
+		std::lock_guard<std::mutex> lock(g_astc_cache_mutex);
+		std::string                 last_error;
+		for (const auto &target_path : candidate_paths)
 		{
-			LOGI("Saving ASTC cache data to file: {}", path.string());
+			try
+			{
+				const Path parent = target_path.parent_path();
+				if (!parent.empty())
+				{
+					std::error_code ec;
+					std::filesystem::create_directories(parent, ec);
+					if (ec)
+					{
+						last_error = fmt::format("{}: {}", target_path.string(), ec.message());
+						continue;
+					}
+				}
 
-			auto image_size = width * height * depth * bytes_per_pixel;
-
-			std::vector<uint8_t> astc_file_content;
-			astc_file_content.reserve(sizeof(file_cache_header) + (3 * sizeof(std::uint32_t)) + image_size);
-
-			auto append_to_file = [](std::vector<uint8_t> &dst_file, const std::uint8_t *content, size_t content_size) {
-				dst_file.insert(dst_file.end(), content, content + content_size);
-			};
-
-			append_to_file(astc_file_content, (uint8_t *) &file_cache_header, sizeof(file_cache_header));
-			append_to_file(astc_file_content, (uint8_t *) &width, sizeof(uint32_t));
-			append_to_file(astc_file_content, (uint8_t *) &height, sizeof(uint32_t));
-			append_to_file(astc_file_content, (uint8_t *) &depth, sizeof(uint32_t));
-			append_to_file(astc_file_content, (uint8_t *) dst_data, image_size);
-
-			fs->write_file(path, astc_file_content);
+				LOGI("Saving ASTC cache data to file: {}", target_path.string());
+				fs->write_file(target_path, astc_file_content);
+				return;
+			}
+			catch (const std::exception &e)
+			{
+				last_error = fmt::format("{}: {}", target_path.string(), e.what());
+			}
 		}
-		catch (const std::runtime_error &e)
-		{
-			LOGE("ERROR: saving to file: {}\nError<{}>", path.string(), e.what())
-		}
+
+		LOGW("Unable to save optional ASTC cache file (continuing with in-memory decoded image): {}", last_error)
 	};
 
 	// Locate mip #0 in the KTX. This is the first one in the data array for KTX1s, but the last one in KTX2s!
@@ -325,10 +355,34 @@ Astc::Astc(const Image &image) :
 	                                   [](auto &mip) { return mip.level == 0; });
 	assert(mip_it != image.get_mipmaps().end() && "Mip #0 not found");
 
-	const std::string path = fmt::format("{}/{}.bin", ASTC_CACHE_DIRECTORY, uint64_t(key));
-
-	if (!can_load_from_file(path, get_mut_data(), mip_it->extent.width, mip_it->extent.height, mip_it->extent.depth))
+	const std::string cache_filename = fmt::format("{}.bin", uint64_t(key));
+	std::vector<Path> cache_paths;
+	cache_paths.emplace_back(Path(ASTC_CACHE_DIRECTORY) / cache_filename);
+	if (!fs->temp_directory().empty())
 	{
+		const Path fallback_path = fs->temp_directory() / ASTC_CACHE_DIRECTORY / cache_filename;
+		if (fallback_path != cache_paths.front())
+		{
+			cache_paths.emplace_back(fallback_path);
+		}
+	}
+
+	bool loaded_from_cache = false;
+	for (const auto &cache_path : cache_paths)
+	{
+		if (can_load_from_file(cache_path, get_mut_data(), mip_it->extent.width, mip_it->extent.height, mip_it->extent.depth))
+		{
+			loaded_from_cache = true;
+			break;
+		}
+	}
+
+	if (!loaded_from_cache)
+	{
+		if (use_cache)
+		{
+			LOGW("Device does not support ASTC format and cache file {} does not exist. ASTC image {} will be decoded.", cache_paths.front().string(), get_name())
+		}
 		// When decoding ASTC on CPU (as it is the case in here), we don't decode all mips in the mip chain.
 		// Instead, we just decode mip #0 and re-generate the other LODs later (via image->generate_mipmaps()).
 		const auto     blockdim = to_blockdim(image.get_format());
@@ -338,7 +392,7 @@ Astc::Astc(const Image &image) :
 
 		decode(blockdim, mip_it->extent, data_ptr, size);
 
-		save_to_file(path, get_mut_data().data(), mip_it->extent.width, mip_it->extent.height, mip_it->extent.depth);
+		save_to_file(cache_paths, get_mut_data().data(), mip_it->extent.width, mip_it->extent.height, mip_it->extent.depth);
 	}
 
 	update_hash(image.get_data_hash());

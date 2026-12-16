@@ -14,12 +14,12 @@ target_include_directories(arm_capture_${FFX_PLATFORM_NAME}
         # VK_ARM_data_graph) instead of a host engine's stock Vulkan headers.
         ${FFX_INCLUDE_PATH}/vulkan-headers
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/tinyexr/include
         ${FFX_SHARED_PATH}
         ${CMAKE_CURRENT_SOURCE_DIR}/../../../ffx-api/include)
 
 find_package(Vulkan REQUIRED)
 target_link_libraries(arm_capture_${FFX_PLATFORM_NAME} PRIVATE Vulkan::Headers ffx_logging)
-target_link_libraries(arm_capture_${FFX_PLATFORM_NAME} PRIVATE ffx_tinyexr)
 if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.0)
     target_link_libraries(arm_capture_${FFX_PLATFORM_NAME} PRIVATE stdc++fs)
 endif()
@@ -27,4 +27,8 @@ target_compile_definitions(arm_capture_${FFX_PLATFORM_NAME}
     PRIVATE
         FFX_CAPTURE_ENABLED=$<BOOL:${FFX_CAPTURE_ENABLED}>)
 
-set_target_properties(arm_capture_${FFX_PLATFORM_NAME} PROPERTIES FOLDER Components)
+set_target_properties(arm_capture_${FFX_PLATFORM_NAME} PROPERTIES
+    FOLDER Components
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)

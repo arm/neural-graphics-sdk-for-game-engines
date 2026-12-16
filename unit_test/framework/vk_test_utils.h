@@ -45,8 +45,9 @@ namespace unit_test::vk
         VkCommandPool                    commandPool      = VK_NULL_HANDLE;
         VkPhysicalDeviceMemoryProperties memoryProperties{};
         VulkanDeviceFeatures             enabledFeatures{};
-        PFN_vkGetInstanceProcAddr        getInstanceProcAddr = nullptr;
-        PFN_vkGetDeviceProcAddr          getDeviceProcAddr   = nullptr;
+        PFN_vkGetInstanceProcAddr        getInstanceProcAddr    = nullptr;
+        PFN_vkGetDeviceProcAddr          getDeviceProcAddr      = nullptr;
+        bool                             validationLayerEnabled = false;
     };
 
     struct Buffer
@@ -78,7 +79,7 @@ namespace unit_test::vk
                                         uint32_t&                                    selectedIndex,
                                         std::string*                                 errorMessage);
     bool        EnumerateVulkanDevices(std::vector<VulkanPhysicalDeviceInfo>& devices, std::string* errorMessage);
-    bool        InitializeVulkanContext(VulkanContext& context, std::string* errorMessage);
+    bool        InitializeVulkanContext(VulkanContext& context, std::string* errorMessage, bool enableValidation = false);
     void        DestroyVulkanContext(VulkanContext& context);
     bool        SupportsR11G11B10StorageImage(const VulkanContext& context);
     bool        CheckCommonNeuralShaderCapabilities(const VulkanContext& context,
@@ -103,7 +104,8 @@ namespace unit_test::vk
 
     bool ClearImage(VulkanContext& context, Image& image, const std::array<float, 4>& clearColor, std::string* errorMessage);
     bool RenderTriangle(VulkanContext& context, Image& image, std::string* errorMessage);
-    bool ReadbackRgba8Image(VulkanContext& context, Image& image, std::vector<uint8_t>& rgbaData, std::string* errorMessage);
+    // Read tightly packed texel bytes from RGBA8, RGBA16 float or supported packed 32-bit color images.
+    bool ReadbackColorImage(VulkanContext& context, Image& image, std::vector<uint8_t>& rgbaData, std::string* errorMessage);
 
     ffxCreateBackendVKDesc BuildBackendDesc(const VulkanContext& context);
     VkImageUsageFlags      GetOutputImageUsageFlags(bool usesCompute);

@@ -385,6 +385,19 @@ UNIT_TEST_CASE(capture, readback_descriptor)
     image.description.usage = FFX_RESOURCE_USAGE_DEPTHTARGET;
     UNIT_TEST_CHECK(arm::capture::vk::BuildImageReadbackDesc(image, imageDesc));
     UNIT_TEST_CHECK(imageDesc.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    UNIT_TEST_CHECK(imageDesc.barrierAspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+
+    image.state             = FFX_RESOURCE_STATE_DEPTH_STENCIL_READ;
+    image.description.usage = static_cast<FfxResourceUsage>(FFX_RESOURCE_USAGE_DEPTHTARGET | FFX_RESOURCE_USAGE_STENCILTARGET);
+    UNIT_TEST_CHECK(arm::capture::vk::BuildImageReadbackDesc(image, imageDesc));
+    UNIT_TEST_CHECK(imageDesc.currentLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    UNIT_TEST_CHECK(imageDesc.aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    UNIT_TEST_CHECK(imageDesc.barrierAspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+
+    image.description.usage = FFX_RESOURCE_USAGE_STENCILTARGET;
+    UNIT_TEST_CHECK(arm::capture::vk::BuildImageReadbackDesc(image, imageDesc));
+    UNIT_TEST_CHECK(imageDesc.aspect == VK_IMAGE_ASPECT_STENCIL_BIT);
+    UNIT_TEST_CHECK(imageDesc.barrierAspect == VK_IMAGE_ASPECT_STENCIL_BIT);
 
     FfxResource buffer{};
     buffer.resource         = reinterpret_cast<void*>(2);
@@ -3594,7 +3607,7 @@ UNIT_TEST_CASE(capture, config_revisions_must_increase)
 UNIT_TEST_CASE(capture, config_invalid_environment_start_frame_is_rejected)
 {
 #if defined(__ANDROID__)
-    MarkTestSkipped("uses desktop environment variables; Android property coverage is provided separately");
+    unit_test::MarkTestSkipped("uses desktop environment variables; Android property coverage is provided separately");
     return true;
 #else
     TestEnvScope scope(nullptr, nullptr, nullptr);
@@ -4529,7 +4542,7 @@ UNIT_TEST_CASE(capture, nfru_capture_frame)
         dispatch.frameID     = 2;
         prepare.commandList  = secondCommandBuffer;
         prepare.depth        = unit_test::vk::MakeApiImageResource(resizedDepth, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_READ);
-        if (!controller.BeginDispatchCapture(dispatch, prepare) ||
+        if (!controller.BeginDispatchCapture(dispatch, prepare, false, 2.5f) ||
             !controller.CompleteDispatchCapture(unit_test::vk::MakeFfxImageResource(output, FFX_RESOURCE_USAGE_UAV, FFX_RESOURCE_STATE_GENERIC_UAV, "output")))
         {
             failureReason = "NFRU controller failed the generated-frame capture";
@@ -4585,6 +4598,11 @@ UNIT_TEST_CASE(capture, nfru_capture_frame)
                 contents.find("\"DisplayResolutionMotionVectors\": true") == std::string::npos)
             {
                 failureReason = "NFRU metadata did not preserve atypical runtime values";
+                break;
+            }
+            if (contents.find("\"Exposure\": 1.0,") == std::string::npos || contents.find("\"Exposure\": 2.5,") == std::string::npos)
+            {
+                failureReason = "NFRU metadata did not preserve default and custom HDR exposure formatting";
                 break;
             }
         }

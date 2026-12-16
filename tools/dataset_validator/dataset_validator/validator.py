@@ -58,14 +58,13 @@ MAX_JITTER_VERIFY_PAIRS = 10
 MAX_MV_VERIFY_PAIRS = 8
 MAX_DEPTH_VERIFY_PAIRS = 6
 MIN_DEPTH_VERIFY_PAIRS = 2
-MAX_MOTION_VECTOR_SCALE = float(np.finfo(np.float32).max)
-MAX_METADATA_NUMBER = MAX_MOTION_VECTOR_SCALE
 MIN_TEMPORAL_WINDOW_SAMPLES = 8
 TEMPORAL_WINDOW_PHASE_FRACTION = 0.25
 MAX_TEMPORAL_WINDOW_CENTROID_WARNING = 0.20
 MAX_TEMPORAL_WINDOW_CENTROID_ERROR = 0.50
 MAX_REPEAT_FREQUENCY_CV_WARNING = 0.50
 JITTER_AXIS_EPSILON = 1e-8
+JITTER_RANGE_EPSILON_PIXELS = 1e-5
 MAX_EXPORTED_PHASE_SAMPLES = 64
 MAX_EXPORTED_FRAME_SAMPLES = 256
 
@@ -227,18 +226,26 @@ def _is_non_negative_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _is_finite_numeric_pair(value: Any) -> bool:
+def _is_finite_float32(value: Any) -> bool:
+    """Return whether value is a non-bool number that rounds to a finite float32."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
-        return (
-            isinstance(value, list) and len(value) == 2
-            and all(
-                isinstance(item, (int, float)) and not isinstance(item, bool)
-                and math.isfinite(item) and abs(item) <= MAX_MOTION_VECTOR_SCALE
-                for item in value
-            )
-        )
+        if not math.isfinite(value):
+            return False
+        # Values like 3.4028235e+38 (FLT_MAX formatted with %.8g) exceed
+        # float(np.finfo(np.float32).max) in float64 yet round back to finite FLT_MAX.
+        with np.errstate(over="ignore"):
+            return bool(np.isfinite(np.float32(value)))
     except OverflowError:
         return False
+
+
+def _is_finite_numeric_pair(value: Any) -> bool:
+    return (
+        isinstance(value, list) and len(value) == 2
+        and all(_is_finite_float32(item) for item in value)
+    )
 
 
 def _metadata_frame_index(frame_metadata: dict[str, Any]) -> int | None:
@@ -305,6 +312,8 @@ def _validate_camera_planes(
     metadata_path: Path,
     sequence: str,
     frame_number: int | None,
+    *,
+    depth_infinite: bool | None = None,
 ) -> None:
     relative_metadata_path = _relative_path(Path(report.dataset), metadata_path)
     for field_name in ("CameraNearPlane", "NearPlane", "CameraFarPlane", "FarPlane"):
@@ -319,22 +328,36 @@ def _validate_camera_planes(
         is_near = "Near" in field_name
         if numeric:
             numeric_value = float(value)
-            valid = numeric_value > 0.0 if is_near else numeric_value == -1.0 or numeric_value > 0.0
+            if is_near:
+                valid = numeric_value > 0.0
+            elif depth_infinite is True:
+                valid = True
+            elif depth_infinite is False:
+                valid = numeric_value > 0.0
+            else:
+                valid = numeric_value == -1.0 or numeric_value > 0.0
         else:
             valid = False
         if valid:
             continue
-        expected = "finite positive number" if is_near else "positive finite number or -1"
+        if is_near:
+            expected = "finite positive number"
+            remediation = f"Export the positive {field_name} value used for this capture."
+        elif depth_infinite is True:
+            expected = "finite number"
+            remediation = f"Export a finite {field_name} value."
+        elif depth_infinite is False:
+            expected = "finite positive number"
+            remediation = f"Export a positive finite {field_name} when DepthInfinite is false."
+        else:
+            expected = "positive finite number or -1"
+            remediation = f"Export a positive finite {field_name}, or -1 for an infinite far plane."
         _finding(
             report,
             "error",
             "metadata.camera_plane.invalid",
             f"Metadata field {field_name!r} is not a valid camera plane.",
-            (
-                f"Export the positive {field_name} value used for this capture."
-                if is_near
-                else f"Export a positive finite {field_name}, or -1 for an infinite far plane."
-            ),
+            remediation,
             sequence=sequence,
             frame=frame_number,
             path=relative_metadata_path,
@@ -485,6 +508,8 @@ def _validate_required_frame_fields(
     metadata_path: Path,
     sequence: str,
     required_fields: list[str],
+    *,
+    depth_infinite: bool | None = None,
 ) -> None:
     relative_metadata_path = _relative_path(Path(report.dataset), metadata_path)
     frames = metadata.get("Frames")
@@ -576,6 +601,7 @@ def _validate_required_frame_fields(
             metadata_path,
             sequence,
             frame_number if _is_non_negative_int(frame_number) else None,
+            depth_infinite=depth_infinite,
         )
 
 
@@ -1296,7 +1322,10 @@ def _validate_jitter(
         if resolved_source:
             source_counts[resolved_source] = source_counts.get(resolved_source, 0) + 1
         if include_distribution_quality and (
-            pixel_x < minimum or pixel_x > maximum or pixel_y < minimum or pixel_y > maximum
+            pixel_x < minimum - JITTER_RANGE_EPSILON_PIXELS
+            or pixel_x > maximum + JITTER_RANGE_EPSILON_PIXELS
+            or pixel_y < minimum - JITTER_RANGE_EPSILON_PIXELS
+            or pixel_y > maximum + JITTER_RANGE_EPSILON_PIXELS
         ):
             _finding(
                 report,
@@ -2890,15 +2919,19 @@ def _validate_sequence(
     while pending_values:
         field_path, value = pending_values.pop()
         if isinstance(value, dict):
-            pending_values.extend(
-                (f"{field_path}.{key}", item)
-                for key, item in value.items()
+            for key, item in reversed(value.items()):
                 # Per-frame motion scales already have checked float32 conversion and diagnostics.
-                if key != "MotionVectorScale" or not field_path.startswith("$.Frames[")
-            )
+                if key != "MotionVectorScale" or not field_path.startswith("$.Frames["):
+                    pending_values.append((f"{field_path}.{key}", item))
         elif isinstance(value, list):
-            pending_values.extend((f"{field_path}[{index}]", item) for index, item in enumerate(value))
-        elif isinstance(value, (int, float)) and abs(value) > MAX_METADATA_NUMBER:
+            for index in range(len(value) - 1, -1, -1):
+                pending_values.append((f"{field_path}[{index}]", value[index]))
+        elif (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and not (isinstance(value, float) and math.isnan(value))
+            and not _is_finite_float32(value)
+        ):
             report.complete_scan = False
             _finding(
                 report, "error", "metadata.number.out_of_range",
@@ -2937,6 +2970,24 @@ def _validate_sequence(
                 expected=key,
             )
 
+    depth_infinite: bool | None = None
+    if "DepthInfinite" in metadata:
+        raw_depth_infinite = metadata["DepthInfinite"]
+        if isinstance(raw_depth_infinite, bool):
+            depth_infinite = raw_depth_infinite
+        else:
+            _finding(
+                report,
+                "error",
+                "metadata.depth_infinite.invalid",
+                "DepthInfinite must be boolean when present.",
+                "Export true for an infinite far plane, or false for a finite far plane.",
+                sequence=sequence,
+                path=relative_metadata_path,
+                observed=raw_depth_infinite,
+                expected="boolean (legacy default: inferred from negative far plane)",
+            )
+
     _validate_camera_planes(
         report,
         metadata,
@@ -2944,6 +2995,7 @@ def _validate_sequence(
         metadata_path,
         sequence,
         None,
+        depth_infinite=depth_infinite,
     )
     frame_numbers = _metadata_frame_numbers(report, metadata, metadata_path, sequence)
     parsed_expected_frames = _parse_expected_frames_spec(
@@ -2955,6 +3007,7 @@ def _validate_sequence(
         metadata_path,
         sequence,
         required_frame,
+        depth_infinite=depth_infinite,
     )
     validated_target_resolution = _validate_target_resolution(
         report,

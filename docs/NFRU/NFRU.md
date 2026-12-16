@@ -1,10 +1,5 @@
 # Neural Frame Rate Upscaling
 
-## Dataset capture
-
-NFRU capture configuration, lifetime, synchronization, dataset layout, and
-replay constraints are documented in the [Dataset Capture guide](../Capture/Capture.md).
-
 Neural Frame Rate Upscaling (NFRU) is a deep‑learning–based frame interpolation technique that increases delivered frame rate between consecutive rendered frames. It combines engine-provided motion vectors, optical-flow–derived correspondence fields, and a neural network to produce temporally consistent and visually smooth interpolated frames. NFRU operates with a known, fixed additional frame of latency, making pacing predictable in real-time graphics on mobile.
 
 > NFRU can be used on its own or alongside an upscaler (such as NSS). When paired with an upscaler, the application renders at a reduced `renderSize`, upscales to `displaySize`, and NFRU generates one additional interpolated frame per rendered frame. When used standalone, `renderSize` and `displaySize` are simply set equal. In both cases NFRU produces one additional interpolated frame per rendered frame.
@@ -23,12 +18,14 @@ Neural Frame Rate Upscaling (NFRU) is a deep‑learning–based frame interpolat
       - [ffxCreateContext](#ffxcreatecontext)
       - [ffxDispatch](#ffxdispatch)
         - [Prepare Dispatch](#prepare-dispatch)
+          - [Motion-vector jitter cancellation](#motion-vector-jitter-cancellation)
         - [Dispatch](#dispatch)
         - [Resources](#resources)
       - [ffxQuery](#ffxquery)
       - [ffxConfigure](#ffxconfigure)
-    - [Runtime logging](#runtime-logging)
     - [Lifetime and synchronization](#lifetime-and-synchronization)
+    - [Runtime logging](#runtime-logging)
+    - [Dataset capture](#dataset-capture)
     - [Troubleshooting NFRU Integration](#troubleshooting-nfru-integration)
       - [Depth convention and disocclusion](#depth-convention-and-disocclusion)
       - [Motion-vector artifacts](#motion-vector-artifacts)
@@ -90,6 +87,97 @@ These header files need to be included:
 `#define FFX_CPU` must appear before the header includes so that the SDK selects the correct macros at compile time in some common headers.
 
 ### API Interface
+
+**HDR formats and encoding:** Enable `FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE`
+and use fragment postprocess. Supported input/output formats are:
+
+| API surface format | Vulkan format |
+|---|---|
+| `R16G16B16A16_FLOAT` | `VK_FORMAT_R16G16B16A16_SFLOAT` |
+| `B10G10R10A2_UNORM` | `VK_FORMAT_A2R10G10B10_UNORM_PACK32` |
+| `R10G10B10A2_UNORM` | `VK_FORMAT_A2B10G10R10_UNORM_PACK32` |
+
+Both source frames are mapped with the prepared frame's exposure for the
+RGBA8 optical-flow pair. Reconstruction maps linear samples and blends in FP32,
+then inversely maps and removes exposure before output; history stores unexposed
+linear color. Existing non-HDR routing remains unchanged. `R11G11B10_FLOAT` is not accepted with the HDR
+flag; its existing non-HDR optical-flow and history support is unchanged.
+
+`ffx::CreateContextDescFrameGenerationHdr` can be appended to the create chain
+when `FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE` is set. Its
+`colorEncoding` accepts `FFX_API_FG_COLOR_ENCODING_LINEAR` (the default without
+the extension) or `FFX_API_FG_COLOR_ENCODING_PQ_ST2084`. A format alone does not
+identify its transfer encoding. LINEAR packed UNORM values are limited to
+`[0, 1]`; selecting a packed format does not implicitly enable PQ.
+
+PQ means full-range SMPTE ST 2084 with Rec.2020 primaries. Supply
+`referenceWhiteNits`, for example `203.0f`: the shader decodes PQ to absolute
+nits and divides by this value before exposure and Karis tone mapping. Output
+is inversely mapped, divided by exposure, multiplied by reference white and
+encoded back to PQ. The SDK does not convert color primaries, remove engine
+pre-exposure or manage HDR swapchain metadata. These remain application
+responsibilities. `referenceWhiteNits` must be finite and positive and must
+allow `10000 / referenceWhiteNits <= 65504` for the linear history format;
+invalid values and unsupported encodings return parameter errors. The field
+is ignored for LINEAR.
+
+```cpp
+ffx::CreateContextDescFrameGenerationHdr hdr{};
+hdr.colorEncoding = FFX_API_FG_COLOR_ENCODING_PQ_ST2084;
+hdr.referenceWhiteNits = 203.0f;
+createFg.flags |= FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE;
+createFg.backBufferFormat = FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM;
+ffx::CreateContext(m_FrameGenContext, nullptr, createFg, hdr, backendDesc);
+```
+
+External PQ textures are decoded per texel before bilinear interpolation.
+Managed PQ history is unexposed `R16G16B16A16_FLOAT`, including on the first
+frame and reset; external history must instead use the context's original
+format and encoding. Internal decoded history uses hardware linear filtering.
+Packed outputs require `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` and optimal-tiling
+`VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT`; advertise the matching
+`FFX_API_RESOURCE_USAGE_RENDERTARGET` usage in the resource description.
+Packed LINEAR formats also require
+`VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT`; PQ samples external images
+with texel fetches and does not require hardware linear-filter support for the
+packed format.
+
+HDR `POSTPROCESS_COMPUTE` and `DEBUG_VIEW_COMPUTE` remain explicitly rejected.
+Compute output is not part of this initial HDR integration: a typed `rgb10_a2`
+storage image cannot represent both packed channel orders. Fragment format
+stores support both without requiring `shaderStorageImageWriteWithoutFormat`
+or a separate staging/format-store pipeline.
+
+`ffx::DispatchDescFrameGenerationPrepareHdr` belongs to the prepare chain, not
+the generation dispatch. Its `exposure` is a positive linear multiplier in the
+NSS convention, not an exposure value in stops. The application must align it
+with the input color's units and any engine pre-exposure. Missing or non-positive
+exposure selects `exp(2)` with one warning per context; NaN, infinities and values whose FP32
+reciprocal is not a finite normal value are parameter errors. Duplicate HDR extensions,
+extensions in the wrong operation, and HDR extensions with the HDR flag disabled
+are also parameter errors.
+
+Creation validates encoding without retaining the descriptor, and prepare snapshots exposure by value for
+its root `frameID`. Descriptor memory may be reused after the call; resource
+lifetimes still follow the synchronization rules below. Exposure changes do
+not rebuild pipelines or request a reset. The host equivalents are
+`ffxFrameInterpolationContextCreateWithHdr` (with
+`FfxFrameInterpolationHdrDescription`) and
+`ffxFrameInterpolationPrepareWithHdr`; existing entry points select defaults.
+The host HDR descriptor selects LINEAR or PQ and includes `referenceWhiteNits`.
+The prepared scalar, its reciprocal and conservative format working limits are
+uploaded together and consumed by the HDR shaders. Exposed values and decoded
+output are limited to the FP16 finite maximum `65504.0`. Context
+input/output formats and output dimensions must match; a failed parameter
+validation can be corrected and retried.
+
+PQ is bounded to 10000 nits; 10-bit quantization and the finite mapped working
+range limit accuracy, especially near peak luminance or at extreme exposures.
+PQ and HDR enablement use specialization IDs 2 and 1 respectively, while
+reference white and exposure are uniform parameters. No PQ precompiled shader
+permutation is added, and LINEAR/SDR pipelines specialize away PQ arithmetic.
+Capture records `GTColorSpace="PQ_ST2084"` and `ReferenceWhiteNits` for PQ
+resources, rather than mislabeling their encoded values as linear.
 
 NFRU uses the API defined in [ffx_api.h](../../ffx-api/include/ffx_api/ffx_api.h).
 
@@ -182,9 +270,9 @@ createFg.flags |= (FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE |
 ffx::ReturnCode retCode = ffx::CreateContext(m_FrameGenContext, nullptr, createFg, backendDesc);
 ```
 
-More details about [ffxApiCreateContextDescFrameGeneration](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L78):
+More details about [ffxApiCreateContextDescFrameGeneration](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L91):
 
-header.type: Must be [`FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L75).
+header.type: Must be [`FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L88).
 
 renderSize: The resolution at which the application renders the scene, before upscaling. For example `{1280, 720}`.
 
@@ -202,11 +290,11 @@ NFRU still downsamples color for optical flow and preprocessing, but does not ru
 
 displaySize: The resolution at which both rendered and generated frames are presented. When NFRU is used standalone it equals `renderSize`; when a preceding upscaler is used it is larger than `renderSize` (for example, a `{1280, 720}` renderSize with a `{2560, 1440}` displaySize corresponds to a 2x upscale).
 
-backBufferFormat: The surface format of the backbuffer, one of the values from `FfxApiSurfaceFormat` (for example `FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM`). It should match the format reported by your swap chain.
+backBufferFormat: The surface format of the backbuffer, one of the values from `FfxApiSurfaceFormat` (for example `FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM` for SDR, or `FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT` when `FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE` is set). It must match the format of `presentColor` and `outputs[0]`; when NFRU runs on linear HDR buffers before tone mapping and display conversion, this format can differ from an SDR swap chain format.
 
 initialViewProjection: Frame interpolation needs the view-projection matrices of both the frame before and the frame after each interpolated frame. At context creation there is no previous frame yet, so this field seeds the matrix of the frame preceding the first interpolation; pass the same matrix you will use for the first rendered frame.
 
-flags: A bitwise-OR of values from enum [`FfxApiCreateContextFramegenerationFlags`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L39). They fall into two groups:
+flags: A bitwise-OR of values from enum [`FfxApiCreateContextFramegenerationFlags`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L44). They fall into two groups:
 
 - **Input-description flags** describe how your depth, motion-vector and color inputs are laid out (inverted depth, infinite far plane, HDR color, display-resolution or jitter-cancelled motion vectors). Set these to match how your engine produces its buffers.
 - **Scheduling flags** (the `*_COMPUTE` bits) select compute jobs for individual pipeline stages. When a compute bit is unset, the corresponding stage uses its default fragment job.
@@ -228,6 +316,7 @@ flags: A bitwise-OR of values from enum [`FfxApiCreateContextFramegenerationFlag
 |FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS| Enables generation and use of optical-flow motion vector hints. |
 |FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH|A bit indicating that the SDK manages the previous depth internally. When set, the SDK allocates and ping-pongs the depthTm1 resource; when not set, the user must supply depthTm1 on each dispatch.|
 |FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR|A bit indicating that the SDK manages the previous color internally. When set, the SDK allocates and ping-pongs the colorTm1 resource; when not set, the user must supply colorTm1 on each dispatch.|
+|FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT|Disable 16-bit Frame Interpolation shader permutations and force FP32. When unset, FP16 permutations are selected on devices that support them.|
 
 Compute flags for enabled Frame Interpolation stages require a library built
 with `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON`. If debug view is
@@ -247,21 +336,21 @@ both `FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE` and
 `FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE`. Setting only one still selects
 a fragment path that requires the feature.
 
-NFRU selects FP16 shader permutations when `fp16Supported` reports physical-device support. On Vulkan, applications must enable `shaderFloat16`, `storageBuffer16BitAccess`, and `uniformAndStorageBuffer16BitAccess` when creating `VkDevice`; `fp16Supported` cannot report which optional features were enabled. NFRU does not expose a context flag to force FP32.
+When `FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT` is unset, NFRU selects FP16 Frame Interpolation shader permutations when `fp16Supported` reports physical-device support and otherwise falls back to FP32. On Vulkan, applications using the FP16 default must enable `shaderFloat16`, `storageBuffer16BitAccess`, and `uniformAndStorageBuffer16BitAccess` when creating `VkDevice`; `fp16Supported` cannot report which optional features were enabled on an externally created device. Set `FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT` to force FP32 Frame Interpolation shader permutations when those features are not enabled or when higher intermediate shader precision is required (see [Choosing SDK configuration](../user_guide.md#choosing-sdk-configuration)).
 
-When FP16 is supported, the frame-interpolation shader-blob accessor selects
-16-bit variants for internal passes where those variants are defined. They do
-not change caller-supplied resource formats or the INT8 data graph. FP16
-rounding can change reconstruction pixels relative to FP32; bit-identical
-results and a universal per-pixel FP16-to-FP32 error bound are not promised.
+When FP16 is selected, the frame-interpolation shader-blob accessor uses
+16-bit variants for internal passes where those variants are defined. Neither
+FP16 nor `FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT` changes caller-supplied
+resource formats or the INT8 data graph. FP16 rounding can change
+reconstruction pixels relative to FP32; bit-identical results and a universal
+per-pixel FP16-to-FP32 error bound are not promised.
 
-The SDK's precompiled frame-interpolation shaders use a Vulkan specialization
-constant for motion-vector jitter cancellation. The built-in backend supplies
-its value when creating pipelines; custom backends using these blobs must
-follow the [migration note](../migration_note.md#common-changes-since-111). Shader
-integrators can still define
-`FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS` explicitly for a
-compile-time variant.
+Frame-interpolation shaders use Vulkan specialization constants
+`FFX_ARM_FRAMEINTERPOLATION_OPTION_JITTER_MOTION_VECTORS` (SpecId 0) for
+motion-vector jitter cancellation and
+`FFX_ARM_FRAMEINTERPOLATION_OPTION_HDR_ENABLED` (SpecId 1) for linear HDR.
+Both default to `0u`. The Vulkan backend sets their values from the
+corresponding context flags when creating pipelines.
 
 NFRU does not promise bit-identical output across devices, drivers, shader
 compilers, precision paths, or execution modes. Validate image quality with
@@ -338,11 +427,11 @@ If an engine uses row-vector math or row-major storage, transpose or repack the 
 
 Math convention and memory layout are independent dimensions. Switching the vector side also transposes the logical matrix, so `column-vector math + row-major storage` and `row-vector math + column-major storage` can describe the same transform when the transpose is applied consistently. This explains why an integration may appear to work after changing both conventions together. It is not a second NFRU input contract: the SDK still expects the canonical column-vector/column-major raw representation above. For the SDK's canonical pair, the corresponding dual reading is row-vector math with row-major storage.
 
-More details about [ffxApiDispatchDescFrameGenerationPrepare](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L150):
+More details about [ffxApiDispatchDescFrameGenerationPrepare](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L187):
 
 | Field | Description |
 |-------|-------------|
-| `header.type` | Must be [`FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L147). |
+| `header.type` | Must be [`FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L184). |
 | `frameID` | Identifier used to select internal resources. Must increment by exactly 1 each frame; any other delta resets the frame generation logic. The prepare and dispatch of the same frame must use the same `frameID`. For example, `100 -> 101 -> 102` is valid, while `100 -> 105` resets the internal history and degrades interpolation quality. |
 | `commandList` | The command list to record frame generation commands into. |
 | `jitterOffset` | The sample-position offset in `renderSize` pixels, not MV/depth or display pixels. Use the same convention and jitter as your upscaler for the matching `frameID`, for example `{0.13f, -0.27f}`. Each output pixel at `x` samples the unjittered image at `x + jitter`; equivalently, a point whose unjittered position is `p` is rasterized at `p - jitter`. Here, `x`, `p`, and `jitter` use the same render-pixel coordinate system. If you do not jitter the camera, pass `{0, 0}`. |
@@ -392,11 +481,11 @@ dispatchDesc.frameID                    = currentFrameID;
 ffx::ReturnCode retCode = ffx::Dispatch(m_FrameGenContext, dispatchDesc);
 ```
 
-More details about [ffxApiDispatchDescFrameGeneration](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L110):
+More details about [ffxApiDispatchDescFrameGeneration](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L148):
 
 | Field | Description |
 |-------|-------------|
-| `header.type` | Must be [`FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L107). |
+| `header.type` | Must be [`FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L145). |
 | `commandList` | The command list on which to register frame generation commands. |
 | `presentColor` | The current frame's presentation color image, used as the source for frame generation. It is a display-resolution image, typically the swap chain image you are about to present. |
 | `outputs` | The destination image(s) that receive the generated frame(s), one entry per generated frame. With `numGeneratedFrames = 1`, only `outputs[0]` is used. Each output must be a display-resolution image matching `presentColor`'s format and coordinate system. |
@@ -413,7 +502,7 @@ Reset does not waive the required previous-colour or previous-depth resource bin
 **Fragment-pass image usage:** When using fragment stages, do not add
 `VK_IMAGE_USAGE_STORAGE_BIT` to external images that are only sampled or used as color/depth
 attachments, including `depth` and `motionVectors`. Use attachment and sampled usages that
-match the application's access pattern. This lets eligible images retain AFBC compression on
+match the application's access pattern. This lets eligible images retain Arm Frame Buffer Compression ([AFBC](../user_guide.md#terminology)) on
 Mali GPUs. Add storage-image usage only for resources that the compute path accesses as
 storage images.
 
@@ -438,30 +527,40 @@ for compute postprocess/debug. Inputs and external histories must support
 their sampled access, and `presentColor` must support transfer-source access
 for reset copies. Supply accurate resource descriptions and current states.
 
-### Lifetime and synchronization
-
-Calls on one context are thread-affine and must be externally serialized by
-its owning thread. Prepare copies descriptor values but borrows native
-resources; keep those resources alive through the matching dispatch and GPU
-completion. Record and execute prepare/dispatch work in order. Separate
-command buffers or queues require application-provided synchronization.
-
-Keep the Vulkan device, command buffers, input/output images, history, and
-allocator callback functions/user data valid for their use. Wait for all GPU
-work using the context before destruction. `fpMessage` is synchronous; retain
-its implementation until destruction, consume message text during the call,
-and do not throw or re-enter the active context. See
-[Dataset Capture](../Capture/Capture.md) for capture-specific failure and
-shutdown requirements.
-
 #### ffxQuery
 
-NFRU provides the following memory query types:
+NFRU provides the following query types:
 
 | Query type | Data structure | Description |
 |------------|----------------|-------------|
-| [`FFX_API_QUERY_DESC_TYPE_FG_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L214) | `ffxApiQueryDescFrameGenerationGetGPUMemoryUsage` | Get GPU memory usage tracked by the NFRU context. |
-| [`FFX_API_QUERY_DESC_TYPE_FG_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L224) | `ffxApiQueryDescFrameGenerationGetCPUMemoryUsage` | Get current and peak CPU heap memory requested through the NFRU context's tracked allocator. |
+| [`FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L263) | `ffxApiQueryDescFrameGenerationPrerequisites` | Query physical-device baseline prerequisites without a context. |
+| [`FFX_API_QUERY_DESC_TYPE_FG_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L240) | `ffxApiQueryDescFrameGenerationGetGPUMemoryUsage` | Get GPU memory usage tracked by the NFRU context. |
+| [`FFX_API_QUERY_DESC_TYPE_FG_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L250) | `ffxApiQueryDescFrameGenerationGetCPUMemoryUsage` | Get current and peak CPU heap memory requested through the NFRU context's tracked allocator. |
+
+To query whether a physical device meets NFRU baseline prerequisites before creating a `VkDevice` or frame generation context:
+
+```cpp
+FfxApiPrerequisiteResult prereq{};
+ffx::QueryDescFrameGenerationPrerequisites queryDesc{};
+queryDesc.pOutResult = &prereq;
+
+ffx::QueryBackendVKPrerequisitesDesc backendPrereq{};
+backendPrereq.vkInstance = getVulkanInstance();
+backendPrereq.vkPhysicalDevice = getVulkanPhysicalDevice();
+backendPrereq.vkGetInstanceProcAddr = vkGetInstanceProcAddr; //vulkan function pointer
+backendPrereq.instanceApiVersion = appApiVersion; // 0 uses physicalDevice apiVersion
+
+ffx::ReturnCode retCode = ffx::Query(queryDesc, backendPrereq);
+```
+
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L263) by `ffx::QueryDescFrameGenerationPrerequisites`, and `backendPrereq.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES`](../../ffx-api/include/ffx_api/vk/ffx_api_vk.h#L56) by `ffx::QueryBackendVKPrerequisitesDesc`. `prereq` reports the baseline capability status:
+
+| Field | Description |
+|-------|-------------|
+| `support` | One of `FfxApiPrerequisiteSupport`: `UNSUPPORTED` (`0`), `SUPPORTED` (`1`), or `PARTIAL` (`2` when runnable with FP32 fallback or explicit compute stage flags). |
+| `reasons` | Bitwise OR of `FfxApiPrerequisiteReasonFlags` identifying unmet or degraded categories; `0` when `SUPPORTED`. |
+
+Descriptors and handles are not retained after `ffx::Query` returns, and concurrent queries are thread-safe. Set `instanceApiVersion` to the application's Vulkan instance version (pass `VK_API_VERSION_1_0` if `VkApplicationInfo::apiVersion` was `0`, which is rejected as below the Vulkan 1.1 instance minimum), or `0` when the host cannot query the instance version; the physical device itself requires Vulkan 1.3 or later, while Vulkan 1.1/1.2 instances on Vulkan 1.3+ GPUs are probed via KHR extension structures. In addition to tensor, data-graph, and shader capabilities, this query checks `VK_ARM_data_graph_optical_flow`, compatible output grid sizes, and optical-flow support on a neural-capable queue family; target resolution bounds are still validated against the device's optical-flow `min`/`max` limits during `ffxCreateContext`. Unmet or `PARTIAL` prerequisites emit a `WARNING` record to the [built-in sink](../user_guide.md#diagnostics-and-memory); `SUPPORTED` emits an `INFO` record (auxiliary data-graph dependencies such as `VK_EXT_shader_replicated_composites` and `VK_KHR_deferred_host_operations` are logged at `INFO` rather than gating support so desktop emulation layers remain supported). Enable the required extensions and features during `VkDevice` creation as described in the [compatibility matrix](../compatibility_matrix.md#vulkan-runtime-requirements).
 
 To query NFRU's internal GPU memory usage after creating the frame generation context:
 
@@ -472,7 +571,7 @@ queryDesc.gpuMemoryUsageFrameGeneration = &vramUsage;
 ffx::ReturnCode retCode = ffx::Query(m_FrameGenContext, queryDesc);
 ```
 
-`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_FG_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L214) by `ffx::QueryDescFrameGenerationGetGPUMemoryUsage`. `vramUsage` contains the combined usage of the optical flow, frame interpolation, and shared NFRU resources:
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_FG_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L240) by `ffx::QueryDescFrameGenerationGetGPUMemoryUsage`. `vramUsage` contains the combined usage of the optical flow, frame interpolation, and shared NFRU resources:
 
 | Field | Description |
 |-------|-------------|
@@ -496,7 +595,7 @@ queryDesc.cpuMemoryUsageFrameGeneration = &heapUsage;
 ffx::ReturnCode retCode = ffx::Query(m_FrameGenContext, queryDesc);
 ```
 
-`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_FG_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L224) by `ffx::QueryDescFrameGenerationGetCPUMemoryUsage`. `heapUsage` contains CPU heap bytes requested through the NFRU context's tracked allocator:
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_FG_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L250) by `ffx::QueryDescFrameGenerationGetCPUMemoryUsage`. `heapUsage` contains CPU heap bytes requested through the NFRU context's tracked allocator:
 
 | Field | Description |
 |-------|-------------|
@@ -526,13 +625,13 @@ if(bEnableDebugChecking)
 ffx::ReturnCode retCode = ffx::Configure(m_FrameGenContext, configDesc);
 ```
 
-header.type: Must be [`FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L126).
+header.type: Must be [`FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION`](../../ffx-api/include/ffx_api/ffx_framegeneration.h#L164).
 
 flags: `FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW` enables the debug view. `FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING` enables verbose per-frame runtime logs. `FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` selects the manual dispatch path used by the NFRU sample.
 
 The CMake option `FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW` defaults to `ON`. Setting `-DFRAMEINTERPOLATION_ENABLE_DEBUG_VIEW=OFF` omits frame-interpolation debug-view shaders and pipeline creation while keeping public ABI structures and constant-buffer layouts unchanged. In an `OFF` build, `ffxConfigure` ignores `FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW`, and `ffxFrameInterpolationDispatch` ignores `FFX_FRAMEINTERPOLATION_DISPATCH_DRAW_DEBUG_VIEW`. Both continue normal processing and emit a warning through the registered message callback and SDK log sink on the first such request per context. Other logs and successful calls do not reset this warning state. Caller descriptors are not modified, and unrelated configuration or dispatch errors are still returned normally.
 
-When the debug view is enabled, the output is split into a 3x3 grid of internal surfaces ("tm1" means "time minus 1", the previous frame; "tp1" means "time plus 1", the next frame), which is useful for diagnosing interpolation artifacts:
+When `frameGenerationEnabled` is `true` and the debug view is enabled, the output is split into a 3x3 grid of internal surfaces ("tm1" means "time minus 1", the previous frame; "tp1" means "time plus 1", the next frame), which is useful for diagnosing interpolation artifacts (when `frameGenerationEnabled` is `false`, swapchain presentation stays in passthrough mode and does not run or display the debug view):
 
 |  | Column 1 | Column 2 | Column 3 |
 |--|----------|----------|----------|
@@ -545,6 +644,22 @@ are not raw resource dumps. Depth and mask tiles use the red channel. The
 ninth tile samples the current presentation color and overlays the TP1 dynamic
 mask. Use captured raw inputs as well as these tiles when validating formats
 and depth conventions.
+
+### Lifetime and synchronization
+
+Calls on one context are thread-affine and must be externally serialized by
+its owning thread. Prepare copies descriptor values but borrows native
+resources; keep those resources alive through the matching dispatch and GPU
+completion. Record and execute prepare/dispatch work in order. Separate
+command buffers or queues require application-provided synchronization.
+
+Keep the Vulkan device, command buffers, input/output images, history, and
+allocator callback functions/user data valid for their use. Wait for all GPU
+work using the context before destruction. `fpMessage` is synchronous; retain
+its implementation until destruction, consume message text during the call,
+and do not throw or re-enter the active context. See
+[Dataset Capture](../Capture/Capture.md) for capture-specific failure and
+shutdown requirements.
 
 ### Runtime logging
 
@@ -561,6 +676,11 @@ ffx::Configure(m_FrameGenContext, configDesc);
 ```
 
 Per-frame records use `ctx_id` and `frame_id` and summarize resources, reset state, OF/FI stages, and CPU-side scheduling time. `cpu_*_us` fields do not measure GPU or neural execution. Prepare and Dispatch must use the same frame ID, with one pending Prepare per context. Input-validation errors may be corrected and retried; after an OF/FI backend failure, discard the command list and recreate the context. The SDK reports required fallback but does not perform it.
+
+### Dataset capture
+
+NFRU capture configuration, lifetime, synchronization, dataset layout, and
+replay constraints are documented in the [Dataset Capture guide](../Capture/Capture.md).
 
 ### Troubleshooting NFRU Integration
 
@@ -616,7 +736,9 @@ Implementation note: samplerless integer fetches in the warp, preprocess, and po
 
 ## Limitations
 
-- Only quantized data graphs are supported.
+- Only quantized data graphs are supported. See the
+  [VGF custom model replacement guide](../vgf_model_replacement.md) when
+  replacing or retraining the NFRU `.vgf` model (`nfru_v2_0_0_int8.vgf`).
 
 ---
 
@@ -636,6 +758,8 @@ the generated output is a copy of the current frame rather than an
 interpolation. Avoid treating that duplicate as an additional temporal sample.
 
 Maintain consistent frame pacing to avoid judder. Do not present both frames at identical timestamps.
+
+The SDK provides a reference implementation. See the [single-module frame pacing integration guide](NFRU_Vulkan_Layer_Integration.md).
 
 ---
 

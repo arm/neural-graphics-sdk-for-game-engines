@@ -41,6 +41,28 @@ namespace arm::capture
             return value == kOverlongConfigValue;
         }
 
+#if !defined(__ANDROID__)
+        const char* ReadDesktopEnvironmentVariable(const char* name)
+        {
+            if (!name || !name[0])
+                return nullptr;
+#ifdef _WIN32
+            static thread_local char valueBuffer[kMaxCaptureConfigValueLength + 1];
+            size_t                   requiredSize = 0;
+            if (getenv_s(&requiredSize, nullptr, 0, name) != 0 || requiredSize == 0)
+                return nullptr;
+            if (requiredSize > sizeof(valueBuffer))
+                return kOverlongConfigValue;
+            if (getenv_s(&requiredSize, valueBuffer, sizeof(valueBuffer), name) != 0)
+                return nullptr;
+            return valueBuffer;
+#else
+            const char* value = std::getenv(name);
+            return !value ? nullptr : (IsBoundedConfigValue(value) ? value : kOverlongConfigValue);
+#endif
+        }
+#endif
+
         bool ParseUint32(const char* value, uint32_t& output)
         {
             if (!value || !value[0])
@@ -173,8 +195,7 @@ namespace arm::capture
         const int environmentLength = std::snprintf(environmentName, sizeof(environmentName), "%s%s", prefix_.c_str(), environmentSuffix);
         if (environmentLength <= 0 || static_cast<size_t>(environmentLength) >= sizeof(environmentName))
             return nullptr;
-        const char* value = std::getenv(environmentName);
-        return !value ? nullptr : (IsBoundedConfigValue(value) ? value : kOverlongConfigValue);
+        return ReadDesktopEnvironmentVariable(environmentName);
 #endif
     }
 
@@ -266,7 +287,7 @@ namespace arm::capture
         static char propertyValue[PROP_VALUE_MAX];
         const char* ratioValue = __system_property_get(kAndroidPoolHostVisibleRatioProperty, propertyValue) > 0 ? propertyValue : nullptr;
 #else
-        const char* ratioValue = std::getenv(kDesktopPoolHostVisibleRatioEnvironment);
+        const char* ratioValue = ReadDesktopEnvironmentVariable(kDesktopPoolHostVisibleRatioEnvironment);
 #endif
         if (!IsBoundedConfigValue(ratioValue))
             ratioValue = nullptr;
@@ -289,7 +310,7 @@ namespace arm::capture
             static char propertyValue[PROP_VALUE_MAX];
             const char* value = __system_property_get(kAndroidPerformanceProperty, propertyValue) > 0 ? propertyValue : nullptr;
 #else
-            const char* value = std::getenv(kDesktopPerformanceEnvironment);
+            const char* value = ReadDesktopEnvironmentVariable(kDesktopPerformanceEnvironment);
 #endif
             return ParseCapturePerformanceEnabled(value);
         }();

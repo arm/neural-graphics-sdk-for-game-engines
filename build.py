@@ -9,8 +9,10 @@ Supports Windows, Linux x64, Linux ARM64, and Android builds.
 """
 
 import argparse
+import csv
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,6 +21,8 @@ from pathlib import Path
 
 
 DOCKER_SUPPORTED_BACKENDS = {"vk_linux_x64", "vk_linux_arm", "vk_android_arm"}
+MINIMUM_CMAKE_VERSION = (3, 23, 0)
+LFS_POINTER_HEADER = b"version https://git-lfs.github.com/spec/v1"
 
 
 def printf(*args, **kwargs):
@@ -47,7 +51,7 @@ def get_default_backend():
         return "vk_linux_x64"
 
 
-def get_build_dir(backend, build_type):
+def get_build_dir(backend, build_type, export_compile_commands=False):
     """Generate a shared Windows build tree or a per-type build tree."""
     if "android" in backend:
         return f"build_android_aarch64/{build_type}"
@@ -56,9 +60,56 @@ def get_build_dir(backend, build_type):
     elif "linux_x64" in backend:
         return f"build_linux_x64/{build_type}"
     elif "windows" in backend:
+        if export_compile_commands:
+            return f"build_compile_commands/{build_type}"
         return "build"
     else:
         return f"build_{backend}/{build_type}"
+
+
+def _extract_explicit_cmake_generator(cmake_args):
+    """Return the generator name passed via -G in cmake_args, or None."""
+    args_list = list(cmake_args or [])
+    generator = None
+    i = 0
+    while i < len(args_list):
+        token = args_list[i]
+        if token == "-G":
+            if i + 1 < len(args_list):
+                generator = args_list[i + 1].strip()
+                i += 2
+                continue
+            return ""
+        if token.startswith("-G") and len(token) > 2:
+            generator = token[2:].lstrip("=").strip()
+        i += 1
+    return generator
+
+
+def _is_multi_config_generator(generator_name):
+    """Return True if the CMake generator is multi-configuration."""
+    if not generator_name:
+        return False
+    lowered = generator_name.lower()
+    return (
+        lowered.startswith("visual studio")
+        or lowered == "xcode"
+        or "multi-config" in lowered
+    )
+
+
+def _read_cached_cmake_generator(build_dir):
+    """Return CMAKE_GENERATOR from an existing CMakeCache.txt if present."""
+    cache_file = Path(build_dir) / "CMakeCache.txt"
+    try:
+        if not cache_file.is_file():
+            return None
+        for line in cache_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("CMAKE_GENERATOR:INTERNAL="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        return None
+    return None
 
 
 def run_command(cmd, description, cwd=None):
@@ -110,6 +161,206 @@ def _read_cmake_cache_var(build_dir, name):
             if separator and key.partition(":")[0] == name:
                 return value
     return None
+
+
+def _tool_version(command, pattern):
+    """Probe a tool without a shell; reject failed, timed-out or unrecognized output."""
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        raise ValueError(f"Cannot run {command[0]}: {error}") from error
+    output = result.stdout + result.stderr
+    if result.returncode != 0:
+        raise ValueError(
+            f"{command[0]} exited with code {result.returncode}: {output.strip()}"
+        )
+    match = re.search(pattern, output)
+    if not match:
+        raise ValueError(f"Cannot determine the version of {command[0]}: {output.strip()}")
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def _sample_dependency_errors(script_dir):
+    """Check dependency roots and materialized paths from the existing fetch manifests."""
+    manifest = script_dir / "samples" / "third_party" / "manifest.tsv"
+    sparse_manifest = manifest.parent / "sparse.tsv"
+    sparse_paths = {}
+    with sparse_manifest.open(encoding="utf-8", newline="") as stream:
+        rows = csv.DictReader(stream, delimiter="\t")
+        if not rows.fieldnames or not {"path", "sparse_paths"}.issubset(rows.fieldnames):
+            raise ValueError(f"Invalid sample sparse manifest: {sparse_manifest}")
+        for row in rows:
+            if not row["path"] or row["sparse_paths"] is None:
+                raise ValueError(f"Invalid sample sparse path in {sparse_manifest}")
+            sparse_paths[row["path"]] = [
+                path for path in row["sparse_paths"].split(";") if path
+            ]
+    missing = []
+    with manifest.open(encoding="utf-8", newline="") as stream:
+        rows = csv.DictReader(stream, delimiter="\t")
+        if not rows.fieldnames or "path" not in rows.fieldnames:
+            raise ValueError(f"Invalid sample dependency manifest: {manifest}")
+        for row in rows:
+            relative_path = row["path"]
+            if not relative_path:
+                raise ValueError(f"Missing dependency path in {manifest}")
+            dependency = script_dir / relative_path
+            required_paths = [dependency] + [
+                dependency / path for path in sparse_paths.get(relative_path, [])
+            ]
+            for required in required_paths:
+                if not required.is_dir() or not any(
+                    entry.name != ".git" for entry in required.iterdir()
+                ):
+                    missing.append(required.relative_to(script_dir).as_posix())
+                    if required == dependency:
+                        break
+    return missing
+
+
+def check_environment(args, script_dir):
+    """Fail before build side effects, checking only prerequisites for the selected target."""
+    windows_host = platform.system().lower() == "windows"
+    errors = []
+    cmake_help = (
+        'Install CMake 3.23 or later and add its bin directory to PATH:\n'
+        '    $env:PATH = "C:\\path\\to\\cmake\\bin;$env:PATH"'
+        if windows_host else
+        'Install CMake 3.23 or later and add its bin directory to PATH:\n'
+        '    export PATH="/path/to/cmake/bin:$PATH"'
+    )
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        errors.append(f"CMake not found on PATH. {cmake_help}")
+    else:
+        try:
+            version = _tool_version(
+                [cmake, "--version"], r"cmake version (\d+)\.(\d+)(?:\.(\d+))?",
+            )
+            if version < MINIMUM_CMAKE_VERSION:
+                errors.append(f"CMake {'.'.join(map(str, version))} is too old. {cmake_help}")
+        except ValueError as error:
+            errors.append(f"{error}. {cmake_help}")
+
+    try:
+        _, effective_generator, _, _ = resolve_cmake_generator(
+            args.backend,
+            export_compile_commands=getattr(args, "export_compile_commands", False),
+            cmake_args=getattr(args, "cmake_args", None),
+        )
+    except ValueError as error:
+        errors.append(str(error))
+        effective_generator = None
+
+    if (effective_generator or "").lower().startswith("ninja"):
+        if shutil.which("ninja") is None:
+            ninja_help = (
+                'Install Ninja and add its directory to PATH:\n'
+                '    $env:PATH = "C:\\path\\to\\ninja;$env:PATH"'
+                if windows_host else
+                'Install Ninja (Debian/Ubuntu: sudo apt-get install ninja-build), '
+                'or add it to PATH:\n    export PATH="/path/to/ninja:$PATH"'
+            )
+            errors.append(f"Ninja not found on PATH. {ninja_help}")
+
+    android_ndk = None
+    if "android" in args.backend:
+        ndk_help = (
+            'Install the Android NDK and point ANDROID_NDK at its root:\n'
+            '    $env:ANDROID_NDK = "C:\\path\\to\\android-sdk\\ndk\\28.2.13676358"'
+            if windows_host else
+            'Install the Android NDK and point ANDROID_NDK at its root:\n'
+            '    export ANDROID_NDK="/path/to/android-sdk/ndk/28.2.13676358"'
+        )
+        raw_ndk = os.environ.get("ANDROID_NDK") or os.environ.get("NDK_ROOT")
+        if not raw_ndk:
+            errors.append(f"ANDROID_NDK or NDK_ROOT is not set. {ndk_help}")
+        else:
+            try:
+                android_ndk = Path(raw_ndk).expanduser().resolve()
+                toolchain = android_ndk / "build" / "cmake" / "android.toolchain.cmake"
+                if not android_ndk.is_dir() or not toolchain.is_file():
+                    errors.append(
+                        f"Invalid Android NDK ({raw_ndk}); toolchain not found: {toolchain}. "
+                        f"ANDROID_NDK takes precedence over NDK_ROOT. {ndk_help}"
+                    )
+            except (OSError, ValueError) as error:
+                errors.append(f"Invalid Android NDK ({raw_ndk}): {error}. {ndk_help}")
+
+        if args.build_samples:
+            java_help = (
+                'Install JDK 21 and set JAVA_HOME to its root (not its bin directory):\n'
+                '    $env:JAVA_HOME = "C:\\path\\to\\jdk21"'
+                if windows_host else
+                'Install JDK 21 and set JAVA_HOME to its root (not its bin directory):\n'
+                '    export JAVA_HOME="/path/to/jdk21"'
+            )
+            java_home = os.environ.get("JAVA_HOME")
+            if not java_home:
+                errors.append(f"JAVA_HOME is not set for Android samples. {java_help}")
+            else:
+                try:
+                    java_bin = Path(java_home) / "bin"
+                    for tool, pattern in (
+                        ("java", r'(?:java|openjdk) version "(\d+)(?:\.(\d+))?(?:\.(\d+))?'),
+                        ("javac", r"javac (\d+)(?:\.(\d+))?(?:\.(\d+))?"),
+                    ):
+                        executable = java_bin / (f"{tool}.exe" if windows_host else tool)
+                        if not executable.is_file():
+                            errors.append(f"JDK executable not found: {executable}. {java_help}")
+                        elif _tool_version([str(executable), "-version"], pattern)[0] < 21:
+                            errors.append(f"{executable} requires version 21 or later. {java_help}")
+                except (OSError, ValueError) as error:
+                    errors.append(f"{error}. {java_help}")
+
+    if args.build_samples:
+        sample_help = (
+            "powershell -ExecutionPolicy Bypass -File samples\\scripts\\fetch_sample_dependencies.ps1"
+            if windows_host else
+            "bash samples/scripts/fetch_sample_dependencies.sh"
+        )
+        try:
+            missing = _sample_dependency_errors(script_dir)
+            if missing:
+                errors.append(
+                    "Sample dependencies are missing or empty:\n    "
+                    + "\n    ".join(missing) + f"\nFetch them from the SDK root:\n    {sample_help}"
+                )
+        except (OSError, ValueError) as error:
+            errors.append(f"Cannot check sample dependencies: {error}. Run:\n    {sample_help}")
+
+    # Only inspect build inputs, not unrelated LFS archives or generated outputs.
+    payloads = sorted((script_dir / "sdk" / "src" / "backends" / "vk" / "data_graphs").rglob("*.vgf"))
+    suffix = ".exe" if windows_host else ""
+    payloads.extend(
+        script_dir / "sdk" / "tools" / "binary_store" / f"{name}{suffix}"
+        for name in ("FidelityFX_SC", "glslangValidator", "Model_Parser")
+    )
+    pointers = []
+    for payload in payloads:
+        try:
+            with payload.open("rb") as stream:
+                if stream.readline(len(LFS_POINTER_HEADER) + 2).rstrip(b"\r\n") == LFS_POINTER_HEADER:
+                    pointers.append(str(payload.relative_to(script_dir)))
+        except OSError as error:
+            errors.append(f"Cannot read build payload {payload}: {error}. Restore this SDK dependency.")
+    if pointers:
+        errors.append(
+            "Unfetched Git LFS pointer files:\n    " + "\n    ".join(pointers)
+            + "\nDownload binary payloads from the SDK root:\n"
+            "    git lfs install\n    git lfs pull\n"
+            "    git submodule foreach --recursive git lfs pull"
+        )
+
+    if errors:
+        printf(f"\nEnvironment preflight failed ({len(errors)} issue(s)):")
+        for error in errors:
+            printf(f"\nError: {error}")
+        sys.exit(1)
+    printf(f"\nEnvironment preflight passed for {args.backend}.")
+    return android_ndk
 
 
 def resolve_output_root(cmake_args, base_dir):
@@ -267,6 +518,12 @@ def get_docker_inner_command(args, cmake_args_override=None):
         inner_cmd.append("--clean")
     if args.build_samples:
         inner_cmd.append("--build-samples")
+    if getattr(args, "check_env", False):
+        inner_cmd.append("--check-env")
+    if getattr(args, "export_compile_commands", False):
+        inner_cmd.append("--export-compile-commands")
+    if getattr(args, "configure_only", False):
+        inner_cmd.append("--configure-only")
     effective_cmake_args = args.cmake_args if cmake_args_override is None else cmake_args_override
     inner_cmd.extend(f"--cmake-arg={arg}" for arg in effective_cmake_args)
 
@@ -289,7 +546,11 @@ def ensure_linux_workspace_permissions(args, script_dir, host_mount, container_m
 
     uid = os.getuid()
     gid = os.getgid()
-    target_build_dir = script_dir / get_build_dir(args.backend, args.build_type)
+    target_build_dir = script_dir / get_build_dir(
+        args.backend,
+        args.build_type,
+        export_compile_commands=getattr(args, "export_compile_commands", False),
+    )
     candidate_paths = [target_build_dir, script_dir / "bin"]
 
     paths_to_fix = []
@@ -342,6 +603,23 @@ def build_with_docker(args):
         host_mount = host_mount.replace("\\", "/")
 
     container_mount = get_container_workspace_path(host_mount)
+    if getattr(args, "check_env", False):
+        if not image_exists(args.docker_image):
+            printf(
+                f"Error: Docker image {args.docker_image} is not available locally. "
+                "Run a normal build.py --docker invocation to prepare the image, "
+                "then repeat --docker --check-env. No image was built or pulled."
+            )
+            sys.exit(1)
+        docker_check_cmd = [
+            "docker", "run", "--rm", "--pull=never",
+            "--mount", f"type=bind,src={host_mount},dst={container_mount},readonly",
+            "-w", container_mount, args.docker_image,
+            *get_docker_inner_command(args),
+        ]
+        run_command(docker_check_cmd, f"Checking container environment for {args.backend}")
+        return
+
     host_output_root = resolve_output_root(args.cmake_args, script_dir)
 
     ensure_docker_image(args, script_dir)
@@ -396,6 +674,144 @@ def build_with_docker(args):
     printf(f"Output binaries: {host_output_root}")
 
 
+def resolve_cmake_generator(backend, *, export_compile_commands=False, cmake_args=None):
+    """Resolve effective CMake generator settings and validate compile-database compatibility."""
+    extra_args = list(cmake_args or [])
+    windows_backend = "windows" in backend
+    explicit_generator = _extract_explicit_cmake_generator(extra_args)
+    if explicit_generator == "":
+        raise ValueError("-G in --cmake-arg / --cmake-args requires a generator name.")
+
+    if explicit_generator is not None:
+        effective_generator = explicit_generator
+    elif "android" in backend or "linux" in backend:
+        effective_generator = "Ninja"
+    elif windows_backend:
+        if export_compile_commands:
+            effective_generator = "Ninja"
+        elif platform.system().lower() == "windows":
+            effective_generator = "Visual Studio"
+        else:
+            effective_generator = None
+    else:
+        effective_generator = None
+
+    uses_multi_config = _is_multi_config_generator(effective_generator)
+    uses_visual_studio = bool(
+        effective_generator and effective_generator.lower().startswith("visual studio")
+    )
+    if export_compile_commands and (
+        uses_visual_studio or (effective_generator or "").lower() == "xcode"
+    ):
+        raise ValueError(
+            f"--export-compile-commands is not supported by CMake generator "
+            f"'{effective_generator}'. Use Ninja or omit the incompatible -G override."
+        )
+    return explicit_generator, effective_generator, uses_multi_config, uses_visual_studio
+
+
+def build_cmake_configure_command(
+    source_dir,
+    build_dir,
+    backend,
+    build_type,
+    *,
+    cmake_executable="cmake",
+    include_source_dir=False,
+    build_samples=False,
+    export_compile_commands=False,
+    cmake_args=None,
+    android_api=None,
+    vulkan_lib=None,
+    android_ndk=None,
+    use_cross_toolchain=True,
+):
+    """Assemble the canonical CMake configure argv shared by SDK builds and static analysis."""
+    extra_args = list(cmake_args or [])
+
+    explicit_generator, effective_generator, uses_multi_config, uses_visual_studio = (
+        resolve_cmake_generator(
+            backend,
+            export_compile_commands=export_compile_commands,
+            cmake_args=extra_args,
+        )
+    )
+    windows_backend = "windows" in backend
+    resolved_source_dir = Path(source_dir)
+
+    cmake_configure = [str(cmake_executable)]
+    if include_source_dir:
+        cmake_configure.extend(["-S", str(resolved_source_dir)])
+
+    if explicit_generator is None:
+        if "android" in backend or "linux" in backend:
+            cmake_configure.extend(["-G", "Ninja"])
+        elif platform.system().lower() == "windows" and windows_backend:
+            if effective_generator == "Ninja":
+                cmake_configure.extend(["-G", "Ninja"])
+            else:
+                cmake_configure.extend(["-A", "x64"])
+    elif (
+        uses_visual_studio
+        and platform.system().lower() == "windows"
+        and windows_backend
+        and not any(a == "-A" or a.startswith("-A") for a in extra_args)
+    ):
+        cmake_configure.extend(["-A", "x64"])
+
+    cmake_configure.extend(["-B", str(build_dir)])
+    cmake_configure.append(f"-DFFX_API_BACKEND={backend}")
+
+    if not uses_multi_config:
+        cmake_configure.append(f"-DCMAKE_BUILD_TYPE={build_type}")
+    cmake_configure.append("-DFFX_FSR3_AS_LIBRARY=OFF")
+    if export_compile_commands:
+        cmake_configure.append("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+
+    cmake_configure.append("-DFFX_BUILD_AS_DLL=OFF" if build_samples else "-DFFX_BUILD_AS_DLL=ON")
+
+    # Include samples in the CMake build tree (non-Android only).
+    # Android samples use a separate Gradle-based build invoked after the SDK.
+    if "android" not in backend and _extract_cmake_var(extra_args, "FFX_BUILD_SAMPLES") is None:
+        cmake_configure.append(f"-DFFX_BUILD_SAMPLES={'ON' if build_samples else 'OFF'}")
+
+    if "android" in backend:
+        resolved_ndk = android_ndk or os.environ.get("ANDROID_NDK") or os.environ.get("NDK_ROOT")
+        if not resolved_ndk:
+            raise ValueError("ANDROID_NDK or NDK_ROOT environment variable not set")
+        resolved_ndk_path = (
+            resolved_ndk
+            if isinstance(resolved_ndk, Path)
+            else Path(os.path.abspath(resolved_ndk))
+        )
+
+        api_level = android_api or "33"
+        cmake_configure.extend([
+            "-DANDROID_ABI=arm64-v8a",
+            f"-DANDROID_PLATFORM=android-{api_level}",
+            f"-DANDROID_NDK={resolved_ndk_path}",
+            f"-DCMAKE_TOOLCHAIN_FILE={resolved_ndk_path / 'build' / 'cmake' / 'android.toolchain.cmake'}",
+        ])
+    elif backend == "vk_linux_arm":
+        if use_cross_toolchain and not any("CMAKE_TOOLCHAIN_FILE" in a for a in extra_args):
+            toolchain_file = resolved_source_dir / "aarch64_toolchain.cmake"
+            cmake_configure.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file}")
+
+        if vulkan_lib:
+            cmake_configure.append(f"-DCMAKE_PREFIX_PATH={vulkan_lib}")
+
+    # On Linux with samples, default to Direct-to-Display (no X11/XCB/Wayland libs needed).
+    # Users can override via --cmake-args="-DVKB_WSI_SELECTION=XCB" (or XLIB/WAYLAND).
+    if build_samples and "linux" in backend:
+        if not any("VKB_WSI_SELECTION" in a for a in extra_args):
+            cmake_configure.append("-DVKB_WSI_SELECTION=D2D")
+
+    if extra_args:
+        cmake_configure.extend(extra_args)
+
+    return cmake_configure
+
+
 def build_native(args):
     """Execute the build process."""
     # Validate: --build-samples requires static SDK libraries
@@ -406,8 +822,30 @@ def build_native(args):
             sys.exit(1)
 
     script_dir = Path(__file__).parent.resolve()
-    build_dir = script_dir / get_build_dir(args.backend, args.build_type)
-    windows_backend = "windows" in args.backend
+    export_compile_commands = getattr(args, "export_compile_commands", False)
+    configure_only = getattr(args, "configure_only", False)
+    try:
+        explicit_generator, effective_generator, uses_multi_config, uses_visual_studio = (
+            resolve_cmake_generator(
+                args.backend,
+                export_compile_commands=export_compile_commands,
+                cmake_args=args.cmake_args,
+            )
+        )
+    except ValueError as exc:
+        printf(f"Error: {exc}")
+        sys.exit(1)
+
+    android_ndk = check_environment(args, script_dir)
+    if getattr(args, "check_env", False):
+        return
+
+    build_dir = script_dir / get_build_dir(
+        args.backend,
+        args.build_type,
+        export_compile_commands=export_compile_commands,
+    )
+    remove_entire_tree_on_clean = not uses_multi_config
     
     # Clean build if requested
     if args.clean:
@@ -426,78 +864,81 @@ def build_native(args):
                 printf(f"  Removing CMakeCache.txt...")
                 cmake_cache_file.unlink()
             
-            if not windows_backend:
+            if remove_entire_tree_on_clean:
                 printf(f"  Removing entire build directory...")
                 shutil.rmtree(build_dir)
                 printf(f"Build directory cleaned")
         else:
             printf(f"Build directory does not exist, skipping clean: {build_dir}")
+
+    cached_generator = _read_cached_cmake_generator(build_dir)
+    if cached_generator:
+        if explicit_generator is not None and cached_generator != explicit_generator:
+            printf(
+                f"Error: Existing CMake cache in {build_dir} uses generator '{cached_generator}', "
+                f"which is incompatible with '{explicit_generator}'. Pass --clean to reconfigure."
+            )
+            sys.exit(1)
+        if explicit_generator is None:
+            if effective_generator == "Ninja" and cached_generator != "Ninja":
+                printf(
+                    f"Error: Existing CMake cache in {build_dir} uses generator '{cached_generator}', "
+                    "which is incompatible with Ninja. Pass --clean to reconfigure."
+                )
+                sys.exit(1)
+            if uses_visual_studio and not cached_generator.lower().startswith("visual studio"):
+                printf(
+                    f"Error: Existing CMake cache in {build_dir} uses generator '{cached_generator}', "
+                    "which is incompatible with the Visual Studio generator. Pass --clean to reconfigure."
+                )
+                sys.exit(1)
     
     # Create build directory
     build_dir.mkdir(parents=True, exist_ok=True)
     
-    # Prepare CMake configure command
-    cmake_configure = ["cmake"]
-    
-    # Add generator if needed
-    if "android" in args.backend or "linux" in args.backend:
-        cmake_configure.extend(["-G", "Ninja"])
-    elif platform.system().lower() == "windows" and windows_backend:
-        cmake_configure.extend(["-A", "x64"])
-    
-    # Add build directory
-    cmake_configure.extend(["-B", str(build_dir)])
-    
-    # Add backend
-    cmake_configure.append(f"-DFFX_API_BACKEND={args.backend}")
-    
-    # Add common options (defaults that can be overridden by cmake_args)
-    if not windows_backend:
-        cmake_configure.append(f"-DCMAKE_BUILD_TYPE={args.build_type}")
-    cmake_configure.append("-DFFX_FSR3_AS_LIBRARY=OFF")
-
-    if args.build_samples:
-        cmake_configure.append("-DFFX_BUILD_AS_DLL=OFF")
-    else:
-        cmake_configure.append("-DFFX_BUILD_AS_DLL=ON")
-
-    # Include samples in the CMake build tree (non-Android only).
-    # Android samples use a separate Gradle-based build invoked after the SDK
-    if "android" not in args.backend and (args.build_samples or windows_backend):
-        cmake_configure.append(f"-DFFX_BUILD_SAMPLES={'ON' if args.build_samples else 'OFF'}")
-
-    # Platform-specific options
+    is_native_linux_arm = (
+        platform.system().strip().lower() == "linux"
+        and platform.machine().strip().lower() in {"aarch64", "arm64"}
+    )
     if "android" in args.backend:
-        android_ndk = os.environ.get("ANDROID_NDK") or os.environ.get("NDK_ROOT")
-        if not android_ndk:
-            printf("Error: ANDROID_NDK or NDK_ROOT environment variable not set")
-            sys.exit(1)
+        if android_ndk is None:
+            raw_ndk = os.environ.get("ANDROID_NDK") or os.environ.get("NDK_ROOT")
+            if not raw_ndk:
+                printf("Error: ANDROID_NDK or NDK_ROOT environment variable not set")
+                sys.exit(1)
+            android_ndk = Path(os.path.abspath(raw_ndk))
+        # Ensure Gradle sub-builds (e.g. GamesDK) inherit the same NDK selection.
+        os.environ["ANDROID_NDK"] = str(android_ndk)
+        os.environ["ANDROID_NDK_HOME"] = str(android_ndk)
+        os.environ["NDK_ROOT"] = str(android_ndk)
 
-        api_level = args.android_api or "33"
-        cmake_configure.extend([
-            f"-DANDROID_ABI=arm64-v8a",
-            f"-DANDROID_PLATFORM=android-{api_level}",
-            f"-DANDROID_NDK={android_ndk}",
-            f"-DCMAKE_TOOLCHAIN_FILE={android_ndk}/build/cmake/android.toolchain.cmake",
-        ])
-    elif "linux_arm" in args.backend:
-        toolchain_file = script_dir / "aarch64_toolchain.cmake"
-        cmake_configure.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file}")
-        
-        if args.vulkan_lib:
-            cmake_configure.append(f"-DCMAKE_PREFIX_PATH={args.vulkan_lib}")
-    
-    # On Linux with samples, default to Direct-to-Display (no X11/XCB/Wayland libs needed).
-    # Users can override via --cmake-args="-DVKB_WSI_SELECTION=XCB" (or XLIB/WAYLAND).
-    if args.build_samples and "linux" in args.backend:
-        if not any("VKB_WSI_SELECTION" in a for a in args.cmake_args):
-            cmake_configure.append("-DVKB_WSI_SELECTION=D2D")
+    try:
+        cmake_configure = build_cmake_configure_command(
+            script_dir,
+            build_dir,
+            args.backend,
+            args.build_type,
+            build_samples=args.build_samples,
+            export_compile_commands=export_compile_commands,
+            cmake_args=args.cmake_args,
+            android_api=getattr(args, "android_api", None),
+            vulkan_lib=getattr(args, "vulkan_lib", None),
+            android_ndk=android_ndk,
+            use_cross_toolchain=not is_native_linux_arm,
+        )
+    except ValueError as exc:
+        printf(f"Error: {exc}")
+        sys.exit(1)
 
-    # Add extra CMake arguments
-    if args.cmake_args:
-        cmake_configure.extend(args.cmake_args)
     # Run CMake configure
     run_command(cmake_configure, f"Configuring {args.backend} {args.build_type}")
+
+    if configure_only:
+        printf(f"\nCMake configure completed successfully!")
+        printf(f"Build directory: {build_dir}")
+        if export_compile_commands:
+            printf(f"Compilation database: {build_dir / 'compile_commands.json'}")
+        return
 
     resolved_output_root = _read_cmake_cache_var(build_dir, "FFX_OUTPUT_ROOT")
     if not resolved_output_root or not Path(resolved_output_root).is_absolute():
@@ -515,7 +956,7 @@ def build_native(args):
         "--verbose",
         "--config", args.build_type
     ]
-    if args.clean and windows_backend:
+    if args.clean and not remove_entire_tree_on_clean:
         cmake_build.append("--clean-first")
     
     # Add parallel jobs
@@ -524,7 +965,7 @@ def build_native(args):
             cmake_build.extend(["--parallel", str(args.jobs)])
         else:
             cmake_build.extend(["--parallel", str(args.jobs)])
-            if platform.system().lower() == "windows":
+            if platform.system().lower() == "windows" and uses_visual_studio:
                 cmake_build.extend(["--", f"/p:CL_MPcount={args.jobs}"])
             else:
                 cmake_build.extend(["--", f"-j{args.jobs}"])
@@ -560,6 +1001,9 @@ Some common build examples:
   Linux x64: python build.py -t Release -b vk_linux_x64
   Linux arm: python build.py -t Release -b vk_linux_arm --vulkan-lib=[path/to/vulkan/lib/for/aarch64]
   Android:   python build.py -t Debug -b vk_android_arm
+
+  # Check prerequisites without configuring, building or cleaning
+  python build.py --check-env -b vk_android_arm --build-samples
 
   With samples:
     Fetch sample dependencies first:
@@ -681,7 +1125,28 @@ Build output:
         "--clean",
         action="store_true",
         default=False,
-        help="Reset CMake cache and clean selected configuration on Windows; remove the selected build directory on other targets"
+        help="Reset CMake cache and clean selected configuration for multi-config generators; remove the selected single-config build directory"
+    )
+
+    parser.add_argument(
+        "--export-compile-commands",
+        action="store_true",
+        default=False,
+        dest="export_compile_commands",
+        help="Generate compile_commands.json using a single-config Ninja build tree"
+    )
+
+    parser.add_argument(
+        "--configure-only",
+        action="store_true",
+        default=False,
+        dest="configure_only",
+        help="Run CMake configuration without compiling targets"
+    )
+    parser.add_argument(
+        "--check-env",
+        action="store_true",
+        help="Check target prerequisites without configuring, building or cleaning; with --docker, check an existing local image using a read-only checkout"
     )
     
     parser.add_argument(

@@ -21,8 +21,10 @@ namespace arm::capture::framegenerations
 {
     struct CreateDesc
     {
-        void*    backendDevice = nullptr;
-        uint32_t contextFlags  = 0;
+        void*    backendDevice      = nullptr;
+        uint32_t contextFlags       = 0;
+        uint32_t colorEncoding      = FFX_API_FG_COLOR_ENCODING_LINEAR;
+        float    referenceWhiteNits = 0.0f;
     };
 
     // The NFRU context spans the frame-interpolation effect and its shared
@@ -54,7 +56,8 @@ namespace arm::capture::framegenerations
         // capture is unavailable; it never makes the provider dispatch fail.
         bool BeginDispatchCapture(const ffxApiDispatchDescFrameGeneration&        dispatch,
                                   const ffxApiDispatchDescFrameGenerationPrepare& prepare,
-                                  bool                                            effectiveReset = false);
+                                  bool                                            effectiveReset = false,
+                                  float                                           hdrExposure    = 1.0f);
         bool CompleteDispatchCapture(const FfxResource& output);
         void AbortDispatchCapture(const char* reason);
 

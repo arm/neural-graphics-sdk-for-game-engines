@@ -45,6 +45,7 @@
 
 #include "ffx_logging.h"
 #include "ffx_opticalflow_trace.h"
+#include "ffx_string_utils.h"
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wunused-variable"
@@ -253,8 +254,7 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
         pipelineDescription.samplerCount = 1;
         pipelineDescription.samplers     = &samplerDesc;
 
-        strncpy(pipelineDescription.name, "ARM-OpticalFlow-ComputeMVHints", FFX_RESOURCE_NAME_SIZE - 1);
-        pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(pipelineDescription.name, "ARM-OpticalFlow-ComputeMVHints");
 
         uint32_t permutationOptions = getPipelinePermutationOptions(context->contextDescription.flags);
 
@@ -288,8 +288,7 @@ static FfxErrorCode createPipelineStates(OpticalFlowContext_Private* context)
         pipelineDescription.samplerCount = 1;
         pipelineDescription.samplers     = &samplerDesc;
 
-        strncpy(pipelineDescription.name, "ARM-OpticalFlow-ComputeMVHints", FFX_RESOURCE_NAME_SIZE - 1);
-        pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(pipelineDescription.name, "ARM-OpticalFlow-ComputeMVHints");
 
         const uint32_t permutationOptions = getPipelinePermutationOptions(context->contextDescription.flags);
 
@@ -466,10 +465,8 @@ static FfxErrorCode scheduleDataGraph(OpticalFlowContext_Private* context, FfxPi
         const FfxResourceInternal currentResource   = context->srvResources[currentResourceId];
         dispatchJob.dataGraphJobDescription.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.dataGraphJobDescription.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.dataGraphJobDescription.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.dataGraphJobDescription.srvTextures[currentShaderResourceViewIndex].name,
+                             pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -477,10 +474,8 @@ static FfxErrorCode scheduleDataGraph(OpticalFlowContext_Private* context, FfxPi
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.dataGraphJobDescription.uavTextures[currentUnorderedAccessViewIndex].name,
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.dataGraphJobDescription.uavTextures[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.dataGraphJobDescription.uavTextures[currentUnorderedAccessViewIndex].name,
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         {
@@ -506,8 +501,7 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
     if (debugName != nullptr)
     {
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.jobLabel, debugName, FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.jobLabel, debugName);
 #endif
     }
 
@@ -517,10 +511,8 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
         const FfxResourceInternal currentResource   = context->srvResources[currentResourceId];
         dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
+                             pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -528,10 +520,8 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex],
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.uavTextureNames[currentUnorderedAccessViewIndex],
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         {
@@ -547,10 +537,7 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
         const FfxResourceInternal currentResource                                = context->srvResources[currentResourceId];
         dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name,
-                pipeline->srvTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -560,10 +547,7 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
         const FfxResourceInternal currentResource                                = context->uavResources[currentResourceId];
         dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name,
-                pipeline->uavTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -575,10 +559,8 @@ static FfxErrorCode scheduleMVHintsAndCopyResources(
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex],
-                pipeline->constantBufferBindings[currentRootConstantIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.computeJobDescriptor.cbNames[currentRootConstantIndex],
+                             pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         dispatchJob.computeJobDescriptor.cbs[currentRootConstantIndex] =
             context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
@@ -599,10 +581,7 @@ static FfxErrorCode scheduleFragmentMVHints(
         const FfxResourceInternal currentResource                          = context->srvResources[currentResourceId];
         jobDescriptor.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name, pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -610,10 +589,8 @@ static FfxErrorCode scheduleFragmentMVHints(
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         const FfxResourceInternal currentResource                           = context->uavResources[currentResourceId];
@@ -631,16 +608,14 @@ static FfxErrorCode scheduleFragmentMVHints(
         const FfxResourceInternal currentResource         = context->uavResources[currentResourceId];
         jobDescriptor.rtTextures[currentRTIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.rtTextures[currentRTIndex].name, pipeline->rtBindings[currentRTIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.rtTextures[currentRTIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.rtTextures[currentRTIndex].name, pipeline->rtBindings[currentRTIndex].name);
 #endif
     }
 
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         jobDescriptor.cbs[currentRootConstantIndex] = context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
     }
@@ -649,8 +624,7 @@ static FfxErrorCode scheduleFragmentMVHints(
     if (debugName != nullptr)
     {
 #ifdef FFX_DEBUG
-        strncpy(dispatchJob.jobLabel, debugName, FFX_RESOURCE_NAME_SIZE - 1);
-        dispatchJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dispatchJob.jobLabel, debugName);
 #endif
     }
     dispatchJob.fragmentJobDescriptor = jobDescriptor;

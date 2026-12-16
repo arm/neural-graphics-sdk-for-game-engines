@@ -6,90 +6,7 @@
 #ifndef GPU_NSS_DEPTH_SCATTER_H
 #define GPU_NSS_DEPTH_SCATTER_H
 
-#include "nss/ffx_nss_common_glsl.h"
-
-// The input dimension is the LR input dimension
-int32_t2 InputDims()
-{
-    return cbNSS._InputDims;
-}
-
-float2 InvInputDims()
-{
-    return cbNSS._InvInputDims;
-}
-
-// The output dimensions for depth scatter pass is the depth tm1 dimension
-int32_t2 OutputDims()
-{
-    return cbNSS._DepthTm1Size;
-}
-
-float2 InvOutputDims()
-{
-    return cbNSS._InvDepthTm1Size;
-}
-
-// Scatter scale: ratio of LR input dims to depth-scatter (depth_tm1) output dims.
-float2 Scale()
-{
-    return float2(InputDims()) / float2(OutputDims());
-}
-
-float2 InvScale()
-{
-    return float2(OutputDims()) / float2(InputDims());
-}
-
-// Encoding scale for uint depth (matches kDepthIntScale in the prototype shaders).
-const float kDepthIntScale           = 2147483647.0;
-const float kBilinearWeightThreshold = 0.1;
-const float kMotionThreshold         = 0.1;
-
-// 0 = original 4-tap bilinear scatter, 1 = fast single-tap scatter.
-#define NSS_DEPTH_SCATTER_MODE 0
-
-void StoreReconstructedDepth(int32_t2 pixel, float depth)
-{
-    uint32_t i_depth = uint32_t(clamp(depth, 0.0, 1.0) * kDepthIntScale);
-#if REVERSE_Z
-    imageAtomicMax(rw_reconstructed_prev_depth, pixel, i_depth);
-#else
-    imageAtomicMin(rw_reconstructed_prev_depth, pixel, i_depth);
-#endif
-}
-
-void ReconstructPrevDepth(float depth, float2 reproj_uv)
-{
-    int32_t2 out_size = OutputDims();
-#if (NSS_DEPTH_SCATTER_MODE == 1)
-    // Fast mode: single nearest tap (fewer atomics, lower LS pressure).
-    float2   px      = reproj_uv * float2(out_size) - float2(0.5);
-    int32_t2 base    = int32_t2(floor(px));
-    float2   frac_px = fract(px);
-    int32_t2 nearest = base + int32_t2(int32_t(frac_px.x >= 0.5), int32_t(frac_px.y >= 0.5));
-    if (IsOnScreen(nearest, out_size))
-    {
-        StoreReconstructedDepth(nearest, depth);
-    }
-#else
-    // GetBilinearSamplingData is defined in ffx_nss_common_glsl.h (included before this header).
-    BilinearSamplingData bilinear = GetBilinearSamplingData(reproj_uv, out_size);
-
-    for (int32_t i = 0; i < 4; ++i)
-    {
-        float w = bilinear.fWeights[i];
-        if (w > kBilinearWeightThreshold)
-        {
-            int32_t2 store_pos = bilinear.iBasePos + bilinear.iOffsets[i];
-            if (IsOnScreen(store_pos, out_size))
-            {
-                StoreReconstructedDepth(store_pos, depth);
-            }
-        }
-    }
-#endif
-}
+#include "nss/ffx_nss_depth_scatter_common.h"
 
 // NSS assume motion texture in pixel space, sdk need to use motion vector scale for other cases.
 float4 GatherMotionXQuadTLBR(int32_t2 base, float2 inv_size)
@@ -120,10 +37,11 @@ void DepthScatter(int32_t2 pixel)
     //-------------------------------------------------------------------------
     // 2) Select the nearest source sample inside the source footprint
     //-------------------------------------------------------------------------
-    int32_t2 src_size     = int32_t2(round(float2(OutputDims()) * Scale()));
-    float2   inv_src_size = InvOutputDims() * InvScale();
+    int32_t2 src_size     = InputDims();
+    float2   inv_src_size = InvInputDims();
 #if NSS_DEPTH_SCATTER_QUARTER_RES_INPUT
-    int32_t2 src_base = int32_t2(float2(pixel) * Scale());
+    int32_t2 src_rem  = src_size - (OutputDims() << int32_t(2));
+    int32_t2 src_base = (pixel << int32_t(2)) + int32_t2(float2(pixel * src_rem) * InvOutputDims() + float2(1e-6));
 
     float4 d00 = GatherDepthQuadTLBR(src_base + int32_t2(0, 0), inv_src_size);
     float4 x00 = GatherMotionXQuadTLBR(src_base + int32_t2(0, 0), inv_src_size);
@@ -183,20 +101,6 @@ void DepthScatter(int32_t2 pixel)
     //    Motion from texture is in input (render) pixel space; convert to
     //    scatter-output UV space for reprojection.
     //-------------------------------------------------------------------------
-    result.xy            = CancelMotionVectorJitter(result.xy);
-    float  depth_dilated = result.z;
-    float2 motion        = result.xy * InvScale();
-#if NSS_DEPTH_SCATTER_QUARTER_RES_INPUT
-    motion *= float(length(result.xy) > kMotionThreshold);  // suppress tiny vectors before 135p scaling
-#else
-    motion *= float(length(motion) > kMotionThreshold);  // suppress tiny vectors
-#endif
-    motion *= InvOutputDims();  // px -> uv
-
-    //-------------------------------------------------------------------------
-    // 4) Scatter reconstructed previous depth via imageAtomicMin/Max
-    //-------------------------------------------------------------------------
-    float2 reproj_uv = uv + motion;
-    ReconstructPrevDepth(depth_dilated, reproj_uv);
+    ScatterDepthMotion(pixel, result.z, result.xy);
 }
 #endif

@@ -308,8 +308,8 @@ ffxReturnCode_t ffxProvider_FrameGenerationSwapChain_VK::Dispatch(ffxContext* co
     InternalFgScContext* internal_context = reinterpret_cast<InternalFgScContext*>(*context);
     if (auto desc = ffx::DynamicCast<ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK>(header))
     {
-        ffxWaitForPresents(internal_context->fiSwapChain);
-        return FFX_API_RETURN_OK;
+        const FfxErrorCode waitResult = ffxWaitForPresents(internal_context->fiSwapChain);
+        return waitResult == FFX_OK ? FFX_API_RETURN_OK : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     }
     else
     {

@@ -38,6 +38,10 @@ namespace
     static_assert(FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT == (1u << 5));
     static_assert(FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE == (1u << 7));
     static_assert(FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE == (1u << 8));
+    static_assert(FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS == (1u << 11));
+    static_assert(FFX_NSS_CONTEXT_FLAG_COMPACT_INPUTS == (1u << 11));
+    static_assert(FFX_NSS_PASS_COMPACT_PREPARE == 7);
+    static_assert(FFX_NSS_PASS_COUNT == 8);
 
     static_assert(FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE == (1u << 5));
     static_assert(FFX_API_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE == (1u << 6));
@@ -45,6 +49,7 @@ namespace
     static_assert(FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE == (1u << 8));
     static_assert(FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE == (1u << 9));
     static_assert(FFX_API_FG_CONTEXT_FLAG_MV_HINTS_COMPUTE == (1u << 11));
+    static_assert(FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT == (1u << 20));
     static_assert(FFX_API_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE == 0x3e0u);
     static_assert(sizeof(ffxApiCreateContextDescFrameGeneration) == 120);
     static_assert(alignof(ffxApiCreateContextDescFrameGeneration) == 8);
@@ -77,6 +82,12 @@ namespace
     static_assert(offsetof(FfxNssDispatchDescription, flags) == 784);
     static_assert(offsetof(FfxNssDispatchDescription, debugViews) == 792);
     static_assert(offsetof(FfxNssDispatchDescription, debugViewMode) == 912);
+    static_assert(sizeof(FfxApiPrerequisiteResult) == 8);
+    static_assert(offsetof(FfxApiPrerequisiteResult, reasons) == 4);
+    static_assert(sizeof(ffxApiQueryDescNssPrerequisites) == 24);
+    static_assert(offsetof(ffxApiQueryDescNssPrerequisites, pOutResult) == 16);
+    static_assert(sizeof(ffxQueryBackendVKPrerequisitesDesc) == 48);
+    static_assert(offsetof(ffxQueryBackendVKPrerequisitesDesc, vkInstance) == 16);
 
     ffxApiHeader MakeApiHeader(const ffxStructType_t type)
     {
@@ -289,7 +300,7 @@ namespace
                 error = "NSS cancellation dispatch failed: " + std::to_string(result);
                 return false;
             }
-            return submitted && unit_test::vk::ReadbackRgba8Image(vk, readOutput ? current : debugView, pixels, &error);
+            return submitted && unit_test::vk::ReadbackColorImage(vk, readOutput ? current : debugView, pixels, &error);
         }
     };
 
@@ -501,7 +512,8 @@ UNIT_TEST_CASE(nss_api, entry_point_contracts)
         uint32_t                 activePipelines             = 0;
         uint32_t                 nextEffectContextId         = 1;
         FfxDeviceCapabilities    capabilities{};
-        std::vector<FfxResource> resources = {FfxResource{}};
+        FfxSurfaceFormat         preparedMotionFormat = FFX_SURFACE_FORMAT_UNKNOWN;
+        std::vector<FfxResource> resources            = {FfxResource{}};
 
         FakeNssBackend()
         {
@@ -589,6 +601,10 @@ UNIT_TEST_CASE(nss_api, entry_point_contracts)
             created.state              = description->initialState;
             outResource->internalIndex = static_cast<int32_t>(backend.resources.size());
             backend.resources.push_back(created);
+            if (description->id == FFX_NSS_RESOURCE_IDENTIFIER_PREPARED_MOTION)
+            {
+                backend.preparedMotionFormat = description->resourceDescription.format;
+            }
             ++backend.activeResources;
             return FFX_OK;
         }
@@ -809,6 +825,75 @@ UNIT_TEST_CASE(nss_api, entry_point_contracts)
     {
         UNIT_TEST_FAIL("NSS failed-creation rollback cases failed: " + failures);
     }
+
+    struct CompactCreateCase
+    {
+        bool                       fp16Supported;
+        uint32_t                   flags;
+        FfxSurfaceFormat           expectedMotionFormat;
+        ffxReturnCode_t            expectedResult;
+        FfxApiNssShaderQualityMode quality         = FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED;
+        bool                       fragmentAtomics = true;
+    };
+    const std::array<CompactCreateCase, 5> compactCases = {{
+        {true, 0, FFX_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_RETURN_OK},
+        {true, FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT, FFX_SURFACE_FORMAT_R32G32_FLOAT, FFX_API_RETURN_OK},
+        {false, 0, FFX_SURFACE_FORMAT_R32G32_FLOAT, FFX_API_RETURN_OK},
+        {true, 0, FFX_SURFACE_FORMAT_UNKNOWN, FFX_API_RETURN_ERROR_PARAMETER, FFX_API_NSS_SHADER_QUALITY_MODE_QUALITY},
+        {true, 0, FFX_SURFACE_FORMAT_UNKNOWN, FFX_API_RETURN_ERROR_PARAMETER, FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED, false},
+    }};
+    for (const auto& testCase : compactCases)
+    {
+        FakeNssBackend backend{};
+        backend.capabilities.fp16Supported                     = testCase.fp16Supported;
+        backend.capabilities.fragmentStoresAndAtomicsSupported = testCase.fragmentAtomics;
+        auto                       backendDesc                 = backend.MakeBackendDesc();
+        ffxApiCreateContextDescNss description{};
+        description.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_NSS;
+        description.header.pNext   = &backendDesc.header;
+        description.flags          = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS | testCase.flags;
+        description.qualityMode    = testCase.quality;
+        description.maxRenderSize  = {96, 96};
+        description.maxUpscaleSize = {192, 192};
+        context                    = nullptr;
+        UNIT_TEST_CHECK(ffxCreateContext(&context, &description.header, nullptr) == testCase.expectedResult);
+        UNIT_TEST_CHECK((context != nullptr) == (testCase.expectedResult == FFX_API_RETURN_OK));
+        if (context)
+            UNIT_TEST_CHECK(ffxDestroyContext(&context, nullptr) == FFX_API_RETURN_OK);
+        UNIT_TEST_CHECK(backend.preparedMotionFormat == testCase.expectedMotionFormat);
+        UNIT_TEST_CHECK(backend.activeBackendContexts == 0 && backend.activeResources == 0 && backend.activePipelines == 0);
+    }
+
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
+    for (const bool compact : {false, true})
+    {
+        FakeNssBackend backend{};
+        auto           backendDesc                            = backend.MakeBackendDesc();
+        backendDesc.backendInterface.fpCreateGraphicsPipeline = nullptr;
+        ffxApiCreateContextDescNss description{};
+        description.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_NSS;
+        description.header.pNext = &backendDesc.header;
+        description.flags = FFX_API_NSS_CONTEXT_FLAG_QUANTIZED | FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE |
+                            (compact ? FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS : 0u);
+        description.qualityMode    = FFX_API_NSS_SHADER_QUALITY_MODE_BALANCED;
+        description.maxRenderSize  = {96, 96};
+        description.maxUpscaleSize = {192, 192};
+        context                    = nullptr;
+
+        const auto result = ffxCreateContext(&context, &description.header, nullptr);
+        if (compact)
+        {
+            UNIT_TEST_CHECK(result == FFX_API_RETURN_ERROR_RUNTIME_ERROR && context == nullptr);
+            UNIT_TEST_CHECK(backend.nextEffectContextId == 1 && backend.createResourceCalls == 0 && backend.createPipelineCalls == 0);
+        }
+        else
+        {
+            UNIT_TEST_CHECK(result == FFX_API_RETURN_OK && context != nullptr);
+            UNIT_TEST_CHECK(ffxDestroyContext(&context, nullptr) == FFX_API_RETURN_OK);
+        }
+        UNIT_TEST_CHECK(backend.activeBackendContexts == 0 && backend.activeResources == 0 && backend.activePipelines == 0);
+    }
+#endif
 
     // Successful fake-backend creation must retain ownership until ffxDestroyContext releases all resources and allocations.
     {
@@ -1405,9 +1490,9 @@ UNIT_TEST_CASE(nss_api, dispatch_triangle_upscale_changes_output_pixels)
                 break;
             }
             std::vector<uint8_t> inputColorRgba;
-            if (!unit_test::vk::ReadbackRgba8Image(vkContext, colorImage, inputColorRgba, &errorMessage))
+            if (!unit_test::vk::ReadbackColorImage(vkContext, colorImage, inputColorRgba, &errorMessage))
             {
-                failureReason = "ReadbackRgba8Image(input color) failed: " + errorMessage;
+                failureReason = "ReadbackColorImage(input color) failed: " + errorMessage;
                 break;
             }
             for (size_t i = 0; i + 3 < inputColorRgba.size(); i += 4)
@@ -1520,9 +1605,9 @@ UNIT_TEST_CASE(nss_api, dispatch_triangle_upscale_changes_output_pixels)
             }
 
             std::vector<uint8_t> outputRgba;
-            if (!unit_test::vk::ReadbackRgba8Image(vkContext, outputImage, outputRgba, &errorMessage))
+            if (!unit_test::vk::ReadbackColorImage(vkContext, outputImage, outputRgba, &errorMessage))
             {
-                failureReason = "ReadbackRgba8Image failed: " + errorMessage;
+                failureReason = "ReadbackColorImage failed: " + errorMessage;
                 break;
             }
 
@@ -1671,6 +1756,70 @@ UNIT_TEST_CASE(nss_api, invalid_jitter_sequences_report_failed_checks)
     if (!failures.empty())
     {
         UNIT_TEST_FAIL(failures);
+    }
+    return true;
+}
+
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization): unit_test AutoRegister macro
+UNIT_TEST_CASE(nss_api, query_prerequisites_validates_inputs_and_matches_device)
+{
+    unit_test::vk::VulkanContext vkContext{};
+    std::string                  errorMessage;
+    if (!unit_test::vk::InitializeVulkanContext(vkContext, &errorMessage))
+    {
+        UNIT_TEST_FAIL("Vulkan init failed: " + errorMessage);
+    }
+
+    FfxApiPrerequisiteResult           result{};
+    ffxQueryBackendVKPrerequisitesDesc vkDesc{};
+    vkDesc.header.type           = FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES;
+    vkDesc.vkInstance            = vkContext.instance;
+    vkDesc.vkPhysicalDevice      = vkContext.physicalDevice;
+    vkDesc.vkGetInstanceProcAddr = vkContext.getInstanceProcAddr;
+
+    ffxApiQueryDescNssPrerequisites query{};
+    query.header.type = FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES;
+
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    query.pOutResult = &result;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    ffxQueryBackendVKPrerequisitesDesc nullInstDesc = vkDesc;
+    nullInstDesc.vkInstance                         = VK_NULL_HANDLE;
+    query.header.pNext                              = &nullInstDesc.header;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    query.header.pNext    = &vkDesc.header;
+    int        dummyObj   = 0;
+    ffxContext nullCtx    = nullptr;
+    ffxContext nonNullCtx = &dummyObj;
+    UNIT_TEST_CHECK(ffxQuery(&nullCtx, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    UNIT_TEST_CHECK(ffxQuery(&nonNullCtx, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    ffxQueryBackendVKPrerequisitesDesc duplicateVk = vkDesc;
+    vkDesc.header.pNext                            = &duplicateVk.header;
+    UNIT_TEST_CHECK(ffxQuery(nullptr, &query.header) == FFX_API_RETURN_ERROR);
+    vkDesc.header.pNext = nullptr;
+
+    ffxOverrideVersion versionOverride{};
+    versionOverride.header.type  = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    versionOverride.header.pNext = &vkDesc.header;
+    query.header.pNext           = &versionOverride.header;
+
+    const ffxReturnCode_t queryRc = ffxQuery(nullptr, &query.header);
+    const bool            hasMl   = vkContext.enabledFeatures.tensors && vkContext.enabledFeatures.dataGraph;
+    unit_test::vk::DestroyVulkanContext(vkContext);
+
+    UNIT_TEST_CHECK(queryRc == FFX_API_RETURN_OK);
+    if (hasMl)
+    {
+        UNIT_TEST_CHECK(result.support != FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED);
+        UNIT_TEST_CHECK((result.support == FFX_API_PREREQUISITE_SUPPORT_SUPPORTED) == (result.reasons == 0u));
+    }
+    else
+    {
+        UNIT_TEST_CHECK(result.support == FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED);
+        UNIT_TEST_CHECK(result.reasons != 0u);
     }
     return true;
 }

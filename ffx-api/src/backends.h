@@ -55,3 +55,5 @@ inline ffxReturnCode_t MustCreateBackend(const ffxCreateContextDescHeader* desc,
 }
 
 void* GetDevice(const ffxApiHeader* desc);
+
+ffxReturnCode_t GetBackendPhysicalDeviceCapabilities(const ffxQueryDescHeader* header, FfxPhysicalDeviceCapabilities* outCapabilities);

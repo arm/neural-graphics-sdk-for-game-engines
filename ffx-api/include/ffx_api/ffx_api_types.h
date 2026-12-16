@@ -28,8 +28,41 @@
 #pragma once
 
 #include <stdint.h>
+#if !defined(__cplusplus)
+#include <stdbool.h>
+#endif
 
 typedef float FfxApiFloat32x4x4[16];
+
+/// Support level reported in FfxApiPrerequisiteResult::support.
+// NOLINTNEXTLINE(performance-enum-size): public C ABI enum keeps int width
+typedef enum FfxApiPrerequisiteSupport
+{
+    FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED = 0,  ///< Baseline prerequisites are not met.
+    FFX_API_PREREQUISITE_SUPPORT_SUPPORTED   = 1,  ///< Baseline prerequisites and preferred precision/path are supported.
+    FFX_API_PREREQUISITE_SUPPORT_PARTIAL     = 2,  ///< Runnable with limitations (e.g. FP32 fallback or non-default compute-only path).
+} FfxApiPrerequisiteSupport;
+
+/// Bitmask of unmet or degraded prerequisite categories in FfxApiPrerequisiteResult::reasons.
+// NOLINTNEXTLINE(performance-enum-size): public C ABI enum keeps int width
+typedef enum FfxApiPrerequisiteReasonFlags
+{
+    FFX_API_PREREQUISITE_REASON_NONE               = 0u,
+    FFX_API_PREREQUISITE_REASON_API_VERSION        = (1u << 0u),  ///< Physical device below Vulkan 1.3, instance below Vulkan 1.1, or non-standard API variant.
+    FFX_API_PREREQUISITE_REASON_DEVICE_UNSUPPORTED = (1u << 1u),  ///< Unsupported GPU vendor or hardware.
+    FFX_API_PREREQUISITE_REASON_TENSOR             = (1u << 2u),  ///< Missing VK_ARM_tensors extension or tensors feature.
+    FFX_API_PREREQUISITE_REASON_DATA_GRAPH         = (1u << 3u),  ///< Missing VK_ARM_data_graph extension or required data-graph features.
+    FFX_API_PREREQUISITE_REASON_OPTICAL_FLOW       = (1u << 4u),  ///< NFRU only: missing optical-flow extension, feature, or compatible grid/limits.
+    FFX_API_PREREQUISITE_REASON_SHADER_FEATURES    = (1u << 5u),  ///< Missing required shader/sync features, or FP16/default-path degradation when PARTIAL.
+    FFX_API_PREREQUISITE_REASON_QUEUE_FAMILY       = (1u << 6u),  ///< No single queue family supports graphics, compute, data-graph, and required operations.
+} FfxApiPrerequisiteReasonFlags;
+
+/// Output of a context-independent prerequisite query.
+typedef struct FfxApiPrerequisiteResult
+{
+    uint32_t support;  ///< One of FfxApiPrerequisiteSupport.
+    uint32_t reasons;  ///< Bitwise OR of FfxApiPrerequisiteReasonFlags (0 when SUPPORTED).
+} FfxApiPrerequisiteResult;
 
 /// An enumeration of surface formats. Needs to match enum FfxSurfaceFormat
 enum FfxApiSurfaceFormat
@@ -91,7 +124,7 @@ enum FfxApiResourceUsage
     FFX_API_RESOURCE_USAGE_STENCILTARGET = (1 << 5),  ///< Indicates a resource will be used as stencil target.
     FFX_API_RESOURCE_USAGE_DATA_GRAPH    = (1 << 6),  ///< Indicates a resource will be used by data graph pipeline.
 };
-typedef FfxApiResourceUsage FfxApiResorceUsage;  // Corrects a typo that shipped with original API
+typedef enum FfxApiResourceUsage FfxApiResorceUsage;  // Corrects a typo that shipped with original API
 
 /// An enumeration of resource states.
 enum FfxApiResourceState
@@ -282,10 +315,9 @@ If your game when using FG, frame rate is running at unexpectly low frame rate, 
 //struct definition matches FfxSwapchainFramePacingTuning
 typedef struct FfxApiSwapchainFramePacingTuning
 {
-    float safetyMarginInMs;  // in Millisecond. Default is 0.1ms
-    float varianceFactor;    // valid range [0.0,1.0]. Default is 0.1
-    bool  allowHybridSpin;   //Allows pacing spinlock to sleep. Default is false.
-    uint32_t
-         hybridSpinTime;  //How long to spin if allowHybridSpin is true. Measured in timer resolution units. Not recommended to go below 2. Will result in frequent overshoots. Default is 2.
-    bool allowWaitForSingleObjectOnFence;  //Allows WaitForSingleObject instead of spinning for fence value. Default is false.
+    float    safetyMarginInMs;  // in Millisecond. Default is 0.1ms; Android/Linux Vulkan accepts finite values in [0, 50].
+    float    varianceFactor;    // valid range [0.0,1.0]. Default is 0.1
+    bool     allowHybridSpin;   //Android/Linux Vulkan: enable a bounded spin tail after sleeping; false blocks. Unused on Windows Vulkan. Default is false.
+    uint32_t hybridSpinTime;    //Android/Linux Vulkan: 1 ms units, capped at 2 ms; zero disables the spin tail. Unused on Windows Vulkan. Default is 2.
+    bool     allowWaitForSingleObjectOnFence;  //Win32 fence option; Vulkan always blocks using vkWaitSemaphores instead. Default is false.
 } FfxApiSwapchainFramePacingTuning;

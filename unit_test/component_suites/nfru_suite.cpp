@@ -9,7 +9,8 @@
 #include <FidelityFX/host/backends/vk/vk_wrapper.h>
 #include <FidelityFX/host/ffx_frameinterpolation.h>
 #include <FidelityFX/host/ffx_opticalflow.h>
-#include <ffx_api/ffx_framegeneration.h>
+#include <ffx_api/ffx_framegeneration.hpp>
+#include <ffx_api/vk/ffx_api_vk.hpp>
 #include "../../sdk/src/components/opticalflow/ffx_opticalflow_trace.h"
 #include "../../sdk/src/components/frameinterpolation/ffx_frameinterpolation_private.h"
 
@@ -37,11 +38,30 @@ namespace
 {
     // All supported SDK target ABIs are 64-bit; pin changed public descriptors and pass values.
     static_assert(sizeof(void*) == 8);
+    static_assert(FFX_API_FG_COLOR_ENCODING_LINEAR == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_LINEAR);
+    static_assert(FFX_API_FG_COLOR_ENCODING_PQ_ST2084 == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084);
+    static_assert(sizeof(ffxApiCreateContextDescFrameGenerationHdr) == 24);
+    static_assert(offsetof(ffxApiCreateContextDescFrameGenerationHdr, colorEncoding) == 16);
+    static_assert(offsetof(ffxApiCreateContextDescFrameGenerationHdr, referenceWhiteNits) == 20);
+    static_assert(sizeof(FfxFrameInterpolationHdrDescription) == 8);
+    static_assert(offsetof(FfxFrameInterpolationHdrDescription, referenceWhiteNits) == 4);
+    static_assert(sizeof(ffxApiDispatchDescFrameGenerationPrepareHdr) == 24);
+    static_assert(offsetof(ffxApiDispatchDescFrameGenerationPrepareHdr, exposure) == 16);
+    static_assert(FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING == (1u << 3u));
+    static_assert(sizeof(ffxApiConfigureDescFrameGeneration) == 80);
+    static_assert(alignof(ffxApiConfigureDescFrameGeneration) == 8);
+    static_assert(offsetof(ffxApiConfigureDescFrameGeneration, frameID) == 72);
+    static_assert(sizeof(FfxFrameGenerationConfig) == 72);
+    static_assert(alignof(FfxFrameGenerationConfig) == 8);
+    static_assert(offsetof(FfxFrameGenerationConfig, drawDebugPacingLines) == 64);
+    static_assert(sizeof(ffxApiQueryDescFrameGenerationPrerequisites) == 24);
+    static_assert(offsetof(ffxApiQueryDescFrameGenerationPrerequisites, pOutResult) == 16);
     static_assert(FFX_FG_CONTEXT_FLAG_WARP_COMPUTE == (1u << 6));
     static_assert(FFX_FG_CONTEXT_FLAG_FILL_HOLES_COMPUTE == (1u << 7));
     static_assert(FFX_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE == (1u << 8));
     static_assert(FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE == (1u << 9));
     static_assert(FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE == (1u << 11));
+    static_assert(FFX_FG_CONTEXT_FLAG_DISABLE_16BIT == (1u << 17));
     static_assert(FFX_FG_CONTEXT_FLAG_ALL_STAGES_COMPUTE == 0xBC0u);
     static_assert(sizeof(ffxApiDispatchDescFrameGenerationPrepare) == 336);
     static_assert(alignof(ffxApiDispatchDescFrameGenerationPrepare) == 8);
@@ -76,7 +96,7 @@ namespace
     static_assert(FFX_FRAMEINTERPOLATION_PASS_INPAINT == 11);
     static_assert(FFX_FRAMEINTERPOLATION_PASS_POSTPROCESS == 12);
     static_assert(FFX_FRAMEINTERPOLATION_PASS_DEBUG_VIEW == 13);
-    static_assert(FFX_FRAMEINTERPOLATION_PASS_COUNT == 14);
+    static_assert(FFX_FRAMEINTERPOLATION_PASS_COUNT == 15);
 
     static_assert(sizeof(FfxFrameInterpolationContextDescription) == 424);
     static_assert(alignof(FfxFrameInterpolationContextDescription) == 8);
@@ -121,7 +141,8 @@ namespace
         {
             return false;
         }
-        if (features.fp16Supported && !features.shaderInt16)
+        const bool useFp16 = (effectiveFlags & FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT) == 0 && features.fp16Supported;
+        if (useFp16 && !features.shaderInt16)
         {
             unavailableReason = "shaderInt16 is unavailable on the selected Vulkan device";
             return false;
@@ -143,6 +164,7 @@ namespace
 
     // Borrow an initialized Vulkan device and create an NFRU context with the supplied context flags and pixel dimensions.
     // mvDepthSize == {0, 0} selects render size; backBufferFormat selects the colour format.
+    // hdrHeader optionally chains an HDR descriptor before the Vulkan backend.
     // On success, outContext owns the API context and must be destroyed before vkContext. Return the API creation status.
     ffxReturnCode_t CreateNfruContext(unit_test::vk::VulkanContext& vkContext,
                                       const uint32_t                flags,
@@ -153,7 +175,8 @@ namespace
                                       ffxContext&                   outContext,
                                       FfxApiDimensions2D            mvDepthSize      = {},
                                       uint32_t                      backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
-                                      ffxApiMessage                 messageCallback  = ApiMessageSink)
+                                      ffxApiMessage                 messageCallback  = ApiMessageSink,
+                                      ffxApiHeader*                 hdrHeader        = nullptr)
     {
         VkDeviceContext deviceContext{};
         deviceContext.vkDevice              = vkContext.device;
@@ -177,6 +200,11 @@ namespace
         createDesc.mvDepthSize      = mvDepthSize;
         createDesc.backBufferFormat = backBufferFormat;
         createDesc.fpMessage        = messageCallback;
+        if (hdrHeader)
+        {
+            hdrHeader->pNext        = &backendDesc.header;
+            createDesc.header.pNext = hdrHeader;
+        }
         unit_test::vk::SetIdentityMatrix(createDesc.initialViewProjection);
 
         return ffxCreateContext(&outContext, &createDesc.header, nullptr);
@@ -199,7 +227,6 @@ namespace
         configureDesc.flags                              = flags;
         configureDesc.onlyPresentGenerated               = false;
         configureDesc.frameID                            = frameId;
-        configureDesc.dumpGeneratedFramePath             = nullptr;
 
         return ffxConfigure(&context, &configureDesc.header);
     }
@@ -555,7 +582,7 @@ namespace
         }
 
         static FfxErrorCode CreatePipeline(
-            FfxInterface* backendInterface, FfxEffect, FfxPass, uint32_t, const FfxPipelineDescription*, FfxUInt32, FfxPipelineState* outPipeline)
+            FfxInterface* backendInterface, FfxEffect effect, FfxPass pass, uint32_t, const FfxPipelineDescription*, FfxUInt32, FfxPipelineState* outPipeline)
         {
             auto& backend = From(backendInterface);
             ++backend.createPipelineCalls;
@@ -573,6 +600,16 @@ namespace
             }
             *outPipeline          = {};
             outPipeline->pipeline = reinterpret_cast<FfxPipeline>(static_cast<uintptr_t>(1));
+            if (effect == ARM_EFFECT_FRAMEINTERPOLATION &&
+                (pass == FFX_FRAMEINTERPOLATION_PASS_DOWNSAMPLE_INPAINT_SEED || pass == FFX_FRAMEINTERPOLATION_PASS_DOWNSAMPLE_INPAINT_MIP))
+            {
+                outPipeline->srvTextureCount = outPipeline->uavTextureCount = 1;
+                std::snprintf(outPipeline->srvTextureBindings[0].name,
+                              sizeof(outPipeline->srvTextureBindings[0].name),
+                              "%s",
+                              pass == FFX_FRAMEINTERPOLATION_PASS_DOWNSAMPLE_INPAINT_SEED ? "r_inpaint_seed" : "r_inpaint_source");
+                std::snprintf(outPipeline->uavTextureBindings[0].name, sizeof(outPipeline->uavTextureBindings[0].name), "%s", "rw_inpaint_destination");
+            }
             ++backend.activePipelines;
             return FFX_OK;
         }
@@ -710,14 +747,16 @@ namespace
     ffxReturnCode_t CreateFakeNfruContext(FakeNfruBackend& backend,
                                           const uint32_t   flags,
                                           ffxContext&      outContext,
-                                          const uint32_t   backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM)
+                                          const uint32_t   backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
+                                          ffxApiHeader*    extension        = nullptr)
     {
-        auto backendDesc        = backend.MakeBackendDesc();
-        auto createDesc         = MakeFgCreateDesc(192, 192, 96, 96, backBufferFormat);
-        createDesc.header.pNext = reinterpret_cast<ffxApiHeader*>(&backendDesc.header);
-        createDesc.flags        = flags;
-        createDesc.fpMessage    = FakeNfruApiMessageSink;
-        outContext              = nullptr;
+        auto backendDesc         = backend.MakeBackendDesc();
+        backendDesc.header.pNext = extension;
+        auto createDesc          = MakeFgCreateDesc(192, 192, 96, 96, backBufferFormat);
+        createDesc.header.pNext  = reinterpret_cast<ffxApiHeader*>(&backendDesc.header);
+        createDesc.flags         = flags;
+        createDesc.fpMessage     = FakeNfruApiMessageSink;
+        outContext               = nullptr;
         return ffxCreateContext(&outContext, &createDesc.header, nullptr);
     }
 
@@ -778,15 +817,15 @@ namespace
         return prepareDesc;
     }
 
-    ffxApiDispatchDescFrameGeneration MakeFakeDispatchDesc(const uint64_t frameId)
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): Keep the same frame-ID-first convention as FakeDispatch and MakeFakePrepareDesc.
+    ffxApiDispatchDescFrameGeneration MakeFakeDispatchDesc(const uint64_t frameId, const uint32_t format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM)
     {
+        static uint8_t                    commandListToken;
         ffxApiDispatchDescFrameGeneration dispatchDesc{};
-        dispatchDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
-        dispatchDesc.commandList = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
-        dispatchDesc.presentColor =
-            MakeFakeApiResource(192, 192, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
-        dispatchDesc.outputs[0] =
-            MakeFakeApiResource(192, 192, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatchDesc.header.type        = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+        dispatchDesc.commandList        = &commandListToken;
+        dispatchDesc.presentColor       = MakeFakeApiResource(192, 192, format, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+        dispatchDesc.outputs[0]         = MakeFakeApiResource(192, 192, format, FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
         dispatchDesc.numGeneratedFrames = 1;
         dispatchDesc.reset              = true;
         dispatchDesc.frameID            = frameId;
@@ -799,13 +838,280 @@ namespace
         return ffxDispatch(&context, &prepareDesc.header);
     }
 
-    ffxReturnCode_t FakeDispatch(ffxContext& context, const uint64_t frameId)
+    ffxReturnCode_t FakeDispatch(ffxContext& context, const uint64_t frameId, const uint32_t format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM)
     {
-        auto dispatchDesc = MakeFakeDispatchDesc(frameId);
+        auto dispatchDesc = MakeFakeDispatchDesc(frameId, format);
         return ffxDispatch(&context, &dispatchDesc.header);
     }
 
+    struct FakeNfruContextGuard
+    {
+        ffxContext context = nullptr;
+        ~FakeNfruContextGuard()
+        {
+            DestroyContextIfNeeded(context);
+        }
+    };
+
+    struct FakeNfruMessageCapture
+    {
+        explicit FakeNfruMessageCapture(std::vector<std::string>& messages)
+        {
+            g_fakeNfruMessages = &messages;
+        }
+        ~FakeNfruMessageCapture()
+        {
+            g_fakeNfruMessages = nullptr;
+        }
+    };
+
 }  // namespace
+
+UNIT_TEST_CASE(nfru_provider_fake_backend, hdr_create_descriptors_validate_without_allocating)
+{
+    struct Variant
+    {
+        const char* diagnostic;
+        uint32_t    flags;
+        uint32_t    encoding;
+        bool        duplicate;
+        uint32_t    backBufferFormat = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    };
+    const uint32_t hdrFlag    = FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE;
+    const Variant  variants[] = {
+        {"requires ENABLE_HIGH_DYNAMIC_RANGE", 0, FFX_API_FG_COLOR_ENCODING_LINEAR, false, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM},
+        {"encoding must be", hdrFlag, 2, false},
+        {"referenceWhiteNits", hdrFlag, FFX_API_FG_COLOR_ENCODING_PQ_ST2084, false},
+        {"only one HDR descriptor", hdrFlag, FFX_API_FG_COLOR_ENCODING_LINEAR, true},
+        {"backbuffer", hdrFlag, FFX_API_FG_COLOR_ENCODING_LINEAR, false, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM},
+        {"backbuffer", hdrFlag, FFX_API_FG_COLOR_ENCODING_LINEAR, false, FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT},
+    };
+    for (const auto& variant : variants)
+    {
+        FakeNfruBackend                          backend;
+        FakeNfruContextGuard                     context;
+        std::vector<std::string>                 messages;
+        FakeNfruMessageCapture                   capture(messages);
+        ffx::CreateContextDescFrameGenerationHdr hdr{};
+        ffx::CreateContextDescFrameGenerationHdr duplicate{};
+        hdr.colorEncoding = variant.encoding;
+        hdr.header.pNext  = variant.duplicate ? &duplicate.header : nullptr;
+        UNIT_TEST_CHECK(CreateFakeNfruContext(backend, variant.flags, context.context, variant.backBufferFormat, &hdr.header) ==
+                        FFX_API_RETURN_ERROR_PARAMETER);
+        UNIT_TEST_CHECK(context.context == nullptr);
+        UNIT_TEST_CHECK(backend.createResourceCalls == 0 && backend.createPipelineCalls == 0 && backend.activeBackendContexts == 0);
+        UNIT_TEST_CHECK(HasFakeNfruMessage(messages, variant.diagnostic));
+    }
+
+    for (const uint32_t hdrFormat :
+         {FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM})
+    {
+        FakeNfruBackend                          backend;
+        FakeNfruContextGuard                     context;
+        ffx::CreateContextDescFrameGenerationHdr hdr{};
+        const uint32_t flags = hdrFlag | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR;
+        UNIT_TEST_CHECK(CreateFakeNfruContext(backend, flags, context.context, hdrFormat, &hdr.header) == FFX_API_RETURN_OK);
+        hdr.colorEncoding = 2;
+        hdr.header.pNext  = &hdr.header;
+        UNIT_TEST_CHECK(FakePrepare(context.context, 1, true) == FFX_API_RETURN_OK);
+        auto dispatch = MakeFakeDispatchDesc(1, hdrFormat);
+        dispatch.outputs[0].description.usage |= FFX_API_RESOURCE_USAGE_RENDERTARGET;
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_OK);
+    }
+    return true;
+}
+
+UNIT_TEST_CASE(nfru_provider_fake_backend, hdr_fp16_format_limits_and_mismatch_validation)
+{
+    FakeNfruBackend          backend;
+    FakeNfruContextGuard     context;
+    std::vector<std::string> messages;
+    FakeNfruMessageCapture   capture(messages);
+    const uint32_t           flags = FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH;
+    UNIT_TEST_CHECK(CreateFakeNfruContext(backend, flags, context.context, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+
+    // R11G11B10 history and output must not enter the FP16 HDR context.
+    auto badPrepare = MakeFakePrepareDesc(1, true);
+    badPrepare.colorTm1 =
+        MakeFakeApiResource(192, 192, FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &badPrepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+
+    uint64_t frameId = 1;
+    for (const float exposure : {0.25f, 1.0f, 4.0f, 16.0f, std::numeric_limits<float>::min(), 1.0f / std::numeric_limits<float>::min()})
+    {
+        auto                                       prepare = MakeFakePrepareDesc(frameId, true);
+        ffx::DispatchDescFrameGenerationPrepareHdr hdr{};
+        hdr.exposure         = exposure;
+        prepare.header.pNext = &hdr.header;
+        prepare.colorTm1     = MakeFakeApiResource(
+            192, 192, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_OK);
+
+        if (frameId == 1)
+        {
+            auto badDispatch                          = MakeFakeDispatchDesc(frameId, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+            badDispatch.outputs[0].description.format = FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
+            UNIT_TEST_CHECK(ffxDispatch(&context.context, &badDispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+        }
+
+        auto dispatch  = MakeFakeDispatchDesc(frameId, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        dispatch.reset = frameId == 1;
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_OK);
+        FrameInterpolationConstants constants{};
+        std::memcpy(&constants, backend.constantData, sizeof(constants));
+        UNIT_TEST_CHECK(constants.hdrExposure[0] == exposure);
+        UNIT_TEST_CHECK(std::isfinite(constants.hdrExposure[1]) && constants.hdrExposure[1] > 0.0f);
+        UNIT_TEST_CHECK(constants.hdrExposure[2] > 0.0f && constants.hdrExposure[2] <= 65504.0f);
+        UNIT_TEST_CHECK(static_cast<double>(constants.hdrExposure[2]) * exposure <= 65504.0);
+        const double mappedLimit = constants.hdrExposure[3];
+        UNIT_TEST_CHECK(mappedLimit > 0.0 && mappedLimit < 1.0);
+        UNIT_TEST_CHECK(mappedLimit / (1.0 - mappedLimit) <= 65504.0);
+        ++frameId;
+    }
+    return true;
+}
+
+UNIT_TEST_CASE(nfru_provider_fake_backend, hdr_prepare_rejects_invalid_extensions_and_allows_retry)
+{
+    FakeNfruBackend          backend;
+    FakeNfruContextGuard     context;
+    std::vector<std::string> messages;
+    FakeNfruMessageCapture   capture(messages);
+    const uint32_t           flags =
+        FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR;
+    UNIT_TEST_CHECK(CreateFakeNfruContext(backend, flags, context.context, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+    ffx::DispatchDescFrameGenerationPrepareHdr hdr{};
+    ffx::ConfigureDescFrameGeneration          configure{};
+    configure.flags        = FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+    configure.header.pNext = &hdr.header;
+    UNIT_TEST_CHECK(ffxConfigure(&context.context, &configure.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    configure.header.pNext = nullptr;
+    UNIT_TEST_CHECK(ffxConfigure(&context.context, &configure.header) == FFX_API_RETURN_OK);
+    FfxApiEffectMemoryUsage                        usage{};
+    ffx::QueryDescFrameGenerationGetGPUMemoryUsage query{};
+    query.gpuMemoryUsageFrameGeneration = &usage;
+    query.header.pNext                  = &hdr.header;
+    UNIT_TEST_CHECK(ffxQuery(&context.context, &query.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    query.header.pNext = nullptr;
+    UNIT_TEST_CHECK(ffxQuery(&context.context, &query.header) == FFX_API_RETURN_OK);
+    UNIT_TEST_CHECK(HasFakeNfruMessage(messages, "hdr_descriptor_wrong_operation"));
+    for (const float value : {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::denorm_min(),
+                              std::numeric_limits<float>::max()})
+    {
+        auto prepare           = MakeFakePrepareDesc(1, true);
+        hdr.exposure           = value;
+        prepare.header.pNext   = &hdr.header;
+        const size_t resources = backend.resources.size();
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+        UNIT_TEST_CHECK(backend.resources.size() == resources && backend.scheduleCalls == 0);
+        UNIT_TEST_CHECK(HasFakeNfruMessage(messages, "invalid_hdr_exposure"));
+    }
+    auto                                       prepare = MakeFakePrepareDesc(1, true);
+    ffx::DispatchDescFrameGenerationPrepareHdr duplicate{};
+    hdr.exposure         = 1.0f;
+    hdr.header.pNext     = &duplicate.header;
+    prepare.header.pNext = &hdr.header;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    hdr.header.pNext = nullptr;
+    ffx::CreateContextDescFrameGenerationHdr misplaced{};
+    prepare.header.pNext = &misplaced.header;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    prepare.header.pNext = &hdr.header;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_OK);
+    auto dispatch                          = MakeFakeDispatchDesc(1, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+    dispatch.outputs[0].description.format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    dispatch.outputs[0].description.format   = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    dispatch.presentColor.description.format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    dispatch.presentColor.description.format = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    dispatch.outputs[0].description.width    = 191;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    dispatch.outputs[0].description.width = 192;
+    dispatch.header.pNext                 = &hdr.header;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    dispatch.header.pNext = nullptr;
+    UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_OK);
+
+    FakeNfruBackend      sdrBackend;
+    FakeNfruContextGuard sdrContext;
+    UNIT_TEST_CHECK(CreateFakeNfruContext(sdrBackend, flags & ~FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE, sdrContext.context) == FFX_API_RETURN_OK);
+    UNIT_TEST_CHECK(ffxDispatch(&sdrContext.context, &prepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    prepare.header.pNext = nullptr;
+    UNIT_TEST_CHECK(ffxDispatch(&sdrContext.context, &prepare.header) == FFX_API_RETURN_OK);
+
+    FakeNfruBackend      externalBackend;
+    FakeNfruContextGuard externalContext;
+    UNIT_TEST_CHECK(CreateFakeNfruContext(externalBackend,
+                                          flags & ~FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR,
+                                          externalContext.context,
+                                          FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+    auto externalPrepare         = MakeFakePrepareDesc(1, true);
+    externalPrepare.header.pNext = &hdr.header;
+    externalPrepare.colorTm1 =
+        MakeFakeApiResource(192, 192, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    const size_t resourceCount = externalBackend.resources.size();
+    UNIT_TEST_CHECK(ffxDispatch(&externalContext.context, &externalPrepare.header) == FFX_API_RETURN_ERROR_PARAMETER);
+    UNIT_TEST_CHECK(externalBackend.resources.size() == resourceCount);
+    externalPrepare.colorTm1.description.format = FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    UNIT_TEST_CHECK(ffxDispatch(&externalContext.context, &externalPrepare.header) == FFX_API_RETURN_OK);
+    UNIT_TEST_CHECK(FakeDispatch(externalContext.context, 1, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+    return true;
+}
+
+UNIT_TEST_CASE(nfru_provider_fake_backend, hdr_exposure_snapshot_defaults_and_pipeline_lifetime)
+{
+    FakeNfruBackend          backend;
+    FakeNfruContextGuard     context;
+    std::vector<std::string> messages;
+    FakeNfruMessageCapture   capture(messages);
+    const uint32_t           flags =
+        FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR;
+    UNIT_TEST_CHECK(CreateFakeNfruContext(backend, flags, context.context, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+    UNIT_TEST_CHECK(
+        ConfigureNfruContext(context.context, true, FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY | FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING, 1) ==
+        FFX_API_RETURN_OK);
+    const uint32_t pipelineCount = backend.createPipelineCalls;
+    uint64_t       frameId       = 1;
+    for (const float value : {0.25f, 4.0f, 1.0f, 0.0f, -1.0f})
+    {
+        auto                                       prepare = MakeFakePrepareDesc(frameId, true);
+        ffx::DispatchDescFrameGenerationPrepareHdr hdr{};
+        hdr.exposure         = value;
+        prepare.header.pNext = &hdr.header;
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &prepare.header) == FFX_API_RETURN_OK);
+        hdr.exposure     = std::numeric_limits<float>::quiet_NaN();
+        hdr.header.pNext = &hdr.header;
+        auto dispatch    = MakeFakeDispatchDesc(frameId, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT);
+        dispatch.reset   = frameId == 4;
+        UNIT_TEST_CHECK(ffxDispatch(&context.context, &dispatch.header) == FFX_API_RETURN_OK);
+        FrameInterpolationConstants constants{};
+        std::memcpy(&constants, backend.constantData, sizeof(constants));
+        const float expected = value > 0.0f ? value : static_cast<float>(std::exp(2.0));
+        UNIT_TEST_CHECK(constants.hdrExposure[0] == expected);
+        UNIT_TEST_CHECK(std::abs(constants.hdrExposure[1] * expected - 1.0f) < 1e-6f);
+        UNIT_TEST_CHECK(constants.hdrExposure[2] > 0.0f && static_cast<double>(constants.hdrExposure[2]) * expected <= 65504.0);
+        UNIT_TEST_CHECK(constants.hdrExposure[3] < 1.0f);
+        UNIT_TEST_CHECK(backend.createPipelineCalls == pipelineCount);
+        UNIT_TEST_CHECK(constants._Reset == (frameId == 1 || frameId == 4));
+        if (value <= 0.0f)
+            UNIT_TEST_CHECK(HasFakeNfruMessage(messages, "non_positive_hdr_exposure"));
+        ++frameId;
+    }
+    UNIT_TEST_CHECK(FakePrepare(context.context, frameId, true) == FFX_API_RETURN_OK);
+    UNIT_TEST_CHECK(FakeDispatch(context.context, frameId, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT) == FFX_API_RETURN_OK);
+    FrameInterpolationConstants constants{};
+    std::memcpy(&constants, backend.constantData, sizeof(constants));
+    UNIT_TEST_CHECK(constants.hdrExposure[0] == static_cast<float>(std::exp(2.0)));
+    UNIT_TEST_CHECK(std::count_if(messages.begin(), messages.end(), [](const std::string& message) {
+                        return message.find("event=hdr_exposure_default") != std::string::npos;
+                    }) == 1);
+    UNIT_TEST_CHECK(HasFakeNfruMessage(messages, "event=hdr_prepared_parameters exposure=0.25"));
+    return true;
+}
 
 UNIT_TEST_CASE(nfru_provider_fake_backend, rejects_unmatched_and_duplicate_frames)
 {
@@ -1109,27 +1415,29 @@ namespace
         std::unique_ptr<FfxFrameInterpolationContext> context = std::make_unique<FfxFrameInterpolationContext>();
         FfxFrameInterpolationPrepareDescription       prepare{};
         FrameInterpolationConstants                   staged{};
-        uint32_t                                      registrations = FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT;
+        uint32_t                                      registrations      = FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT;
+        FfxErrorCode                                  registrationResult = FFX_OK;
 
         // Build private component state from pixel dimensions and component flags, without allocating GPU resources.
         // render defines jitter units; mvDepth/display determine MV normalization and internal resolution lanes.
         JitterBackend(FfxDimensions2D render, FfxDimensions2D mvDepth, FfxDimensions2D display, uint32_t flags, FfxFiMessage messageCallback = nullptr)
         {
             // The opaque component context owns the private storage, as in the component API itself.
-            auto& state                            = *reinterpret_cast<FfxArmFrameInterpolationContext_Private*>(context.get());
-            state.contextDescription.maxRenderSize = render;
-            state.contextDescription.mvDepthSize   = mvDepth;
-            state.contextDescription.displaySize   = display;
-            state.contextDescription.flags         = flags;
-            state.contextDescription.fpMessage     = messageCallback;
-            state.resolutionPlan                   = ffxNfruDeriveResolutionPlan(display, mvDepth, FFX_FRAMEINTERPOLATION_DATA_GRAPH_ALIGNMENT);
-            state.mvDepthLane                      = state.resolutionPlan.mvDepthLane;
-            state.flowLane                         = state.resolutionPlan.flowLane;
-            state.enableDataGraphFI                = false;
-            state.constants._RenderSize[0]         = static_cast<int32_t>(render.width);
-            state.constants._RenderSize[1]         = static_cast<int32_t>(render.height);
-            state.constants._DisplaySize[0]        = static_cast<int32_t>(display.width);
-            state.constants._DisplaySize[1]        = static_cast<int32_t>(display.height);
+            auto& state                               = *reinterpret_cast<FfxArmFrameInterpolationContext_Private*>(context.get());
+            state.contextDescription.maxRenderSize    = render;
+            state.contextDescription.mvDepthSize      = mvDepth;
+            state.contextDescription.displaySize      = display;
+            state.contextDescription.flags            = flags;
+            state.contextDescription.backBufferFormat = FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+            state.contextDescription.fpMessage        = messageCallback;
+            state.resolutionPlan                      = ffxNfruDeriveResolutionPlan(display, mvDepth, FFX_FRAMEINTERPOLATION_DATA_GRAPH_ALIGNMENT);
+            state.mvDepthLane                         = state.resolutionPlan.mvDepthLane;
+            state.flowLane                            = state.resolutionPlan.flowLane;
+            state.enableDataGraphFI                   = false;
+            state.constants._RenderSize[0]            = static_cast<int32_t>(render.width);
+            state.constants._RenderSize[1]            = static_cast<int32_t>(render.height);
+            state.constants._DisplaySize[0]           = static_cast<int32_t>(display.width);
+            state.constants._DisplaySize[1]           = static_cast<int32_t>(display.height);
             state.lastFrameViewProjection[0] = state.lastFrameViewProjection[5] = state.lastFrameViewProjection[10] = state.lastFrameViewProjection[15] = 1.0f;
             // Synthetic handles and minimal binding counts let dispatch schedule jobs without a real backend.
             for (uint32_t i = 0; i < FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT; ++i)
@@ -1145,7 +1453,9 @@ namespace
             backend.scratchBuffer = this;
             // Map any input resource to a fresh synthetic output handle; no image contents are accessed.
             backend.fpRegisterResource = [](FfxInterface* interface, const FfxResource*, FfxUInt32, FfxResourceInternal* out) -> FfxErrorCode {
-                auto& self         = *static_cast<JitterBackend*>(interface->scratchBuffer);
+                auto& self = *static_cast<JitterBackend*>(interface->scratchBuffer);
+                if (self.registrationResult != FFX_OK)
+                    return self.registrationResult;
                 out->internalIndex = static_cast<int32_t>(++self.registrations);
                 return FFX_OK;
             };
@@ -1177,6 +1487,11 @@ namespace
             prepare.depthTm1.description.width  = state.mvDepthLane.width;
             prepare.depthTm1.description.height = state.mvDepthLane.height;
             prepare.depthTm1Next                = prepare.depthTm1;
+            prepare.colorTm1.resource           = this;
+            prepare.colorTm1.description.type   = FFX_RESOURCE_TYPE_TEXTURE2D;
+            prepare.colorTm1.description.width  = display.width;
+            prepare.colorTm1.description.height = display.height;
+            prepare.colorTm1.description.format = state.contextDescription.backBufferFormat;
         }
 
         // Prepare frameID with sample jitter in render pixels and return the component status.
@@ -1222,6 +1537,98 @@ UNIT_TEST_CASE(nfru_api, infinite_depth_uses_near_plane)
         UNIT_TEST_CHECK(std::abs(backend.staged._DeviceToViewDepth[1] - expectedDepthE) < 1e-6f);
     }
 
+    return true;
+}
+
+UNIT_TEST_CASE(nfru_api, hdr_host_entry_points_preserve_exposure_on_validation_failure)
+{
+    std::vector<std::string> messages;
+    FakeNfruMessageCapture   capture(messages);
+    const uint32_t           flags = FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE;
+    JitterBackend            backend(
+        {128, 64}, {64, 32}, {256, 128}, flags, [](FfxMsgType type, const char* message) { FakeNfruApiMessageSink(static_cast<uint32_t>(type), message); });
+    backend.prepare.frameID = 1;
+    FfxFrameInterpolationHdrPrepareDescription hdr{4.0f};
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_OK);
+    hdr.exposure = 0.25f;
+    UNIT_TEST_CHECK(backend.Dispatch(1) == FFX_OK);
+    UNIT_TEST_CHECK(backend.staged.hdrExposure[0] == 4.0f && backend.staged.hdrExposure[1] == 0.25f);
+    const FfxResource validHistory = backend.prepare.colorTm1;
+    for (uint32_t invalid = 0; invalid < 3; ++invalid)
+    {
+        backend.prepare.colorTm1 = validHistory;
+        if (invalid == 0)
+            backend.prepare.colorTm1.description.type = FFX_RESOURCE_TYPE_BUFFER;
+        else if (invalid == 1)
+            backend.prepare.colorTm1.description.width = 255;
+        else
+            backend.prepare.colorTm1.description.format = FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        const uint32_t registrations = backend.registrations;
+        UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_ERROR_INVALID_ARGUMENT);
+        UNIT_TEST_CHECK(backend.registrations == registrations);
+    }
+    backend.prepare.colorTm1 = validHistory;
+    for (const float value : {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::denorm_min(),
+                              std::numeric_limits<float>::max()})
+    {
+        const uint32_t registrations = backend.registrations;
+        hdr.exposure                 = value;
+        UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_ERROR_INVALID_ARGUMENT);
+        UNIT_TEST_CHECK(backend.registrations == registrations);
+        UNIT_TEST_CHECK(backend.Dispatch(1) == FFX_OK);
+        UNIT_TEST_CHECK(backend.staged.hdrExposure[0] == 4.0f);
+    }
+
+    backend.registrationResult = FFX_ERROR_BACKEND_API_ERROR;
+    hdr.exposure               = 2.0f;
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_ERROR_BACKEND_API_ERROR);
+    backend.registrationResult = FFX_OK;
+    UNIT_TEST_CHECK(backend.Dispatch(1) == FFX_OK);
+    UNIT_TEST_CHECK(backend.staged.hdrExposure[0] == 4.0f);
+
+    for (const float value : {std::numeric_limits<float>::min(), 1.0f / std::numeric_limits<float>::min(), 3.0f})
+    {
+        hdr.exposure = value;
+        UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_OK);
+        UNIT_TEST_CHECK(backend.Dispatch(1) == FFX_OK);
+        UNIT_TEST_CHECK(backend.staged.hdrExposure[0] == value);
+        UNIT_TEST_CHECK(std::isfinite(backend.staged.hdrExposure[1]) && backend.staged.hdrExposure[1] >= std::numeric_limits<float>::min());
+        UNIT_TEST_CHECK(static_cast<double>(backend.staged.hdrExposure[2]) * value <= 65504.0);
+        const double mappedLimit = backend.staged.hdrExposure[3];
+        UNIT_TEST_CHECK(mappedLimit / (1.0 - mappedLimit) <= 65504.0);
+    }
+    UNIT_TEST_CHECK(backend.Prepare(2, {0, 0}) == FFX_OK);
+    UNIT_TEST_CHECK(backend.Dispatch(2) == FFX_OK);
+    UNIT_TEST_CHECK(backend.staged.hdrExposure[0] == static_cast<float>(std::exp(2.0)));
+    hdr.exposure = 0.0f;
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), &backend.prepare, &hdr) == FFX_OK);
+    UNIT_TEST_CHECK(backend.Prepare(3, {0, 0}) == FFX_OK);
+    UNIT_TEST_CHECK(std::count_if(messages.begin(), messages.end(), [](const std::string& message) {
+                        return message.find("event=hdr_exposure_default") != std::string::npos;
+                    }) == 1);
+
+    JitterBackend sdr({128, 64}, {64, 32}, {256, 128}, 0);
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(sdr.context.get(), &sdr.prepare, &hdr) == FFX_ERROR_INVALID_ARGUMENT);
+    UNIT_TEST_CHECK(sdr.Prepare(1, {0, 0}) == FFX_OK);
+    UNIT_TEST_CHECK(sdr.Dispatch(1) == FFX_OK);
+    UNIT_TEST_CHECK(sdr.staged.hdrExposure[0] == 1.0f && sdr.staged.hdrExposure[1] == 1.0f);
+
+    auto                                    context = std::make_unique<FfxFrameInterpolationContext>();
+    FfxFrameInterpolationContextDescription create{};
+    create.backBufferFormat = FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
+    FfxFrameInterpolationHdrDescription config{FFX_FRAMEINTERPOLATION_COLOR_ENCODING_LINEAR, 0.0f};
+    UNIT_TEST_CHECK(ffxFrameInterpolationContextCreateWithHdr(context.get(), &create, &config) == FFX_ERROR_INVALID_ARGUMENT);
+    create.flags         = flags;
+    config.colorEncoding = 1;
+    UNIT_TEST_CHECK(ffxFrameInterpolationContextCreateWithHdr(context.get(), &create, &config) == FFX_ERROR_INVALID_ARGUMENT);
+    config.colorEncoding    = FFX_FRAMEINTERPOLATION_COLOR_ENCODING_LINEAR;
+    create.backBufferFormat = FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+    UNIT_TEST_CHECK(ffxFrameInterpolationContextCreateWithHdr(context.get(), &create, &config) == FFX_ERROR_INVALID_ARGUMENT);
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(nullptr, &backend.prepare, &hdr) == FFX_ERROR_INVALID_POINTER);
+    UNIT_TEST_CHECK(ffxFrameInterpolationPrepareWithHdr(backend.context.get(), nullptr, &hdr) == FFX_ERROR_INVALID_POINTER);
     return true;
 }
 
@@ -1372,6 +1779,7 @@ UNIT_TEST_CASE(nfru_api, create_destroy_with_flag_variants)
 
     const uint32_t variants[] = {
         0,
+        FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT,
         FFX_API_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION,
         FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED | FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE,
 #if FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES
@@ -1387,9 +1795,18 @@ UNIT_TEST_CASE(nfru_api, create_destroy_with_flag_variants)
             unit_test::MarkTestSkipped(unavailableReason);
             continue;
         }
-        ffxContext context = nullptr;
-        const auto createResult =
-            CreateNfruContext(vkContext, flags, 256, 256, 128, 128, context, {}, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, FakeNfruApiMessageSink);
+        ffxContext context      = nullptr;
+        const auto createResult = CreateNfruContext(
+            vkContext,
+            flags,
+            256,
+            256,
+            128,
+            128,
+            context,
+            {},
+            (flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT : FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
+            FakeNfruApiMessageSink);
         if (createResult == FFX_API_RETURN_ERROR_RUNTIME_ERROR)
         {
             unit_test::vk::DestroyVulkanContext(vkContext);
@@ -2566,9 +2983,9 @@ static bool DispatchTriangleGeneration(FfxApiDimensions2D mvDepthSize           
             }
 
             std::vector<uint8_t> outputRgba;
-            if (!unit_test::vk::ReadbackRgba8Image(vkContext, output, outputRgba, &errorMessage))
+            if (!unit_test::vk::ReadbackColorImage(vkContext, output, outputRgba, &errorMessage))
             {
-                failureReason = "ReadbackRgba8Image failed: " + errorMessage;
+                failureReason = "ReadbackColorImage failed: " + errorMessage;
                 break;
             }
             for (size_t i = 0; i + 3 < outputRgba.size(); i += 4)
@@ -2671,6 +3088,24 @@ namespace
             rgb[channel] = exponent == 31 ? std::numeric_limits<float>::quiet_NaN()
                                           : std::ldexp(static_cast<float>(mantissa + (exponent == 0 ? 0u : 1u << mantissaBits)),
                                                        (exponent == 0 ? -14 : static_cast<int>(exponent) - 15) - static_cast<int>(mantissaBits));
+        }
+        return rgb;
+    }
+
+    // Decode RGB from an eight-byte RGBA16F texel; reject non-finite encodings as in DecodeRgb11.
+    std::array<float, 3> DecodeRgb16(const uint8_t* pixel)
+    {
+        std::array<float, 3> rgb{};
+        for (size_t channel = 0; channel < rgb.size(); ++channel)
+        {
+            uint16_t bits = 0;
+            std::memcpy(&bits, pixel + channel * sizeof(bits), sizeof(bits));
+            const uint32_t exponent = (bits >> 10) & 31u;
+            const uint32_t mantissa = bits & 1023u;
+            const float    value =
+                exponent == 31 ? std::numeric_limits<float>::quiet_NaN()
+                               : std::ldexp(static_cast<float>(mantissa + (exponent == 0 ? 0u : 1024u)), exponent == 0 ? -24 : static_cast<int>(exponent) - 25);
+            rgb[channel] = (bits & 0x8000u) != 0 ? -value : value;
         }
         return rgb;
     }
@@ -2803,7 +3238,7 @@ namespace
                 error = "NFRU jitter prepare/dispatch failed: " + std::to_string(dispatched);
                 return false;
             }
-            return unit_test::vk::SubmitCommandBuffer(vk, commands, &error) && unit_test::vk::ReadbackRgba8Image(vk, output, pixels, &error);
+            return unit_test::vk::SubmitCommandBuffer(vk, commands, &error) && unit_test::vk::ReadbackColorImage(vk, output, pixels, &error);
         }
     };
 
@@ -2891,7 +3326,7 @@ namespace
                     if (!scene.Initialize(flags, variant.render, variant.mvDepth, variant.display, sky))
                         UNIT_TEST_FAIL(scene.error + ", topology=" + std::to_string(variantIndex));
                     std::vector<uint8_t> source;
-                    if (!unit_test::vk::ReadbackRgba8Image(device.context, scene.color, source, &error))
+                    if (!unit_test::vk::ReadbackColorImage(device.context, scene.color, source, &error))
                         UNIT_TEST_FAIL(error);
                     // Reject non-finite or flat source images: a blank/constant image could make incorrect warps look equivalent.
                     float minimum = 1.0f, maximum = 0;
@@ -3022,4 +3457,297 @@ UNIT_TEST_CASE(nfru_api, jitter_cancellation_preserves_sky_motion_compute)
 UNIT_TEST_CASE(nfru_api, jitter_cancellation_preserves_sky_motion_fragment)
 {
     return RunJitterGpuEquivalence(true, true);
+}
+
+// Exercise floating-point Linear HDR and both packed PQ layouts using the same real-GPU regression.
+static bool RunHdrGpuFormat(unit_test::vk::VulkanContext& vk, uint32_t apiFormat, VkFormat imageFormat, bool pq, bool downsample = false)
+{
+    VkFormatProperties formatProperties{};
+    vkGetPhysicalDeviceFormatProperties(vk.physicalDevice, imageFormat, &formatProperties);
+    constexpr VkFormatFeatureFlags kRequiredFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if ((formatProperties.optimalTilingFeatures & kRequiredFeatures) != kRequiredFeatures)
+        UNIT_TEST_SKIP("Sampled color-attachment support is unavailable for HDR format " + std::to_string(apiFormat));
+
+    std::string error;
+
+    ffxContext           context = nullptr;
+    unit_test::vk::Image presentColor{}, output{}, depth{}, motionVectors{};
+    auto                 cleanup = [&]() {
+        DestroyContextIfNeeded(context);
+        unit_test::vk::DestroyImage(vk, motionVectors);
+        unit_test::vk::DestroyImage(vk, depth);
+        unit_test::vk::DestroyImage(vk, output);
+        unit_test::vk::DestroyImage(vk, presentColor);
+    };
+
+    if (!vk.enabledFeatures.fragmentStoresAndAtomics)
+    {
+        cleanup();
+        UNIT_TEST_SKIP("fragmentStoresAndAtomics is unavailable; the NFRU fragment HDR path was not executed");
+    }
+    std::string unavailableReason;
+    if (!CheckNfruShaderCapabilities(vk, 0u, unavailableReason))
+    {
+        cleanup();
+        UNIT_TEST_SKIP(unavailableReason);
+    }
+
+    const uint32_t           kWidth      = downsample ? 960 : 128;
+    const uint32_t           kHeight     = downsample ? 540 : 64;
+    const FfxApiDimensions2D mvDepthSize = downsample ? FfxApiDimensions2D{1440, 810} : FfxApiDimensions2D{kWidth, kHeight};
+    // External color history exercises both PQ preprocess sources in the downsampled case.
+    const uint32_t flags = FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE | FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH |
+                           (downsample ? 0u : FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR);
+    ffx::CreateContextDescFrameGenerationHdr hdr{};
+    hdr.colorEncoding      = pq ? FFX_API_FG_COLOR_ENCODING_PQ_ST2084 : FFX_API_FG_COLOR_ENCODING_LINEAR;
+    hdr.referenceWhiteNits = 203.0f;
+    if (CreateNfruContext(vk, flags, kWidth, kHeight, kWidth, kHeight, context, mvDepthSize, apiFormat, ApiMessageSink, &hdr.header) != FFX_API_RETURN_OK)
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Failed to create HDR context for format " + std::to_string(apiFormat));
+    }
+
+    constexpr VkImageUsageFlags kInputUsage      = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkImageUsageFlags kColorInputUsage = kInputUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkImageUsageFlags     kOutputUsage     = unit_test::vk::GetOutputImageUsageFlags(false);
+    if (!unit_test::vk::CreateImage2D(vk, kWidth, kHeight, imageFormat, kColorInputUsage, presentColor, &error) ||
+        !unit_test::vk::CreateImage2D(vk, kWidth, kHeight, imageFormat, kOutputUsage, output, &error) ||
+        !unit_test::vk::CreateImage2D(vk, mvDepthSize.width, mvDepthSize.height, VK_FORMAT_R32_SFLOAT, kInputUsage, depth, &error) ||
+        !unit_test::vk::CreateImage2D(vk, mvDepthSize.width, mvDepthSize.height, VK_FORMAT_R16G16_SFLOAT, kInputUsage, motionVectors, &error) ||
+        !unit_test::vk::ClearImage(vk, depth, {0.5f, 0.0f, 0.0f, 0.0f}, &error) ||
+        !unit_test::vk::ClearImage(vk, motionVectors, {0.0f, 0.0f, 0.0f, 0.0f}, &error))
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Failed to create/initialize HDR test resources: " + error);
+    }
+
+    auto dispatchAndReadback =
+        [&](uint64_t frameId, bool reset, float exposure, const std::array<float, 4>& color, std::vector<uint8_t>& outPixels, bool debugView = false) -> bool {
+        auto encoded = color;
+        if (pq)
+        {
+            for (size_t channel = 0; channel < 3; ++channel)
+            {
+                const double p   = std::pow(std::clamp(static_cast<double>(color[channel]) * 203.0 / 10000.0, 0.0, 1.0), 2610.0 / 16384.0);
+                encoded[channel] = static_cast<float>(std::pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1.0 + (2392.0 / 128.0) * p), 2523.0 / 32.0));
+            }
+        }
+        if (!unit_test::vk::ClearImage(vk, presentColor, encoded, &error) || !unit_test::vk::ClearImage(vk, output, {0.0f, 0.0f, 0.0f, 0.0f}, &error))
+            return false;
+        const uint32_t dispatchFlags = FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY | (debugView ? FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW : 0u);
+        if (ConfigureNfruContext(context, true, dispatchFlags, frameId) != FFX_API_RETURN_OK)
+        {
+            error = "ConfigureNfruContext failed";
+            return false;
+        }
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        if (!unit_test::vk::BeginCommandBuffer(vk, commands, &error))
+            return false;
+
+        ffx::DispatchDescFrameGenerationPrepareHdr hdrPrepare{};
+        hdrPrepare.exposure = exposure;
+
+        ffxApiDispatchDescFrameGenerationPrepare prepare{};
+        prepare.header.type             = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
+        prepare.header.pNext            = &hdrPrepare.header;
+        prepare.frameID                 = frameId;
+        prepare.commandList             = commands;
+        prepare.jitterOffset            = {0.0f, 0.0f};
+        prepare.motionVectorScale       = {static_cast<float>(mvDepthSize.width), static_cast<float>(mvDepthSize.height)};
+        prepare.frameTimeDelta          = 16.6f;
+        prepare.cameraNear              = 0.1f;
+        prepare.cameraFar               = 1000.0f;
+        prepare.cameraFovAngleVertical  = 1.2f;
+        prepare.viewSpaceToMetersFactor = 1.0f;
+        prepare.depth                   = unit_test::vk::PrepareApiInputImageResource(commands, depth);
+        prepare.motionVectors           = unit_test::vk::PrepareApiInputImageResource(commands, motionVectors);
+        if (downsample)
+        {
+            prepare.colorTm1 = unit_test::vk::PrepareApiInputImageResource(commands, presentColor);
+        }
+        unit_test::vk::SetIdentityMatrix(prepare.viewProjection);
+
+        ffxApiDispatchDescFrameGeneration dispatch{};
+        dispatch.header.type        = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+        dispatch.frameID            = frameId;
+        dispatch.commandList        = commands;
+        dispatch.reset              = reset;
+        dispatch.presentColor       = unit_test::vk::PrepareApiInputImageResource(commands, presentColor);
+        dispatch.outputs[0]         = unit_test::vk::PrepareApiOutputImageResource(commands, output, false);
+        dispatch.numGeneratedFrames = 1;
+
+        const auto prepRc = ffxDispatch(&context, &prepare.header);
+        const auto dispRc = prepRc == FFX_API_RETURN_OK ? ffxDispatch(&context, &dispatch.header) : prepRc;
+        if (dispRc != FFX_API_RETURN_OK)
+        {
+            vkFreeCommandBuffers(vk.device, vk.commandPool, 1, &commands);
+            error = "ffxDispatch failed with code " + std::to_string(dispRc);
+            return false;
+        }
+        return unit_test::vk::SubmitCommandBuffer(vk, commands, &error) && unit_test::vk::ReadbackColorImage(vk, output, outPixels, &error);
+    };
+
+    const auto decode = [pq, imageFormat](const uint8_t* data, bool linearizePq = true) -> std::array<float, 3> {
+        if (!pq)
+            return DecodeRgb16(data);
+        uint32_t packed = 0;
+        std::memcpy(&packed, data, sizeof(packed));
+        const uint32_t       redShift = imageFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? 20 : 0;
+        std::array<float, 3> rgb{};
+        const uint32_t       shifts[] = {redShift, 10, 20 - redShift};
+        for (size_t channel = 0; channel < 3; ++channel)
+        {
+            const double code = ((packed >> shifts[channel]) & 1023u) / 1023.0;
+            if (!linearizePq)
+            {
+                rgb[channel] = static_cast<float>(code);
+                continue;
+            }
+            const double p = std::pow(code, 32.0 / 2523.0);
+            rgb[channel] =
+                static_cast<float>(10000.0 / 203.0 * std::pow(std::max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - (2392.0 / 128.0) * p), 16384.0 / 2610.0));
+        }
+        return rgb;
+    };
+    std::vector<uint8_t> pixels;
+    // Frame 1 (reset): verify unexposed linear >1.0 channel isolation on reset copy.
+    if (!dispatchAndReadback(1, true, 0.25f, {12.0f, 4.0f, 1.5f, 1.0f}, pixels))
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Frame 1 reset dispatch failed: " + error);
+    }
+    const size_t texelSize    = pq ? 4u : 8u;
+    const size_t centerOffset = ((static_cast<size_t>(kHeight) / 2) * kWidth + (kWidth / 2)) * texelSize;
+    const auto   resetCenter  = decode(pixels.data() + centerOffset);
+    if (!std::isfinite(resetCenter[0]) || !std::isfinite(resetCenter[1]) || !std::isfinite(resetCenter[2]) || std::abs(resetCenter[0] - 12.0f) > 0.25f ||
+        std::abs(resetCenter[1] - 4.0f) > 0.125f || std::abs(resetCenter[2] - 1.5f) > 0.125f)
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Unexpected HDR reset copy RGB values");
+    }
+
+    // Frame 2 (interpolated): verify highlights >1.0 survive full NFRU HDR pipeline without LDR clipping or channel swap.
+    if (!dispatchAndReadback(2, false, 2.0f, {12.0f, 4.0f, 1.5f, 1.0f}, pixels))
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Frame 2 interpolated dispatch failed: " + error);
+    }
+    for (size_t i = 0; i < pixels.size(); i += texelSize)
+    {
+        const auto rgb = decode(pixels.data() + i);
+        if (!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2]))
+        {
+            cleanup();
+            UNIT_TEST_FAIL("Non-finite output detected in HDR highlight interpolation");
+        }
+    }
+    const auto interpCenter = decode(pixels.data() + centerOffset);
+    if (!(interpCenter[0] > 6.0f && interpCenter[1] > 2.0f && interpCenter[2] > 1.0f && interpCenter[0] > interpCenter[1] && interpCenter[1] > interpCenter[2]))
+    {
+        cleanup();
+        UNIT_TEST_FAIL("HDR interpolated highlights lost range or channel ordering");
+    }
+
+    // Frame 3 (extreme values + high exposure): verify FP16 clamps cleanly without NaN/+Inf overflow.
+    if (!dispatchAndReadback(3, false, 8.0f, {64000.0f, 64000.0f, 64000.0f, 1.0f}, pixels))
+    {
+        cleanup();
+        UNIT_TEST_FAIL("Frame 3 extreme-value dispatch failed: " + error);
+    }
+    for (size_t i = 0; i < pixels.size(); i += texelSize)
+    {
+        const auto rgb = decode(pixels.data() + i);
+        if (!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2]) || rgb[0] > 65504.0f || rgb[1] > 65504.0f || rgb[2] > 65504.0f)
+        {
+            cleanup();
+            UNIT_TEST_FAIL("Extreme HDR output overflowed the finite limit");
+        }
+    }
+
+#if FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
+    if (downsample)
+    {
+        if (!dispatchAndReadback(4, false, 2.0f, {12.0f, 4.0f, 1.5f, 1.0f}, pixels) ||
+            !dispatchAndReadback(5, false, 2.0f, {12.0f, 4.0f, 1.5f, 1.0f}, pixels, true))
+        {
+            cleanup();
+            UNIT_TEST_FAIL("Downsampled PQ debug dispatch failed: " + error);
+        }
+        // After reseeding history, optical-flow cells 6/7 expose M1/P1 network inputs without MV-hole hash fill.
+        const std::array<float, 3> expected = {0.96f, 0.32f, 0.12f};
+        for (const uint32_t x : {kWidth / 6, kWidth / 2})
+        {
+            const auto mapped = decode(pixels.data() + ((5 * static_cast<size_t>(kHeight) / 6) * kWidth + x) * 4, false);
+            for (size_t channel = 0; channel < expected.size(); ++channel)
+            {
+                if (!std::isfinite(mapped[channel]) || std::abs(mapped[channel] - expected[channel]) > 0.02f)
+                {
+                    cleanup();
+                    UNIT_TEST_FAIL("Downsampled PQ network input mismatch: x=" + std::to_string(x) + ", channel=" + std::to_string(channel) +
+                                   ", actual=" + std::to_string(mapped[channel]) + ", expected=" + std::to_string(expected[channel]));
+                }
+            }
+        }
+    }
+#endif
+
+    cleanup();
+    return true;
+}
+
+UNIT_TEST_CASE(nfru_api, hdr_gpu_fragment_preserves_highlights_and_channel_order)
+{
+    unit_test::vk::VulkanContext vk{};
+    std::string                  error;
+    if (!unit_test::vk::InitializeVulkanContext(vk, &error))
+        UNIT_TEST_FAIL(error);
+    const bool result = RunHdrGpuFormat(vk, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, false) &&
+                        RunHdrGpuFormat(vk, FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM, VK_FORMAT_A2R10G10B10_UNORM_PACK32, true) &&
+                        RunHdrGpuFormat(vk, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, true) &&
+                        RunHdrGpuFormat(vk, FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM, VK_FORMAT_A2R10G10B10_UNORM_PACK32, true, true) &&
+                        RunHdrGpuFormat(vk, FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, true, true);
+    unit_test::vk::DestroyVulkanContext(vk);
+    return result;
+}
+
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization): unit_test AutoRegister macro
+UNIT_TEST_CASE(nfru_api, query_prerequisites_validates_inputs_and_matches_device)
+{
+    unit_test::vk::VulkanContext vkContext{};
+    std::string                  errorMessage;
+    if (!unit_test::vk::InitializeVulkanContext(vkContext, &errorMessage))
+    {
+        UNIT_TEST_FAIL("Vulkan init failed: " + errorMessage);
+    }
+
+    FfxApiPrerequisiteResult                   result{};
+    ffx::QueryDescFrameGenerationPrerequisites query{};
+    ffx::QueryBackendVKPrerequisitesDesc       vkDesc{};
+    vkDesc.vkInstance            = vkContext.instance;
+    vkDesc.vkPhysicalDevice      = vkContext.physicalDevice;
+    vkDesc.vkGetInstanceProcAddr = vkContext.getInstanceProcAddr;
+
+    UNIT_TEST_CHECK(ffx::Query(query, vkDesc) == ffx::ReturnCode::ErrorParameter);
+    query.pOutResult = &result;
+
+    int          dummyObj   = 0;
+    ffx::Context nonNullCtx = &dummyObj;
+    UNIT_TEST_CHECK(ffx::Query(nonNullCtx, query, vkDesc) == ffx::ReturnCode::ErrorParameter);
+
+    const ffx::ReturnCode queryRc = ffx::Query(query, vkDesc);
+    const bool            hasNfru = vkContext.enabledFeatures.tensors && vkContext.enabledFeatures.dataGraph && vkContext.enabledFeatures.dataGraphOpticalFlow;
+    unit_test::vk::DestroyVulkanContext(vkContext);
+
+    UNIT_TEST_CHECK(queryRc == ffx::ReturnCode::Ok);
+    if (hasNfru)
+    {
+        UNIT_TEST_CHECK(result.support != FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED);
+        UNIT_TEST_CHECK((result.support == FFX_API_PREREQUISITE_SUPPORT_SUPPORTED) == (result.reasons == 0u));
+    }
+    else
+    {
+        UNIT_TEST_CHECK(result.support == FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED);
+        UNIT_TEST_CHECK(result.reasons != 0u);
+    }
+    return true;
 }

@@ -1,12 +1,15 @@
 # NG Vulkan Layer
 
 The root SDK CMake build includes the `VK_LAYER_ARM_NG` Vulkan layer by default
-(`FFX_BUILD_NGLAYER=ON`) and stages its shared library and platform manifest into
-`bin/`. Set `FFX_BUILD_NGLAYER=OFF` to omit the layer target and artifact staging;
-existing output files are not removed. The layer target requires
-CMake 3.21 or later and a C++17 compiler. It uses the SDK's bundled Vulkan
-headers, including the ARM tensor and data-graph declarations; a standalone
-build can override the header location with `NGLAYER_VULKAN_INCLUDE_DIR`.
+when building the shared SDK (`FFX_BUILD_AS_DLL=ON`, `FFX_BUILD_NGLAYER=ON`) and
+stages its shared library and platform manifest into `bin/`. Static SDK builds
+(`FFX_BUILD_AS_DLL=OFF`) omit the layer because `VK_LAYER_ARM_NG` requires the
+shared SDK runtime. Set `FFX_BUILD_NGLAYER=OFF` to omit the layer target and
+artifact staging in a shared SDK build; existing output files are not removed.
+The layer target requires CMake 3.23 or later and a C++17 compiler. It uses the
+SDK's bundled Vulkan headers, including the ARM tensor and data-graph
+declarations; a standalone build can override the header location with
+`NGLAYER_VULKAN_INCLUDE_DIR`.
 
 Platform-specific library names are used so Linux and Android binaries can be
 packaged together without renaming a built shared library:
@@ -18,6 +21,19 @@ packaged together without renaming a built shared library:
 | Windows (MSVC) | `VkLayer_arm_NG_windows.dll` | `VkLayer_arm_NG_windows.json` |
 
 ## NG Layer Coverage and Limits
+
+At Info log level, `FrameGenerationDispatch: src=... frame=...` reports the first
+selected frame-generation source per FI swapchain or after frame-generation
+reenable: `nfru-interp` uses generated NFRU content, either through a handoff
+copy or direct output. When no valid generated handoff or direct output is ready
+for a frame, the swapchain omits the interpolated output without copying
+the application image into an interpolation slot, presenting only the rendered
+frame when real-frame presentation is enabled or no physical frame when
+only-present-generated mode is selected. Repeated interpolated frames do
+not re-emit this message; switching between direct output and a generated-image
+copy does not count as a source change. Swapchain recreation starts a new source
+history. These diagnostics identify command recording or direct-output
+synchronization submission, not physical display completion.
 
 `VK_LAYER_ARM_NG` is an enablement helper, not an ML implementation. It forwards
 capability queries to the downstream driver/layers and does not provide missing

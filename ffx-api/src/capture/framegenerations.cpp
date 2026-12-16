@@ -39,12 +39,15 @@ namespace arm::capture::framegenerations
     {
         struct FrameMeta final : CaptureFrameMeta
         {
-            uint32_t displayWidth      = 0;
-            uint32_t displayHeight     = 0;
-            float    upscaleRatio      = 1.0f;
-            uint32_t opticalFlowFormat = 0;
-            uint32_t opticalFlowWidth  = 0;
-            uint32_t opticalFlowHeight = 0;
+            uint32_t displayWidth       = 0;
+            uint32_t displayHeight      = 0;
+            float    upscaleRatio       = 1.0f;
+            uint32_t opticalFlowFormat  = 0;
+            uint32_t opticalFlowWidth   = 0;
+            uint32_t opticalFlowHeight  = 0;
+            float    hdrExposure        = 1.0f;
+            uint32_t colorEncoding      = FFX_API_FG_COLOR_ENCODING_LINEAR;
+            float    referenceWhiteNits = 0.0f;
         };
 
         class NfruDatasetLayout
@@ -125,16 +128,19 @@ namespace arm::capture::framegenerations
                     "false,\n\t\"OpaqueOnlyColor_Exported\": false,\n");
                 Writef("\t\"SDKVersion\": \"%s\",\n", GetCaptureBuildId().c_str());
                 Writef(
-                    "\t\"EmulatedFramerate\": %d,\n\t\"GTColorSpace\": \"Linear\",\n\t\"ReverseZ\": %s,\n\t\"DepthInfinite\": %s,\n"
+                    "\t\"EmulatedFramerate\": %d,\n\t\"GTColorSpace\": \"%s\",\n\t\"ReverseZ\": %s,\n\t\"DepthInfinite\": %s,\n"
                     "\t\"MotionVectorsJitterCancellation\": %s,\n\t\"DisplayResolutionMotionVectors\": %s,\n"
                     "\t\"MotionVectorUnormBias\": %.16g,\n\t\"MotionVectorUnormScale\": %.16g,\n",
                     emulatedFps,
+                    first.colorEncoding == FFX_API_FG_COLOR_ENCODING_PQ_ST2084 ? "PQ_ST2084" : "Linear",
                     (settings.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED) != 0 ? "true" : "false",
                     (settings.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INFINITE) != 0 ? "true" : "false",
                     (settings.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0 ? "true" : "false",
                     (settings.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0 ? "true" : "false",
                     settings.motionVectorUnormBias,
                     settings.motionVectorUnormScale);
+                if (first.colorEncoding == FFX_API_FG_COLOR_ENCODING_PQ_ST2084)
+                    Writef("\t\"ReferenceWhiteNits\": %.16g,\n", first.referenceWhiteNits);
                 Writef("\t\"ViewProjectionColumnMajor\": true,\n");
                 Writef("\t\"TargetResolution\":\n\t{\n\t\t\"X\": %u,\n\t\t\"Y\": %u\n\t},\n", first.displayWidth, first.displayHeight);
                 Writef(
@@ -192,12 +198,14 @@ namespace arm::capture::framegenerations
                 Writef("\t\t\t\"MotionVectorScale\": [ %.16g, %.16g ],\n\t\t\t\"ViewProjection\": [ ", frame.motionVectorScaleX, frame.motionVectorScaleY);
                 for (int index = 0; index < 16; ++index)
                     Writef("%.16g%s", frame.viewProjection[index], index < 15 ? ", " : " ],\n");
-                Writef(
-                    "\t\t\t\"ViewSpaceToMetersFactor\": %.16g,\n\t\t\t\"Exposure\": 1.0,\n\t\t\t\"Jitter\":\n\t\t\t{\n\t\t\t\t\"X\": %.16g,\n\t\t\t\t\"Y\": "
-                    "%.16g\n\t\t\t},\n\t\t\t\"NormalizedPerRatioJitter\": [\n",
-                    frame.viewSpaceToMetersFactor,
-                    frame.jitterX,
-                    frame.jitterY);
+                Writef("\t\t\t\"ViewSpaceToMetersFactor\": %.16g,\n", frame.viewSpaceToMetersFactor);
+                if (frame.hdrExposure == 1.0f)
+                    Writef("\t\t\t\"Exposure\": 1.0,\n");
+                else
+                    Writef("\t\t\t\"Exposure\": %.16g,\n", frame.hdrExposure);
+                Writef("\t\t\t\"Jitter\":\n\t\t\t{\n\t\t\t\t\"X\": %.16g,\n\t\t\t\t\"Y\": %.16g\n\t\t\t},\n\t\t\t\"NormalizedPerRatioJitter\": [\n",
+                       frame.jitterX,
+                       frame.jitterY);
                 for (int ratio = 0; ratio < 4; ++ratio)
                     Writef("\t\t\t\t{\n\t\t\t\t\t\"X\": %.16g,\n\t\t\t\t\t\"Y\": %.16g\n\t\t\t\t}%s\n", jitterX, jitterY, ratio < 3 ? "," : "");
                 Writef("\t\t\t]\n\t\t}");
@@ -275,18 +283,24 @@ namespace arm::capture::framegenerations
 
     struct Controller::Recorder final : RecorderBase<Controller::Recorder, FrameMeta, NfruMetadataWriter>
     {
-        bool                  preparePending = false;
-        CaptureAttachmentPlan pendingPlan;
+        bool                     preparePending = false;
+        CaptureAttachmentPlan    pendingPlan;
+        std::optional<FrameMeta> headerMeta;
+        uint32_t                 colorEncoding;
+        float                    referenceWhiteNits;
 
-        explicit Recorder(uint32_t flags)
-            : RecorderBase(flags)
+        explicit Recorder(const CreateDesc& desc)
+            : RecorderBase(desc.contextFlags)
+            , colorEncoding(desc.colorEncoding)
+            , referenceWhiteNits(desc.referenceWhiteNits)
         {
         }
 
         bool OpenWriters(const FrameMeta& frame)
         {
+            const FrameMeta&            header = headerMeta ? *headerMeta : frame;
             const CaptureHeaderSettings headerSettings{contextFlags, config.motionVectorUnormBias, config.motionVectorUnormScale};
-            if (!metadata.IsOpen() && !metadata.Open(NfruDatasetLayout::Metadata(config), frame, headerSettings))
+            if (!metadata.IsOpen() && !metadata.Open(NfruDatasetLayout::Metadata(config), header, headerSettings))
                 return false;
             return true;
         }
@@ -317,6 +331,7 @@ namespace arm::capture::framegenerations
         {
             preparePending = false;
             pendingPlan.Clear();
+            headerMeta.reset();
         }
 
         void OnFrameCommitted()
@@ -329,7 +344,7 @@ namespace arm::capture::framegenerations
         : ControllerBase(kNfruPlatformPrefix, "NFRU-CAPTURE")
         , backendDevice_(desc.backendDevice)
         , context_(context)
-        , recorder_(std::make_shared<Recorder>(desc.contextFlags))
+        , recorder_(std::make_shared<Recorder>(desc))
     {
         ARM_CAPTURE_LOG_INFO("NFRU-CAPTURE", "ready for capture API or environment source");
     }
@@ -387,7 +402,8 @@ namespace arm::capture::framegenerations
 
     bool Controller::BeginDispatchCapture(const ffxApiDispatchDescFrameGeneration&        dispatch,
                                           const ffxApiDispatchDescFrameGenerationPrepare& prepare,
-                                          bool                                            effectiveReset)
+                                          bool                                            effectiveReset,
+                                          float                                           hdrExposure)
     {
         if (!IsPreparePending())
             return false;
@@ -435,6 +451,9 @@ namespace arm::capture::framegenerations
         meta.motionVectorScaleX      = prepare.motionVectorScale.x;
         meta.motionVectorScaleY      = prepare.motionVectorScale.y;
         meta.frameTimeDelta          = prepare.frameTimeDelta;
+        meta.hdrExposure             = hdrExposure;
+        meta.colorEncoding           = recorder_->colorEncoding;
+        meta.referenceWhiteNits      = recorder_->referenceWhiteNits;
         meta.viewSpaceToMetersFactor = prepare.viewSpaceToMetersFactor;
         std::memcpy(meta.viewProjection, prepare.viewProjection, sizeof(meta.viewProjection));
         meta.hasViewProjection = true;
@@ -452,7 +471,9 @@ namespace arm::capture::framegenerations
         meta.opticalFlowWidth  = selected.opticalFlow.description.width;
         meta.opticalFlowHeight = selected.opticalFlow.description.height;
         meta.reset             = effectiveReset || ShouldResetHistoryForDispatch();
-        recorder.pendingPlan   = std::move(plan);
+        if (datasetIndex == 0)
+            recorder.headerMeta = meta;
+        recorder.pendingPlan = std::move(plan);
         if (!execution_.BeginTransaction(requirements, dispatch.commandList, std::move(frameMeta)))
         {
             recorder.pendingPlan.Clear();

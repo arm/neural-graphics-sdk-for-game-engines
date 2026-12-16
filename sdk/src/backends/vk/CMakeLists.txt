@@ -30,6 +30,11 @@ endif()
 message(STATUS "Configure sdk/src/backends/vk")
 message(STATUS "FFX_BUILD_BACKEND_AS_DLL =${FFX_BUILD_BACKEND_AS_DLL}")
 
+# Avoid MSBuild's ParallelCustomBuild batch failures during Vulkan shader generation.
+if(POLICY CMP0147)
+    cmake_policy(SET CMP0147 OLD)
+endif()
+
 #include CMake custom command generator functions for compiling shaders.
 include("${FFX_GPU_PATH}/CMakeCompileShaders.txt")
 
@@ -138,15 +143,24 @@ file(GLOB_RECURSE PUBLIC_SOURCE
 
 if (FFX_BUILD_BACKEND_AS_DLL)
     add_library(ffx_backend_vk_${FFX_PLATFORM_NAME} SHARED ${PRIVATE_SOURCE} ${PUBLIC_SOURCE} ${PRIVATE_SHADERS} ${PUBLIC_SHADERS})
+    target_compile_definitions(ffx_backend_vk_${FFX_PLATFORM_NAME} PUBLIC NGFI_BACKEND_SHARED PRIVATE NGFI_BACKEND_EXPORTS)
 else()
     add_library(ffx_backend_vk_${FFX_PLATFORM_NAME} STATIC ${PRIVATE_SOURCE} ${PUBLIC_SOURCE} ${PRIVATE_SHADERS} ${PUBLIC_SHADERS})
+endif()
+
+# Frame pacing owns its runtime and platform dependencies, including when built shared.
+if(FFX_FI OR FFX_ALL)
+    if(NOT TARGET ng_runtime)
+        add_subdirectory("${FFX_SHARED_PATH}/runtime" "${CMAKE_CURRENT_BINARY_DIR}/ng_runtime")
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ng_runtime Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # Link against SPIRV-Tools built from source
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE SPIRV-Tools-opt)
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE SPIRV-Tools)
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ffx_logging)
-target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE ffx_tinyexr)
 target_link_libraries(ffx_backend_vk_${FFX_PLATFORM_NAME} PRIVATE Threads::Threads)
 
 # Include SPIRV-Tools headers

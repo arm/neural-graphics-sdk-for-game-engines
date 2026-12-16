@@ -33,6 +33,11 @@ sdk/tools/ffx_model_parser/build/
 # Downloaded dataset payloads
 /datasets
 /.dataset-download-*/
+/external/.gpu_model_tools/
+/.ci-performance-tarmac/
+/performance_runs/
+/performance_artifacts/
+/performance_datasets/
 
 # Local agent reports and generated diagnostics
 /agents_output/

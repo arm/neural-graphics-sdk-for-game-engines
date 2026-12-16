@@ -13,15 +13,9 @@
 #include "ffx_core.h"
 #include "ffx_nss_shader_specialization.h"
 
-#ifndef NSS_JITTER_MOTION_VECTORS
 layout(constant_id = FFX_NSS_SPEC_ID_JITTER_MOTION_VECTORS) const uint NSS_JITTER_MOTION_VECTORS = 0u;
-#endif
-#ifndef NSS_LDR_MODE
-layout(constant_id = FFX_NSS_SPEC_ID_LDR_MODE) const uint NSS_LDR_MODE = 0u;
-#endif
-#ifndef USE_EXPOSURE_TEXTURE
-layout(constant_id = FFX_NSS_SPEC_ID_EXPOSURE_TEXTURE) const uint USE_EXPOSURE_TEXTURE = 0u;
-#endif
+layout(constant_id = FFX_NSS_SPEC_ID_LDR_MODE) const uint NSS_LDR_MODE                           = 0u;
+layout(constant_id = FFX_NSS_SPEC_ID_EXPOSURE_TEXTURE) const uint USE_EXPOSURE_TEXTURE           = 0u;
 
 #if QUANTIZED
 #define tensor_t    int8_t

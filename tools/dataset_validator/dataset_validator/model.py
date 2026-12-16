@@ -183,6 +183,14 @@ class ValidationReport:
             for lane in required_lanes
         )
 
+    def _is_blocking_finding(self, finding: Finding) -> bool:
+        return (
+            finding.severity in ("fatal", "error")
+            and finding.check_id not in REPLAYABLE_ERROR_CHECK_IDS
+            and not finding.check_id.endswith(".orphan_sequence")
+            and not self._is_replayable_frame_alignment(finding)
+        )
+
     def _sequence_replayable_range(self, seq_entry: dict[str, Any]) -> dict[str, Any]:
         seq_id = seq_entry.get("sequence")
         frame_count = int(seq_entry.get("frame_count") or 0)
@@ -209,11 +217,7 @@ class ValidationReport:
             and len(required_lanes) >= len(required_lane_names)
             and declared_steps >= 2
             and not any(
-                finding.severity in ("fatal", "error")
-                and finding.sequence in (None, seq_id)
-                and finding.check_id not in REPLAYABLE_ERROR_CHECK_IDS
-                and not finding.check_id.endswith(".orphan_sequence")
-                and not self._is_replayable_frame_alignment(finding)
+                finding.sequence in (None, seq_id) and self._is_blocking_finding(finding)
                 for finding in self.findings
             )
         )
@@ -269,13 +273,7 @@ class ValidationReport:
             return True
         if not self.sequences or not self.complete_scan:
             return False
-        if any(
-            finding.severity in ("fatal", "error")
-            and finding.check_id not in REPLAYABLE_ERROR_CHECK_IDS
-            and not finding.check_id.endswith(".orphan_sequence")
-            and not self._is_replayable_frame_alignment(finding)
-            for finding in self.findings
-        ):
+        if any(self._is_blocking_finding(finding) for finding in self.findings):
             return False
         if self.check_mode in ("all", "spec-check"):
             seqs_with_lanes = [
@@ -288,6 +286,73 @@ class ValidationReport:
             ):
                 return False
         return True
+
+    def blocking_findings(self) -> list[dict[str, Any]]:
+        """Return deduplicated replay-blocking errors and remediation steps."""
+        if self.replayable:
+            return []
+        ordered = sorted(self.findings, key=Finding.sort_key)
+        grouped: dict[tuple[str, str | None], dict[str, Any]] = {}
+        for finding in ordered:
+            if not self._is_blocking_finding(finding):
+                continue
+            key = (finding.check_id, finding.sequence)
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = {
+                    "check_id": finding.check_id,
+                    "severity": finding.severity,
+                    "count": 1,
+                    "sequence": finding.sequence,
+                    "message": finding.message,
+                    "remediation": finding.remediation,
+                }
+            else:
+                entry["count"] += 1
+                if SEVERITY_ORDER[finding.severity] < SEVERITY_ORDER[entry["severity"]]:
+                    entry["severity"] = finding.severity
+        results = list(grouped.values())
+        covered_sequences = {item["sequence"] for item in results}
+        if not self.complete_scan and not results:
+            results.append({
+                "check_id": "scan.incomplete",
+                "severity": "fatal",
+                "count": 1,
+                "sequence": None,
+                "message": "Dataset scan did not complete.",
+                "remediation": "Resolve fatal dataset discovery or schema errors and re-run validation.",
+            })
+        if not self.sequences and not results:
+            results.append({
+                "check_id": "sequence.missing",
+                "severity": "fatal",
+                "count": 1,
+                "sequence": None,
+                "message": "No valid sequences were discovered in the dataset.",
+                "remediation": "Verify <sequence>.json and dataset directory layout.",
+            })
+        if self.check_mode in ("all", "spec-check"):
+            for seq in self.sequences:
+                if not isinstance(seq, dict) or not seq.get("lanes"):
+                    continue
+                sid = seq.get("sequence")
+                if not self._sequence_replayable_range(seq)["replayable"]:
+                    if None not in covered_sequences and sid not in covered_sequences:
+                        results.append({
+                            "check_id": "sequence.unreplayable_range",
+                            "severity": "error",
+                            "count": 1,
+                            "sequence": sid,
+                            "message": (
+                                f"Sequence {sid or '0000'} lacks a contiguous aligned frame prefix "
+                                "of at least 2 source steps starting at frame 0."
+                            ),
+                            "remediation": (
+                                "Ensure all required lanes start at frame 0 with at least 2 contiguous "
+                                "aligned source steps before replaying."
+                            ),
+                        })
+        return results
 
     @property
     def status(self) -> str:
@@ -351,6 +416,8 @@ class ValidationReport:
             payload["reason"] = self.not_applicable_reason
         if self.prediction_dir is not None:
             payload["prediction_dir"] = self.prediction_dir
+        if self.not_applicable_reason is None and self.prediction_dir is None:
+            payload["blocking_findings"] = self.blocking_findings()
         if self.expected_frames is not None:
             payload["expected_frames"] = self.expected_frames
         if self.replay_recommendations:

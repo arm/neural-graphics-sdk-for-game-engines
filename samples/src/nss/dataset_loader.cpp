@@ -173,8 +173,6 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 		}
 
 		const float default_near = root.value("NearPlane", 10.0f);
-		const float far_value    = root.value("FarPlane", -1.0f);
-		const float default_far  = (far_value < 0.0f) ? FLT_MAX : far_value;
 
 		if (!root.contains("Frames") || !root["Frames"].is_array() || root["Frames"].empty())
 		{
@@ -208,9 +206,13 @@ bool NSSDatasetLoader::init(vkb::core::DeviceC &device, const std::string &datas
 			frame_data.motion_vector_scale_y = -static_cast<float>(render_size_.height);
 
 			frame_data.camera_near          = json_frame.value("CameraNearPlane", default_near);
-			const float camera_far          = json_frame.value("CameraFarPlane", default_far);
-			frame_data.camera_far           = camera_far < 0.0f ? FLT_MAX : camera_far;
-			const bool frame_depth_infinite = camera_far < 0.0f;
+			bool frame_depth_infinite       = false;
+			if (const char *error = vkb::sample::dataset::resolve_camera_far(
+			        root, json_frame, depth_settings.depth_infinite, frame_data.camera_far, frame_depth_infinite))
+			{
+				LOGE("NSS frame {} {}: {}", frame_index, error, sequence_json);
+				return false;
+			}
 			if (!depth_convention_initialized)
 			{
 				depth_infinite_              = frame_depth_infinite;

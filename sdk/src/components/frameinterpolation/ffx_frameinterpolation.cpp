@@ -35,16 +35,20 @@
 #include <vector>
 #include "FidelityFX/host/ffx_frameinterpolation.h"
 
-#define FFX_CPU 1
+#ifndef FFX_CPU
+#define FFX_CPU
+#endif
 
 #include "FidelityFX/gpu/ffx_core.h"
 #include "ffx_object_management.h"
 #include "ffx_optional_shader_stages.h"
 
 #include "ffx_logging.h"
+#include "ffx_string_utils.h"
 
 #include "ffx_frameinterpolation_private.h"
 #include "ffx_frameinterpolation_trace.h"
+#include "ffx_frameinterpolation_hdr.h"
 
 static constexpr const char* ffxLogComponentName()
 {
@@ -188,6 +192,7 @@ static constexpr ResourceBinding rtResourceBindingTable[] = {
     {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DEPTH_TM1, "rw_depth_tm1"},
     {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_DEPTH_TM1_NEXT, "rw_depth_tm1_next"},
     {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1, "rw_of_colour_p1"},
+    {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_M1, "rw_of_colour_m1"},
     {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREPROCESS_COLOUR_P1, "rw_preprocess_colour_p1"},
     {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_REDUCED_MOTION_P1, "rw_reduced_motion_p1"},
     // Async ping-pong backup bound as a fragment-shader render target.
@@ -477,6 +482,8 @@ static uint32_t getPipelinePermutationFlags(FfxArmFrameInterpolationContext_Priv
 
     uint32_t   contextFlags          = context->contextDescription.flags;
     const bool fp16Supported         = capabilities.fp16Supported;
+    const bool requestDisableFp16    = (contextFlags & FFX_FG_CONTEXT_FLAG_DISABLE_16BIT) != 0;
+    const bool allowFp16             = fp16Supported && !requestDisableFp16;
     const bool computeSupportTensor  = capabilities.computeSupportTensor;
     const bool fragmentSupportTensor = capabilities.fragmentSupportTensor;
 
@@ -484,7 +491,7 @@ static uint32_t getPipelinePermutationFlags(FfxArmFrameInterpolationContext_Priv
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) ? 0 : FRAMEINTERPOLATION_SHADER_PERMUTATION_LOW_RES_MOTION_VECTORS;
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_JITTER_MOTION_VECTORS : 0;
     flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_DEPTH_INVERTED : 0;
-    flags |= (fp16Supported) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_ALLOW_FP16 : 0;
+    flags |= allowFp16 ? FRAMEINTERPOLATION_SHADER_PERMUTATION_ALLOW_FP16 : 0;
     flags |= (enableDataGraphFI) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_ENABLE_DATA_GRAPH_FI : 0;
 
 #if FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES
@@ -504,6 +511,9 @@ static uint32_t getPipelinePermutationFlags(FfxArmFrameInterpolationContext_Priv
     const bool skipInternalColorWrite   = (contextFlags & FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) == 0;
     flags |= skipInternalDepthWrite ? 0 : FRAMEINTERPOLATION_SHADER_PERMUTATION_MANAGE_PREVIOUS_DEPTH;
     flags |= skipInternalColorWrite ? 0 : FRAMEINTERPOLATION_SHADER_PERMUTATION_MANAGE_PREVIOUS_COLOR;
+    flags |= (contextFlags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_ENABLED : 0;
+    flags |=
+        context->hdrDescription.colorEncoding == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084 ? FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_PQ_ENABLED : 0;
 
     return flags;
 }
@@ -584,8 +594,7 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
     pipelineDescription.rootConstantBufferCount = 1;
     auto CreatePipeline                         = [&](FfxPass pass, const char* name, FfxPipelineState* pipeline, bool useFragment) -> FfxErrorCode {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, pipeline, context->effectContextId);
-        strncpy(pipelineDescription.name, name, FFX_RESOURCE_NAME_SIZE - 1);
-        pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(pipelineDescription.name, name);
 
         FfxRootConstantDescription rootConstantDescs[2] = {
             {sizeof(FrameInterpolationConstants) / sizeof(uint32_t), useFragment ? FFX_BIND_PIXEL_SHADER_STAGE : FFX_BIND_COMPUTE_SHADER_STAGE}};
@@ -620,6 +629,8 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
         pipelineDescription.samplers                     = samplerDescs;
         pipelineDescription.samplerCount                 = samplerCount;
         pipelineDescription.stage                        = useFragment ? FFX_BIND_PIXEL_SHADER_STAGE : FFX_BIND_COMPUTE_SHADER_STAGE;
+        pipelineDescription.backbufferFormat =
+            pass == FFX_FRAMEINTERPOLATION_PASS_POSTPROCESS ? context->contextDescription.backBufferFormat : FFX_SURFACE_FORMAT_UNKNOWN;
 
         if (useFragment)
         {
@@ -648,10 +659,9 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
 
     auto CreateDataGraphPipeline = [&](FfxPass pass, const char* name, FfxPipelineState* pipeline) -> FfxErrorCode {
         ffxSafeReleasePipeline(&context->contextDescription.backendInterface, pipeline, context->effectContextId);
-        strncpy(pipelineDescription.name, name, FFX_RESOURCE_NAME_SIZE - 1);
-        pipelineDescription.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
-        pipelineDescription.dataGraphTensorInfo              = dataGraphTensorInfo;
-        pipelineDescription.dataGraphTensorInfoCount         = dataGraphTensorInfoCount;
+        ffxCopyBoundedString(pipelineDescription.name, name);
+        pipelineDescription.dataGraphTensorInfo      = dataGraphTensorInfo;
+        pipelineDescription.dataGraphTensorInfoCount = dataGraphTensorInfoCount;
         FFX_VALIDATE(context->contextDescription.backendInterface.fpCreateDataGraphPipeline(&context->contextDescription.backendInterface,
                                                                                             ARM_EFFECT_FRAMEINTERPOLATION,
                                                                                             pass,
@@ -673,7 +683,11 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
     const bool postprocessUseFragment = fiUsesFragmentStage(context->pipelineFlags, FRAMEINTERPOLATION_SHADER_PERMUTATION_POSTPROCESS_COMPUTE);
     // 0: Init warp (always compute)
     FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_INIT_WARP, "ARM_NFRU_INIT_WARP", &context->pipelineInitWarp, false));
-    if (context->resolutionPlan.needsOfColourDownsample)
+    if (context->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE)
+    {
+        FFX_VALIDATE(CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_PREPARE_HDR_OF_COLOUR, "ARM_NFRU_HDR_OF_COLOUR", &context->pipelinePrepareHdrOfColour, true));
+    }
+    else if (context->resolutionPlan.needsOfColourDownsample)
     {
         FFX_VALIDATE(
             CreatePipeline(FFX_FRAMEINTERPOLATION_PASS_DOWNSAMPLE_OF_COLOUR, "ARM_NFRU_DOWNSAMPLE_OF_COLOUR", &context->pipelineDownsampleOfColour, true));
@@ -721,7 +735,8 @@ static FfxErrorCode createPipelineStates(FfxArmFrameInterpolationContext_Private
 static FfxErrorCode logErrorWithCallback(FfxErrorCode errorCode, const char* errorMessage, FfxLogMessageCallback callback, const char* funcName);
 
 static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Private*       context,
-                                             const FfxFrameInterpolationContextDescription* contextDescription)
+                                             const FfxFrameInterpolationContextDescription* contextDescription,
+                                             const FfxFrameInterpolationHdrDescription*     hdr)
 {
     FFX_ASSERT(context);
     FFX_ASSERT(contextDescription);
@@ -731,6 +746,9 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     context->device = contextDescription->backendInterface.device;
 
     memcpy(&context->contextDescription, contextDescription, sizeof(FfxFrameInterpolationContextDescription));
+    if (hdr)
+        context->hdrDescription = *hdr;
+    context->constants.hdrReferenceWhiteNits = hdr ? hdr->referenceWhiteNits : 0.0f;
 
     // Check version info - make sure we are linked with the right backend version
     FfxVersionNumber version = context->contextDescription.backendInterface.fpGetSDKVersion(&context->contextDescription.backendInterface);
@@ -776,6 +794,10 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     context->tensorLane     = context->resolutionPlan.preprocessLane;
     context->paramsLane     = context->resolutionPlan.paramsLane;
 
+    // Downsampled color is already linear even when its dimensions equal the external PQ input.
+    context->constants.hdrPreprocessColourIsLinear =
+        (context->resolutionPlan.needsAllInputDownsample || context->resolutionPlan.needsColourDownsample) ? 1u : 0u;
+
     // Set constant buffer.
     context->constants._RenderSize[0]  = renderSize.width;
     context->constants._RenderSize[1]  = renderSize.height;
@@ -798,19 +820,19 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
 
     // model specific
     // .xy = input quant (scale, zero); .zw = output dequant (scale, zero) = output tensor metadata.
-    context->constants._QuantParamsSINT[0]  = 1 / 0.003921568859368563;  // input quant scale (x)
-    context->constants._QuantParamsSINT[1]  = -128;                      // input quant zero
-    context->constants._QuantParamsSINT[2]  = 0.4059530198574066;        // params dequant scale (getitem SINT)
-    context->constants._QuantParamsSINT[3]  = 80;                        // params dequant zero
-    context->constants._QuantParamsSNORM[0] = 1 / 0.49803924513980746;   // input quant scale
-    context->constants._QuantParamsSNORM[1] = -1.0078740157480315;       // input quant zero
-    context->constants._QuantParamsSNORM[2] = 51.55603352189064;         // params dequant scale (getitem SNORM)
-    context->constants._QuantParamsSNORM[3] = 0.6299212598425197;        // params dequant zero
+    context->constants._QuantParamsSINT[0]  = 1.0f / 0.003921568859368563f;  // input quant scale (x)
+    context->constants._QuantParamsSINT[1]  = -128.0f;                       // input quant zero
+    context->constants._QuantParamsSINT[2]  = 0.4059530198574066f;           // params dequant scale (getitem SINT)
+    context->constants._QuantParamsSINT[3]  = 80.0f;                         // params dequant zero
+    context->constants._QuantParamsSNORM[0] = 1.0f / 0.49803924513980746f;   // input quant scale
+    context->constants._QuantParamsSNORM[1] = -1.0078740157480315f;          // input quant zero
+    context->constants._QuantParamsSNORM[2] = 51.55603352189064f;            // params dequant scale (getitem SNORM)
+    context->constants._QuantParamsSNORM[3] = 0.6299212598425197f;           // params dequant zero
     // gate output (getitem_1) dequant params. .zw used by the postprocess gate.
-    context->constants._QuantParamsGateSNORM[0] = 1 / 0.49803924513980746;  // gate quant scale
-    context->constants._QuantParamsGateSNORM[1] = -1.0078740157480315;      // gate quant zero
-    context->constants._QuantParamsGateSNORM[2] = 0.49803924513980746;      // gate dequant scale (getitem_1 SNORM)
-    context->constants._QuantParamsGateSNORM[3] = -1.0078740157480315;      // gate dequant zero
+    context->constants._QuantParamsGateSNORM[0] = 1.0f / 0.49803924513980746f;  // gate quant scale
+    context->constants._QuantParamsGateSNORM[1] = -1.0078740157480315f;         // gate quant zero
+    context->constants._QuantParamsGateSNORM[2] = 0.49803924513980746f;         // gate dequant scale (getitem_1 SNORM)
+    context->constants._QuantParamsGateSNORM[3] = -1.0078740157480315f;         // gate dequant zero
 
     context->dataGraphWidth                = context->resolutionPlan.paddedTensorLane.width;
     context->dataGraphHeight               = context->resolutionPlan.paddedTensorLane.height;
@@ -1020,13 +1042,14 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
                                        {FFX_RESOURCE_INIT_DATA_TYPE_UNINITIALIZED}});
     }
 
-    if (context->resolutionPlan.needsOfColourDownsample)
+    if (context->resolutionPlan.needsOfColourDownsample || (contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         internalSurfaceDesc.push_back({FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1,
                                        "ArmFI_OfColourP1",
                                        FFX_RESOURCE_TYPE_TEXTURE2D,
                                        FFX_RESOURCE_USAGE_RENDERTARGET,
-                                       contextDescription->backBufferFormat,
+                                       (contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? FFX_SURFACE_FORMAT_R8G8B8A8_UNORM
+                                                                                                                   : contextDescription->backBufferFormat,
                                        context->resolutionPlan.ofInputColour.width,
                                        context->resolutionPlan.ofInputColour.height,
                                        1,
@@ -1036,7 +1059,8 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
                                        "ArmFI_OfColourM1",
                                        FFX_RESOURCE_TYPE_TEXTURE2D,
                                        FFX_RESOURCE_USAGE_RENDERTARGET,
-                                       contextDescription->backBufferFormat,
+                                       (contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? FFX_SURFACE_FORMAT_R8G8B8A8_UNORM
+                                                                                                                   : contextDescription->backBufferFormat,
                                        context->resolutionPlan.ofInputColour.width,
                                        context->resolutionPlan.ofInputColour.height,
                                        1,
@@ -1045,11 +1069,14 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     }
     if (context->resolutionPlan.needsAllInputDownsample || context->resolutionPlan.needsColourDownsample)
     {
+        const FfxSurfaceFormat preprocessingColourFormat = hdr && hdr->colorEncoding == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084
+                                                               ? FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT
+                                                               : contextDescription->backBufferFormat;
         internalSurfaceDesc.push_back({FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREPROCESS_COLOUR_P1,
                                        "ArmFI_PreprocessColourP1",
                                        FFX_RESOURCE_TYPE_TEXTURE2D,
                                        FFX_RESOURCE_USAGE_RENDERTARGET,
-                                       contextDescription->backBufferFormat,
+                                       preprocessingColourFormat,
                                        context->resolutionPlan.preprocessLane.width,
                                        context->resolutionPlan.preprocessLane.height,
                                        1,
@@ -1059,7 +1086,7 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
                                        "ArmFI_PreprocessColourM1",
                                        FFX_RESOURCE_TYPE_TEXTURE2D,
                                        FFX_RESOURCE_USAGE_RENDERTARGET,
-                                       contextDescription->backBufferFormat,
+                                       preprocessingColourFormat,
                                        context->resolutionPlan.preprocessLane.width,
                                        context->resolutionPlan.preprocessLane.height,
                                        1,
@@ -1083,7 +1110,7 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
     // clear the SRV resources to NULL.
     memset(context->srvResources, 0, sizeof(context->srvResources));
 
-    for (int32_t currentSurfaceIndex = 0; currentSurfaceIndex < internalSurfaceDesc.size(); ++currentSurfaceIndex)
+    for (size_t currentSurfaceIndex = 0; currentSurfaceIndex < internalSurfaceDesc.size(); ++currentSurfaceIndex)
     {
         FFX_VALIDATE(createResourceFromDescription(context, &internalSurfaceDesc[currentSurfaceIndex]));
     }
@@ -1093,7 +1120,7 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
 
     context->dataGraphTensorInfoCount = 0;
     FFX_VALIDATE(buildDataGraphTensorInfo(internalSurfaceDesc.data(),
-                                          internalSurfaceDesc.size(),
+                                          static_cast<uint32_t>(internalSurfaceDesc.size()),
                                           context->dataGraphTensorInfo,
                                           FFX_COUNTOF(context->dataGraphTensorInfo),
                                           &context->dataGraphTensorInfoCount));
@@ -1105,7 +1132,8 @@ static FfxErrorCode frameinterpolationCreate(FfxArmFrameInterpolationContext_Pri
         FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
     }
 
-    if (!capabilities.fp16Supported)
+    const bool requestDisableFp16 = (contextDescription->flags & FFX_FG_CONTEXT_FLAG_DISABLE_16BIT) != 0;
+    if (!capabilities.fp16Supported && !requestDisableFp16)
     {
         printMessage(context, FFX_MESSAGE_TYPE_WARNING, "NFRU precision=fp32 fp16_fallback=required_features_unsupported");
     }
@@ -1122,6 +1150,7 @@ static FfxErrorCode frameinterpolationRelease(FfxArmFrameInterpolationContext_Pr
     }
 
     // Release all of the algorithm's pipelines
+    ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelinePrepareHdrOfColour, context->effectContextId);
     ffxSafeReleasePipeline(&context->contextDescription.backendInterface, &context->pipelineInitWarp, context->effectContextId);
     if (context->resolutionPlan.needsOfColourDownsample)
     {
@@ -1165,7 +1194,7 @@ static FfxErrorCode frameinterpolationRelease(FfxArmFrameInterpolationContext_Pr
     context->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT]                               = {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_NULL};
     context->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT]                               = {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_NULL};
     context->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE_BACKUP] = {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_NULL};
-    if (!context->resolutionPlan.needsOfColourDownsample)
+    if (!context->resolutionPlan.needsOfColourDownsample && !(context->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         context->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1] = {FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_NULL};
     }
@@ -1208,10 +1237,7 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
         const FfxResourceInternal currentResource   = srvTextureOverride ? *srvTextureOverride : context->srvResources[currentResourceId];
         jobDescriptor.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name, pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -1219,10 +1245,8 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         const FfxResourceInternal currentResource = uavTextureOverride ? *uavTextureOverride : context->uavResources[currentResourceId];
@@ -1238,10 +1262,7 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-#ifdef FFX_DEBUG
-        strncpy(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
-#endif
+        ffxCopyBoundedString(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         jobDescriptor.cbs[currentRootConstantIndex] = context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
     }
@@ -1251,10 +1272,7 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                                   = pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
         jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].resource = context->uavResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name,
-                pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name, pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].name);
 #endif
     }
 
@@ -1263,10 +1281,7 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                                  = pipeline->srvBufferBindings[currentShaderResourceViewIndex].resourceIdentifier;
         jobDescriptor.srvBuffers[currentShaderResourceViewIndex].resource = context->srvResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name,
-                pipeline->srvBufferBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name, pipeline->srvBufferBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -1275,8 +1290,7 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                      = pipeline->srvTensorBindings[currentTensorIndex].resourceIdentifier;
         jobDescriptor.srvTensors[currentTensorIndex].resource = context->srvResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1285,15 +1299,13 @@ static FfxErrorCode scheduleDispatch(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                      = pipeline->uavTensorBindings[currentTensorIndex].resourceIdentifier;
         jobDescriptor.uavTensors[currentTensorIndex].resource = context->uavResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
     FfxGpuJobDescription dispatchJob = {FFX_GPU_JOB_COMPUTE};
 #ifdef FFX_DEBUG
-    strncpy(dispatchJob.jobLabel, pipeline->name, FFX_RESOURCE_NAME_SIZE - 1);
-    dispatchJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(dispatchJob.jobLabel, pipeline->name);
 #endif
     dispatchJob.computeJobDescriptor = jobDescriptor;
 
@@ -1310,10 +1322,7 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const FfxResourceInternal currentResource                          = context->srvResources[currentResourceId];
         jobDescriptor.srvTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name,
-                pipeline->srvTextureBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvTextures[currentShaderResourceViewIndex].name, pipeline->srvTextureBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -1321,10 +1330,8 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
     {
         const uint32_t currentResourceId = pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
-                pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavTextures[currentUnorderedAccessViewIndex].name,
+                             pipeline->uavTextureBindings[currentUnorderedAccessViewIndex].name);
 #endif
 
         const FfxResourceInternal currentResource                           = context->uavResources[currentResourceId];
@@ -1342,18 +1349,14 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const FfxResourceInternal currentResource                         = context->uavResources[currentResourceId];
         jobDescriptor.rtTextures[currentShaderResourceViewIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.rtTextures[currentShaderResourceViewIndex].name,
-                pipeline->rtBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.rtTextures[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.rtTextures[currentShaderResourceViewIndex].name, pipeline->rtBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < pipeline->constCount; ++currentRootConstantIndex)
     {
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.cbNames[currentRootConstantIndex][FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.cbNames[currentRootConstantIndex], pipeline->constantBufferBindings[currentRootConstantIndex].name);
 #endif
         jobDescriptor.cbs[currentRootConstantIndex] = context->constantBuffers[pipeline->constantBufferBindings[currentRootConstantIndex].resourceIdentifier];
     }
@@ -1363,10 +1366,7 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                                   = pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].resourceIdentifier;
         jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].resource = context->uavResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name,
-                pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavBuffers[currentUnorderedAccessViewIndex].name, pipeline->uavBufferBindings[currentUnorderedAccessViewIndex].name);
 #endif
     }
 
@@ -1375,10 +1375,7 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                                  = pipeline->srvBufferBindings[currentShaderResourceViewIndex].resourceIdentifier;
         jobDescriptor.srvBuffers[currentShaderResourceViewIndex].resource = context->srvResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name,
-                pipeline->srvBufferBindings[currentShaderResourceViewIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvBuffers[currentShaderResourceViewIndex].name, pipeline->srvBufferBindings[currentShaderResourceViewIndex].name);
 #endif
     }
 
@@ -1387,8 +1384,7 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                      = pipeline->srvTensorBindings[currentTensorIndex].resourceIdentifier;
         jobDescriptor.srvTensors[currentTensorIndex].resource = context->srvResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1397,15 +1393,13 @@ static FfxErrorCode scheduleFragment(FfxArmFrameInterpolationContext_Private* co
         const uint32_t currentResourceId                      = pipeline->uavTensorBindings[currentTensorIndex].resourceIdentifier;
         jobDescriptor.uavTensors[currentTensorIndex].resource = context->uavResources[currentResourceId];
 #ifdef FFX_DEBUG
-        strncpy(jobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name, FFX_RESOURCE_NAME_SIZE - 1);
-        jobDescriptor.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(jobDescriptor.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
     FfxGpuJobDescription dispatchJob = {FFX_GPU_JOB_FRAGMENT};
 #ifdef FFX_DEBUG
-    strncpy(dispatchJob.jobLabel, pipeline->name, FFX_RESOURCE_NAME_SIZE - 1);
-    dispatchJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(dispatchJob.jobLabel, pipeline->name);
 #endif
     dispatchJob.fragmentJobDescriptor = jobDescriptor;
 
@@ -1422,10 +1416,7 @@ static FfxErrorCode scheduleDataGraph(FfxArmFrameInterpolationContext_Private* c
         const FfxResourceInternal currentResource                                    = context->srvResources[currentResourceId];
         dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name,
-                pipeline->srvTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dataGraphJob.dataGraphJobDescription.srvTensors[currentTensorIndex].name, pipeline->srvTensorBindings[currentTensorIndex].name);
 #endif
     }
 
@@ -1435,16 +1426,12 @@ static FfxErrorCode scheduleDataGraph(FfxArmFrameInterpolationContext_Private* c
         const FfxResourceInternal currentResource                                    = context->uavResources[currentResourceId];
         dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].resource = currentResource;
 #ifdef FFX_DEBUG
-        strncpy(dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name,
-                pipeline->uavTensorBindings[currentTensorIndex].name,
-                FFX_RESOURCE_NAME_SIZE - 1);
-        dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(dataGraphJob.dataGraphJobDescription.uavTensors[currentTensorIndex].name, pipeline->uavTensorBindings[currentTensorIndex].name);
 #endif
     }
 
 #ifdef FFX_DEBUG
-    strncpy(dataGraphJob.jobLabel, pipeline->name, FFX_RESOURCE_NAME_SIZE - 1);
-    dataGraphJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(dataGraphJob.jobLabel, pipeline->name);
 #endif
     dataGraphJob.dataGraphJobDescription.pipeline = *pipeline;
 
@@ -1466,6 +1453,13 @@ static FfxErrorCode logErrorWithCallback(FfxErrorCode          errorCode,
 
 FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* context, FfxFrameInterpolationContextDescription* contextDescription)
 {
+    return ffxFrameInterpolationContextCreateWithHdr(context, contextDescription, nullptr);
+}
+
+FfxErrorCode ffxFrameInterpolationContextCreateWithHdr(FfxFrameInterpolationContext*              context,
+                                                       FfxFrameInterpolationContextDescription*   contextDescription,
+                                                       const FfxFrameInterpolationHdrDescription* hdr)
+{
     // zero context memory
     //memset(context, 0, sizeof(FfxFrameInterpolationContext));
 
@@ -1478,6 +1472,22 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
     if (!contextDescription)
     {
         return ffxLogError(FFX_ERROR_INVALID_POINTER, "context creation requires a description");
+    }
+    if (const char* reason = ffxFrameInterpolationValidateHdr((contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) != 0, hdr))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, reason, contextDescription->fpMessage);
+    }
+    if ((contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) &&
+        !ffxFrameInterpolationIsSupportedHdrFormat(contextDescription->backBufferFormat))
+    {
+        return logErrorWithCallback(
+            FFX_ERROR_INVALID_ARGUMENT, "HDR requires R16G16B16A16_FLOAT, B10G10R10A2_UNORM or R10G10B10A2_UNORM input/output", contextDescription->fpMessage);
+    }
+    if ((contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) &&
+        (contextDescription->flags &
+         (FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE | (FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW ? FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE : 0u))))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, "HDR currently requires fragment postprocess and debug output", contextDescription->fpMessage);
     }
     if (const char* reason = ffxValidateFrameInterpolationComputeStages(
             contextDescription->flags, FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES, FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW))
@@ -1570,7 +1580,8 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
 
     constexpr uint32_t computeStageFlags          = ffxFrameInterpolationComputeStageFlags(FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW);
     const bool         usesSelectableFragmentPass = (contextDescription->flags & computeStageFlags) != computeStageFlags;
-    const bool usesFixedFragmentPass = resolutionPlan.needsOfColourDownsample || resolutionPlan.needsAllInputDownsample || resolutionPlan.needsColourDownsample;
+    const bool         usesFixedFragmentPass      = resolutionPlan.needsOfColourDownsample || resolutionPlan.needsAllInputDownsample ||
+                                       resolutionPlan.needsColourDownsample || (contextDescription->flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE);
     if ((usesSelectableFragmentPass || usesFixedFragmentPass) && !contextDescription->backendInterface.fpCreateGraphicsPipeline)
     {
         return logErrorWithCallback(
@@ -1585,7 +1596,7 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
     ffxLogSdkVersion(contextDescription->fpMessage);
     ffxLogNfruVersion(contextDescription->fpMessage);
     FfxArmFrameInterpolationContext_Private* contextPrivate = (FfxArmFrameInterpolationContext_Private*)(context);
-    FfxErrorCode                             errorCode      = frameinterpolationCreate(contextPrivate, &resolvedDescription);
+    FfxErrorCode                             errorCode      = frameinterpolationCreate(contextPrivate, &resolvedDescription, hdr);
     if (errorCode != FFX_OK)
     {
         logErrorWithCallback(errorCode, "NFRU context creation failed", contextDescription->fpMessage);
@@ -1595,11 +1606,12 @@ FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* co
     return errorCode;
 }
 
-FFX_API FfxErrorCode ffxFrameInterpolationContextCreateForFrameGeneration(FfxFrameInterpolationContext*            context,
-                                                                          FfxFrameInterpolationContextDescription* contextDescription)
+FFX_API FfxErrorCode ffxFrameInterpolationContextCreateForFrameGeneration(FfxFrameInterpolationContext*              context,
+                                                                          FfxFrameInterpolationContextDescription*   contextDescription,
+                                                                          const FfxFrameInterpolationHdrDescription* hdr)
 {
     FfxScopedLogSuppression suppression;
-    return ffxFrameInterpolationContextCreate(context, contextDescription);
+    return ffxFrameInterpolationContextCreateWithHdr(context, contextDescription, hdr);
 }
 
 FFX_API FfxErrorCode ffxFrameInterpolationContextGetGpuMemoryUsage(FfxFrameInterpolationContext* context, FfxEffectMemoryUsage* vramUsage)
@@ -1765,6 +1777,13 @@ const size_t debugBarColorSequenceLength = 7;
 
 FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* context, const FfxFrameInterpolationPrepareDescription* params)
 {
+    return ffxFrameInterpolationPrepareWithHdr(context, params, nullptr);
+}
+
+FFX_API FfxErrorCode ffxFrameInterpolationPrepareWithHdr(FfxFrameInterpolationContext*                     context,
+                                                         const FfxFrameInterpolationPrepareDescription*    params,
+                                                         const FfxFrameInterpolationHdrPrepareDescription* hdr)
+{
     if (!context)
     {
         return ffxLogError(FFX_ERROR_INVALID_POINTER, "prepare requires a context");
@@ -1782,6 +1801,18 @@ FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* 
     if (!std::isfinite(params->mvSimilarityRelativeThreshold))
     {
         return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, "prepare relative motion-vector similarity threshold must be finite", userMsgCallback);
+    }
+    FfxFrameInterpolationHdrExposure hdrExposure{};
+    bool                             usedDefaultExposure = false;
+    if (const char* reason =
+            ffxFrameInterpolationResolveHdrExposure((contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) != 0,
+                                                    hdr,
+                                                    hdrExposure,
+                                                    usedDefaultExposure,
+                                                    contextPrivate->contextDescription.backBufferFormat,
+                                                    &contextPrivate->hdrDescription))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, reason, userMsgCallback);
     }
 
     const FfxDimensions2D mvDepthSize = contextPrivate->contextDescription.mvDepthSize;
@@ -1823,6 +1854,22 @@ FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* 
     if (usesInternalDepthHistory)
     {
         FFX_VALIDATE(validateInputSize(params->depthTm1Next, "depthTm1Next", contextPrivate->mvDepthLane));
+    }
+    if (contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE)
+    {
+        const FfxResource& history = params->colorTm1;
+        if (!history.resource || history.description.type != FFX_RESOURCE_TYPE_TEXTURE2D ||
+            history.description.width != contextPrivate->contextDescription.displaySize.width ||
+            history.description.height != contextPrivate->contextDescription.displaySize.height ||
+            history.description.format != ((contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) &&
+                                                   contextPrivate->hdrDescription.colorEncoding == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084
+                                               ? FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT
+                                               : contextPrivate->contextDescription.backBufferFormat))
+        {
+            return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT,
+                                        "HDR colorTm1 must match the display size and history format (decoded R16G16B16A16_FLOAT for managed PQ)",
+                                        userMsgCallback);
+        }
     }
 
     // Set constant buffer.
@@ -1928,6 +1975,15 @@ FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* 
             contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREVIOUS_INTERPOLATION_SOURCE];
     }
     memcpy(contextPrivate->pendingViewProjection, params->viewProjection, sizeof(params->viewProjection));
+    contextPrivate->constants.hdrExposure[0] = hdrExposure.exposure;
+    contextPrivate->constants.hdrExposure[1] = hdrExposure.inverseExposure;
+    contextPrivate->constants.hdrExposure[2] = hdrExposure.sourceLimit;
+    contextPrivate->constants.hdrExposure[3] = hdrExposure.mappedLimit;
+    if (usedDefaultExposure && !contextPrivate->hdrExposureWarningLogged && !ffxLogIsSuppressed())
+    {
+        contextPrivate->hdrExposureWarningLogged = true;
+        printMessage(contextPrivate, FFX_MESSAGE_TYPE_WARNING, "event=hdr_exposure_default reason=\"missing or non-positive HDR exposure\" action=use_exp_2");
+    }
     cleanup.active = false;
     return FFX_OK;
 }
@@ -1937,6 +1993,14 @@ FFX_API FfxErrorCode ffxFrameInterpolationPrepareForFrameGeneration(FfxFrameInte
 {
     FfxScopedLogSuppression suppression;
     return ffxFrameInterpolationPrepare(context, params);
+}
+
+FFX_API FfxErrorCode ffxFrameInterpolationPrepareWithHdrForFrameGeneration(FfxFrameInterpolationContext*                     context,
+                                                                           const FfxFrameInterpolationPrepareDescription*    params,
+                                                                           const FfxFrameInterpolationHdrPrepareDescription* hdr)
+{
+    FfxScopedLogSuppression suppression;
+    return ffxFrameInterpolationPrepareWithHdr(context, params, hdr);
 }
 
 static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*                   context,
@@ -2001,7 +2065,7 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
         &contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE]));
     contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PRESENT_BACKBUFFER] =
         contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE];
-    if (!contextPrivate->resolutionPlan.needsOfColourDownsample)
+    if (!contextPrivate->resolutionPlan.needsOfColourDownsample && !(contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         // No OF-colour downsample is required, so optical flow reads the full-resolution input directly.
         contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1] =
@@ -2108,19 +2172,25 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
             const float clearValue[]{1.0f, 1.0f, 1.0f, 1.0f};
             memcpy(clearJobs.clearJobDescriptor.color, clearValue, 4 * sizeof(float));
 #ifdef FFX_DEBUG
-            strncpy(clearJobs.jobLabel, "Clear Dynamic Mask TP1 texture", FFX_RESOURCE_NAME_SIZE - 1);
-            clearJobs.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(clearJobs.jobLabel, "Clear Dynamic Mask TP1 texture");
 #endif
             clearJobs.clearJobDescriptor.target = clearSources;
             FFX_VALIDATE(
                 contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &clearJobs));
 
-            // copy current frame to interpolation output to avoid undefined output when resetting.
-            FfxGpuJobDescription resetcopyJob  = {FFX_GPU_JOB_COPY};
-            resetcopyJob.copyJobDescriptor.src = contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE];
-            resetcopyJob.copyJobDescriptor.dst = contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT];
-            FFX_VALIDATE(
-                contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &resetcopyJob));
+            if (contextPrivate->hdrDescription.colorEncoding == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084)
+            {
+                // The reset branch also seeds decoded history; packed PQ cannot be copied to a floating-point image.
+                FFX_VALIDATE(scheduleFragment(contextPrivate, &contextPrivate->pipelinePostprocess, displaySize.width, displaySize.height));
+            }
+            else
+            {
+                FfxGpuJobDescription resetcopyJob  = {FFX_GPU_JOB_COPY};
+                resetcopyJob.copyJobDescriptor.src = contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE];
+                resetcopyJob.copyJobDescriptor.dst = contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OUTPUT];
+                FFX_VALIDATE(
+                    contextPrivate->contextDescription.backendInterface.fpScheduleGpuJob(&contextPrivate->contextDescription.backendInterface, &resetcopyJob));
+            }
         }
         else
         {
@@ -2271,7 +2341,8 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
         //   * the user manages the previous colour externally (MANAGE flag not set), or
         //   * the preparation passes ran this frame and already populated the backup
         //     (PREVIOUS_INTERPOLATION_SOURCE_BACKUP) via the postprocess pass.
-        if ((contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) && !bExecutePreparationPasses)
+        if ((contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) && !bExecutePreparationPasses &&
+            contextPrivate->hdrDescription.colorEncoding != FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084)
         {
             FfxGpuJobDescription copyJobs  = {FFX_GPU_JOB_COPY};
             copyJobs.copyJobDescriptor.src = contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE];
@@ -2310,7 +2381,7 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
 
     // Ping-pong the downsampled colour buffers: this frame's P1 becomes next frame's M1.
     // Runs unconditionally (including reset frames) so that M1 is seeded for the next frame.
-    if (contextPrivate->resolutionPlan.needsOfColourDownsample)
+    if (contextPrivate->resolutionPlan.needsOfColourDownsample && !(contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         std::swap(contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1],
                   contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_M1]);
@@ -2325,7 +2396,7 @@ static FfxErrorCode dispatchFrameInterpolation(FfxFrameInterpolationContext*    
                   contextPrivate->uavResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_PREPROCESS_COLOUR_M1]);
     }
 
-    if (!contextPrivate->resolutionPlan.needsOfColourDownsample)
+    if (!contextPrivate->resolutionPlan.needsOfColourDownsample && !(contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         contextPrivate->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_OF_COLOUR_P1] = {};
     }
@@ -2383,6 +2454,12 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatchWithTrace(FfxFrameInterpolatio
     if (!params->commandList)
     {
         return trace ? FFX_ERROR_INVALID_POINTER : logErrorWithCallback(FFX_ERROR_INVALID_POINTER, "dispatch requires a command list", userMsgCallback);
+    }
+    if ((contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) &&
+        ffxFrameInterpolationIsPackedHdrFormat(contextPrivate->contextDescription.backBufferFormat) &&
+        !(params->output.description.usage & FFX_RESOURCE_USAGE_RENDERTARGET))
+    {
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, "packed HDR output requires COLOR_ATTACHMENT image usage", userMsgCallback);
     }
 #if !FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW
     FfxFrameInterpolationDispatchDescription paramsWithoutDebug;
@@ -2482,6 +2559,41 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatchDownsampleOfColourForFrameGene
     return ffxFrameInterpolationDispatchDownsampleOfColour(context, commandList, currentColour);
 }
 
+FFX_API FfxErrorCode ffxFrameInterpolationDispatchPrepareHdrOfColour(FfxFrameInterpolationContext* context,
+                                                                     FfxCommandList                commandList,
+                                                                     FfxResource                   currentColour,
+                                                                     bool                          reset)
+{
+    if (!context || !commandList)
+        return ffxLogError(FFX_ERROR_INVALID_POINTER, "HDR colour preparation requires a context and command list");
+    auto* state = reinterpret_cast<FfxArmFrameInterpolationContext_Private*>(context);
+    if (!(state->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
+        return logErrorWithCallback(FFX_ERROR_INVALID_ARGUMENT, "HDR colour preparation requires HDR mode", state->contextDescription.fpMessage);
+    FFX_VALIDATE(state->contextDescription.backendInterface.fpRegisterResource(
+        &state->contextDescription.backendInterface,
+        &currentColour,
+        state->effectContextId,
+        &state->srvResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_CURRENT_INTERPOLATION_SOURCE]));
+    const int32_t savedRenderSize[2] = {state->constants._RenderSize[0], state->constants._RenderSize[1]};
+    const int     savedReset         = state->constants._Reset;
+    state->constants._RenderSize[0]  = static_cast<int32_t>(state->ofInputColour.width);
+    state->constants._RenderSize[1]  = static_cast<int32_t>(state->ofInputColour.height);
+    state->constants._Reset          = reset ? 1 : 0;
+    FfxErrorCode result =
+        state->contextDescription.backendInterface.fpStageConstantBufferDataFunc(&state->contextDescription.backendInterface,
+                                                                                 &state->constants,
+                                                                                 sizeof(state->constants),
+                                                                                 &state->constantBuffers[FFX_FRAMEINTERPOLATION_CONSTANTBUFFER_IDENTIFIER]);
+    if (result == FFX_OK)
+        result = scheduleFragment(state, &state->pipelinePrepareHdrOfColour, state->ofInputColour.width, state->ofInputColour.height);
+    if (result == FFX_OK)
+        result = state->contextDescription.backendInterface.fpExecuteGpuJobs(&state->contextDescription.backendInterface, commandList, state->effectContextId);
+    state->constants._RenderSize[0] = savedRenderSize[0];
+    state->constants._RenderSize[1] = savedRenderSize[1];
+    state->constants._Reset         = savedReset;
+    return result;
+}
+
 FFX_API FfxErrorCode ffxFrameInterpolationGetRequiresOfColourDownsample(FfxFrameInterpolationContext* context, bool* pRequired)
 {
     if (!context)
@@ -2513,7 +2625,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationGetDownsampledOfColourP1(FfxFrameInter
         const auto userMsgCallback = contextPrivate ? contextPrivate->contextDescription.fpMessage : nullptr;
         return logErrorWithCallback(FFX_ERROR_INVALID_POINTER, "downsampled colour query requires pResource", userMsgCallback);
     }
-    if (!contextPrivate->resolutionPlan.needsOfColourDownsample)
+    if (!contextPrivate->resolutionPlan.needsOfColourDownsample && !(contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         *pResource = {};
         return FFX_OK;
@@ -2536,7 +2648,7 @@ FFX_API FfxErrorCode ffxFrameInterpolationGetDownsampledOfColourM1(FfxFrameInter
         return logErrorWithCallback(FFX_ERROR_INVALID_POINTER, "downsampled colour query requires pResource", contextPrivate->contextDescription.fpMessage);
     }
 
-    if (!contextPrivate->resolutionPlan.needsOfColourDownsample)
+    if (!contextPrivate->resolutionPlan.needsOfColourDownsample && !(contextPrivate->contextDescription.flags & FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
     {
         *pResource = {};
         return FFX_OK;

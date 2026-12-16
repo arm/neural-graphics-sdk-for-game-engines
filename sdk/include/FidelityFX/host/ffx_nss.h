@@ -90,6 +90,7 @@ typedef enum FfxNssPass
     FFX_NSS_PASS_GENERATE_OFFSET_LUT = 4,  ///< A pass which builds the dynamic postprocess offset LUT.
     FFX_NSS_PASS_POSTPROCESS         = 5,  ///< A pass which performs postprocessing.
     FFX_NSS_PASS_DEBUG_VIEW          = 6,  ///< A pass which overlays debug views.
+    FFX_NSS_PASS_COMPACT_PREPARE     = 7,  ///< A pass which prepares compact mask inputs and scatters previous depth.
     FFX_NSS_PASS_COUNT                     ///< The number of passes performed by NSS.
 } FfxNssPass;
 
@@ -148,6 +149,8 @@ typedef enum FfxNssInitializationFlagBits
          << 9),  ///< A bit indicating that the exposure value should be read from the <c><i>exposureTexture</i></c> resource instead of the scalar <c><i>exposure</i></c>.
     FFX_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION =
         (1 << 10),  ///< Input motion vectors include camera jitter. Leave unset for de-jittered motion vectors.
+    FFX_NSS_CONTEXT_FLAG_COMPACT_INPUTS =
+        (1 << 11),  ///< Opt into fused fragment preparation/scatter for Balanced/Performance. Requires fragmentStoresAndAtomics and RG16F motion.
 } FfxNssInitializationFlagBits;
 
 /// Pass a string message

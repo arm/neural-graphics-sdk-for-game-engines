@@ -138,13 +138,6 @@ const KernelPattern kKernelLut[kLutPatternCount] = KernelPattern[kLutPatternCoun
                                                                                    KernelPattern(int16_t2(-2, -1), int16_t(1), int16_t(0)),
                                                                                    KernelPattern(int16_t2(-1, -2), int16_t(6), int16_t(0)),
                                                                                    KernelPattern(int16_t2(-2, -2), int16_t(0), int16_t(0)));
-#else
-const int16_t4 kTap2x2Dx[kLutPatternCount] =
-    int16_t4[kLutPatternCount](int16_t4(-1, -1, +1, +1), int16_t4(+0, +0, +2, +2), int16_t4(-1, +1, -1, +1), int16_t4(+0, +0, +2, +2));
-const int16_t4 kTap2x2Dy[kLutPatternCount] =
-    int16_t4[kLutPatternCount](int16_t4(-1, +1, -1, +1), int16_t4(-1, +1, -1, +1), int16_t4(+0, +0, +2, +2), int16_t4(+0, +2, +0, +2));
-const int16_t4 kTap2x2Ch[kLutPatternCount] =
-    int16_t4[kLutPatternCount](int16_t4(0, 2, 8, 10), int16_t4(4, 6, 12, 14), int16_t4(1, 9, 3, 11), int16_t4(5, 7, 13, 15));
 #endif
 
 // ---------------------------------------------------------------------------
@@ -231,25 +224,19 @@ int8_t ReadKpnParamsInt8(int32_t2 kpn_tap, int32_t channel)
 }
 
 // ---------------------------------------------------------------------------
-// KPN coordinate mapping: input space → KPN tensor space
-// ---------------------------------------------------------------------------
-int32_t KpnCoordFromInputCoord(int32_t input_coord, int32_t input_dim, int32_t kpn_dim)
-{
-    int32_t safe_dim = max(input_dim, int32_t(1));
-    return min((input_coord * kpn_dim) / safe_dim, kpn_dim - int32_t(1));
-}
-
-int16_t4 KpnCoordFromInputCoord4(int16_t4 input_coord, int32_t input_dim, int32_t kpn_dim)
-{
-    int   safe_dim = max(input_dim, 1);
-    float scale    = float(kpn_dim) / float(safe_dim);
-    ivec4 scaled   = ivec4(vec4(input_coord) * scale);
-    return i16vec4(min(scaled, ivec4(kpn_dim - 1)));
-}
-
 // KPN coordinate mapping using precomputed scale (kpnDims / paddedDims).
-// Used in QUALITY mode where paddedDims > inputDims due to alignment padding.
+// In half-res preprocess mode, tap_coord is in LR input space while KpnScale()
+// is defined in half-res preprocess space, so scale by 0.5.
 // ---------------------------------------------------------------------------
+float2 KpnTapScale()
+{
+#if NSS_PREPROCESS_HALF_RES_INPUT
+    return KpnScale() * 0.5;
+#else
+    return KpnScale();
+#endif
+}
+
 int32_t KpnCoordFromScaledTap(int32_t tap_coord, float scale, int32_t kpn_dim)
 {
     int32_t scaled = int32_t(floor((float(tap_coord) + 0.5 + 1e-3) * scale));
@@ -364,13 +351,13 @@ int32_t2 DecodeNearestOffset(int32_t2 pixel)
     float norm_code = 0.0;
 
 #if NSS_PREPROCESS_HALF_RES_INPUT
-    int32_t2 texel =
-        clamp(int32_t2(floor((float2(pixel) + float2(0.5)) * float2(PreprocessDims()) * InvInputDims())), int32_t2(0), PreprocessDims() - int32_t2(1));
+    int32_t2 texel = clamp(pixel >> int32_t(1), int32_t2(0), PreprocessDims() - int32_t2(1));
 #if NSS_PACKED_NEAREST_OFFSET_QUAD
     float2  norm_code_pair = texelFetch(_NearestDepthOffsetTex, texel, 0).rg;
-    int32_t lane_idx       = (pixel.y & int32_t(1)) * int32_t(2) + (pixel.x & int32_t(1));
-    int32_t packed_byte    = lane_idx < int32_t(2) ? int32_t(norm_code_pair.x * 255.0 + 0.5) : int32_t(norm_code_pair.y * 255.0 + 0.5);
-    int32_t packed_nibble  = (lane_idx & int32_t(1)) == int32_t(0) ? (packed_byte & 0xF) : ((packed_byte >> 4) & 0xF);
+    float   norm_byte      = (pixel.y & int32_t(1)) == int32_t(0) ? norm_code_pair.x : norm_code_pair.y;
+    int32_t packed_byte    = int32_t(norm_byte * 255.0 + 0.5);
+    int32_t nibble_shift   = (pixel.x & int32_t(1)) << int32_t(2);
+    int32_t packed_nibble  = packed_byte >> nibble_shift;
     // Decode nibble: x = (nibble & 3) - 1, y = ((nibble >> 2) & 3) - 1
     int32_t x = (packed_nibble & 3) - 1;
     int32_t y = ((packed_nibble >> 2) & 3) - 1;
@@ -394,7 +381,11 @@ int32_t2 DecodeNearestOffset(int32_t2 pixel)
 half2 LoadMotionPost(int32_t2 output_coord)
 {
     // Reproject motion lookup using nearest-depth dilated coordinate.
-    int32_t2 input_coord     = int32_t2(float2(output_coord) * InvScale());
+#if SCALE_PRESET_MODE == NSS_SCALE_PRESET_X2
+    int32_t2 input_coord = output_coord >> int32_t(1);
+#else
+    int32_t2 input_coord = int32_t2(float2(output_coord) * InvScale());
+#endif
     int32_t2 dilation_offset = DecodeNearestOffset(input_coord);
     int32_t2 dilated_coord   = clamp(input_coord + dilation_offset, int32_t2(0), InputDims() - int32_t2(1));
 
@@ -427,7 +418,7 @@ half4 LoadColourTap4(int32_t2 lr_tap)
 // ---------------------------------------------------------------------------
 half4 LoadWarpedHistoryPost(float2 uv)
 {
-    return half4(texture(_HistoryTex, uv).rgb, 1.HF);
+    return half4(textureLod(_HistoryTex, uv, 0.0).rgb, 1.HF);
 }
 
 half4 LoadWarpedHistoryCatmullPost(float2 uv)
@@ -459,11 +450,11 @@ half4 LoadWarpedHistoryCatmullPost(float2 uv)
     float  up_y      = base_uv.y - InvOutputDims().y;
     float  down_y    = base_uv.y + 2.0 * InvOutputDims().y;
 
-    half4 left   = half4(texture(_HistoryTex, float2(left_x, center_uv.y)).rgb, 1.HF);
-    half4 up     = half4(texture(_HistoryTex, float2(center_uv.x, up_y)).rgb, 1.HF);
-    half4 center = half4(texture(_HistoryTex, center_uv).rgb, 1.HF);
-    half4 right  = half4(texture(_HistoryTex, float2(right_x, center_uv.y)).rgb, 1.HF);
-    half4 down   = half4(texture(_HistoryTex, float2(center_uv.x, down_y)).rgb, 1.HF);
+    half4 left   = half4(textureLod(_HistoryTex, float2(left_x, center_uv.y), 0.0).rgb, 1.HF);
+    half4 up     = half4(textureLod(_HistoryTex, float2(center_uv.x, up_y), 0.0).rgb, 1.HF);
+    half4 center = half4(textureLod(_HistoryTex, center_uv, 0.0).rgb, 1.HF);
+    half4 right  = half4(textureLod(_HistoryTex, float2(right_x, center_uv.y), 0.0).rgb, 1.HF);
+    half4 down   = half4(textureLod(_HistoryTex, float2(center_uv.x, down_y), 0.0).rgb, 1.HF);
 
     half4 accum = up * w_ud.x + left * w_lr.x + center * wCenter + right * w_lr.y + down * w_ud.y;
     half4 cmin4 = half4(min(float4(up), min(float4(left), min(float4(center), min(float4(right), float4(down))))));
@@ -497,25 +488,16 @@ void NormalizeFilterMoments(half4 accum_m1, half4 accum_m2, out half4 m1, out ha
 
 int32_t2 KpnCoordForDenseFilter(int32_t2 lr_tap, int32_t2 kpn_max)
 {
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    return clamp(int32_t2(KpnCoordFromInputCoord(lr_tap.x, InputDims().x, KpnDims().x), KpnCoordFromInputCoord(lr_tap.y, InputDims().y, KpnDims().y)),
-                 int32_t2(0),
-                 kpn_max);
-#else
+    float2 kpn_scale = KpnTapScale();
     return clamp(
-        int32_t2(KpnCoordFromScaledTap(lr_tap.x, KpnScale().x, KpnDims().x), KpnCoordFromScaledTap(lr_tap.y, KpnScale().y, KpnDims().y)), int32_t2(0), kpn_max);
-#endif
+        int32_t2(KpnCoordFromScaledTap(lr_tap.x, kpn_scale.x, KpnDims().x), KpnCoordFromScaledTap(lr_tap.y, kpn_scale.y, KpnDims().y)), int32_t2(0), kpn_max);
 }
 
 void KpnCoordsForDenseFilter4(int16_t4 tap_x, int16_t4 tap_y, int16_t4 zero4, int16_t4 kpn_max_x4, int16_t4 kpn_max_y4, out int16_t4 kpn_x, out int16_t4 kpn_y)
 {
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    kpn_x = clamp(KpnCoordFromInputCoord4(tap_x, InputDims().x, KpnDims().x), zero4, kpn_max_x4);
-    kpn_y = clamp(KpnCoordFromInputCoord4(tap_y, InputDims().y, KpnDims().y), zero4, kpn_max_y4);
-#else
-    kpn_x = clamp(KpnCoordFromScaledTap4(tap_x, KpnScale().x, KpnDims().x), zero4, kpn_max_x4);
-    kpn_y = clamp(KpnCoordFromScaledTap4(tap_y, KpnScale().y, KpnDims().y), zero4, kpn_max_y4);
-#endif
+    float2 kpn_scale = KpnTapScale();
+    kpn_x            = clamp(KpnCoordFromScaledTap4(tap_x, kpn_scale.x, KpnDims().x), zero4, kpn_max_x4);
+    kpn_y            = clamp(KpnCoordFromScaledTap4(tap_y, kpn_scale.y, KpnDims().y), zero4, kpn_max_y4);
 }
 
 #if (NSS_FILTER_MODE == 2) || (NSS_FILTER_MODE == 3)
@@ -694,21 +676,44 @@ void FilterColour(int32_t2 output_px, out half4 m1, out half4 m2, out half4 cent
     int32_t2 tile_idx      = (output_px + LutOffset()) & int32_t2(1);
     int32_t  lut_idx       = (tile_idx.y << int32_t(1)) + tile_idx.x;
 
-    half4 accum_m1 = half4(0.HF);
-    half4 accum_m2 = half4(0.HF);
-    center_sample  = half4(0.HF);
+    half4 accum_m1     = half4(0.HF);
+    half4 accum_m2     = half4(0.HF);
+    center_sample      = half4(0.HF);
+    float2   kpn_scale = KpnTapScale();
 
 #if NSS_FILTER_MODE == 1
-    int16_t4 tap_x = clamp((int16_t4(out_px16.x) + kTap2x2Dx[lut_idx]) >> int16_t(1), zero4, colour_max_x4);
-    int16_t4 tap_y = clamp((int16_t4(out_px16.y) + kTap2x2Dy[lut_idx]) >> int16_t(1), zero4, colour_max_y4);
-    int16_t4 kpn_x = clamp(KpnCoordFromInputCoord4(tap_x, InputDims().x, KpnDims().x), zero4, kpn_max_x4);
-    int16_t4 kpn_y = clamp(KpnCoordFromInputCoord4(tap_y, InputDims().y, KpnDims().y), zero4, kpn_max_y4);
+    int32_t2 base_lr   = (output_px + tile_idx - int32_t2(1)) >> int32_t(1);
+    int32_t  x0        = max(base_lr.x, 0);
+    int32_t  x1        = min(base_lr.x + 1, colour_max.x);
+    int32_t  y0        = max(base_lr.y, 0);
+    int32_t  y1        = min(base_lr.y + 1, colour_max.y);
+
+    int32_t kx0 = KpnCoordFromScaledTap(x0, kpn_scale.x, KpnDims().x);
+    int32_t kx1 = KpnCoordFromScaledTap(x1, kpn_scale.x, KpnDims().x);
+    int32_t ky0 = KpnCoordFromScaledTap(y0, kpn_scale.y, KpnDims().y);
+    int32_t ky1 = KpnCoordFromScaledTap(y1, kpn_scale.y, KpnDims().y);
+
+    bool     swap12       = lut_idx == int32_t(2);
+    int32_t  base_channel = (tile_idx.x << int32_t(2)) | tile_idx.y;
+    int32_t  ch1          = base_channel + (swap12 ? 8 : 2);
+    int32_t  ch2          = base_channel + (swap12 ? 2 : 8);
+    int32_t2 tap1         = swap12 ? int32_t2(x1, y0) : int32_t2(x0, y1);
+    int32_t2 tap2         = swap12 ? int32_t2(x0, y1) : int32_t2(x1, y0);
+    int32_t2 kpn1         = swap12 ? int32_t2(kx1, ky0) : int32_t2(kx0, ky1);
+    int32_t2 kpn2         = swap12 ? int32_t2(kx0, ky1) : int32_t2(kx1, ky0);
 
     f16mat4x4 taps;
-    NSS_LOAD_TAPS_4(tap_x, tap_y, taps);
-    half4 weights = SampleKpnWeight4(kTap2x2Ch[lut_idx], kpn_x, kpn_y);
-    weights       = NormalizeSparseKernelWeights4(weights);
-    center_sample = (lut_idx == int32_t(3)) ? taps[0] : half4(0.HF);
+    taps[0]         = LoadColourTap4(int32_t2(x0, y0));
+    taps[1]         = LoadColourTap4(tap1);
+    taps[2]         = LoadColourTap4(tap2);
+    taps[3]         = LoadColourTap4(int32_t2(x1, y1));
+    int8_t4 q       = int8_t4(ReadKpnParamsInt8FromBase(kx0, ky0, base_channel),
+                        ReadKpnParamsInt8FromBase(kpn1.x, kpn1.y, ch1),
+                        ReadKpnParamsInt8FromBase(kpn2.x, kpn2.y, ch2),
+                        ReadKpnParamsInt8FromBase(kx1, ky1, base_channel + 10));
+    half4   weights = half4(max(float4(Dequantize(half4(q), kKpnQuant)), float4(float(EPS))));
+    weights         = NormalizeSparseKernelWeights4(weights);
+    center_sample   = (lut_idx == int32_t(3)) ? taps[0] : half4(0.HF);
     accum_m1 += taps * weights;
     accum_m2 += NSS_SQ_MAT(taps) * weights;
 #else
@@ -716,13 +721,8 @@ void FilterColour(int32_t2 output_px, out half4 m1, out half4 m2, out half4 cent
 
     int16_t4 tap_x0 = clamp((int16_t4(out_px16.x + lut.base_offset.x) + kTapDx0) >> int16_t(1), zero4, colour_max_x4);
     int16_t4 tap_y0 = clamp((int16_t4(out_px16.y + lut.base_offset.y) + kTapDy0) >> int16_t(1), zero4, colour_max_y4);
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    int16_t4 kpn_x0 = clamp(KpnCoordFromInputCoord4(tap_x0, InputDims().x, KpnDims().x), zero4, kpn_max_x4);
-    int16_t4 kpn_y0 = clamp(KpnCoordFromInputCoord4(tap_y0, InputDims().y, KpnDims().y), zero4, kpn_max_y4);
-#else
-    int16_t4 kpn_x0 = clamp(KpnCoordFromScaledTap4(tap_x0, KpnScale().x, KpnDims().x), zero4, kpn_max_x4);
-    int16_t4 kpn_y0 = clamp(KpnCoordFromScaledTap4(tap_y0, KpnScale().y, KpnDims().y), zero4, kpn_max_y4);
-#endif
+    int16_t4 kpn_x0 = clamp(KpnCoordFromScaledTap4(tap_x0, kpn_scale.x, KpnDims().x), zero4, kpn_max_x4);
+    int16_t4 kpn_y0 = clamp(KpnCoordFromScaledTap4(tap_y0, kpn_scale.y, KpnDims().y), zero4, kpn_max_y4);
 
     f16mat4x4 taps0;
     NSS_LOAD_TAPS_4(tap_x0, tap_y0, taps0);
@@ -732,13 +732,8 @@ void FilterColour(int32_t2 output_px, out half4 m1, out half4 m2, out half4 cent
 
     int16_t4 tap_x1 = clamp((int16_t4(out_px16.x + lut.base_offset.x) + kTapDx1) >> int16_t(1), zero4, colour_max_x4);
     int16_t4 tap_y1 = clamp((int16_t4(out_px16.y + lut.base_offset.y) + kTapDy1) >> int16_t(1), zero4, colour_max_y4);
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    int16_t4 kpn_x1 = clamp(KpnCoordFromInputCoord4(tap_x1, InputDims().x, KpnDims().x), zero4, kpn_max_x4);
-    int16_t4 kpn_y1 = clamp(KpnCoordFromInputCoord4(tap_y1, InputDims().y, KpnDims().y), zero4, kpn_max_y4);
-#else
-    int16_t4 kpn_x1 = clamp(KpnCoordFromScaledTap4(tap_x1, KpnScale().x, KpnDims().x), zero4, kpn_max_x4);
-    int16_t4 kpn_y1 = clamp(KpnCoordFromScaledTap4(tap_y1, KpnScale().y, KpnDims().y), zero4, kpn_max_y4);
-#endif
+    int16_t4 kpn_x1 = clamp(KpnCoordFromScaledTap4(tap_x1, kpn_scale.x, KpnDims().x), zero4, kpn_max_x4);
+    int16_t4 kpn_y1 = clamp(KpnCoordFromScaledTap4(tap_y1, kpn_scale.y, KpnDims().y), zero4, kpn_max_y4);
 
     f16mat4x4 taps1;
     NSS_LOAD_TAPS_4(tap_x1, tap_y1, taps1);
@@ -747,19 +742,10 @@ void FilterColour(int32_t2 output_px, out half4 m1, out half4 m2, out half4 cent
     accum_m1 += taps1 * w1;
     accum_m2 += NSS_SQ_MAT(taps1) * w1;
 
-    int32_t2 tap2    = output_px + int32_t2(lut.base_offset) + int32_t2(kTapD2);
-    int32_t2 lr_tap2 = clamp(tap2 >> int32_t(1), int32_t2(0), colour_max);
-#if NSS_PREPROCESS_HALF_RES_INPUT
-    int32_t2 kpn_tap2 =
-        clamp(int32_t2(KpnCoordFromInputCoord(lr_tap2.x, InputDims().x, KpnDims().x), KpnCoordFromInputCoord(lr_tap2.y, InputDims().y, KpnDims().y)),
-              int32_t2(0),
-              kpn_max);
-#else
-    int32_t2 kpn_tap2 =
-        clamp(int32_t2(KpnCoordFromScaledTap(lr_tap2.x, KpnScale().x, KpnDims().x), KpnCoordFromScaledTap(lr_tap2.y, KpnScale().y, KpnDims().y)),
-              int32_t2(0),
-              kpn_max);
-#endif
+    int32_t2 tap2     = output_px + int32_t2(lut.base_offset) + int32_t2(kTapD2);
+    int32_t2 lr_tap2  = clamp(tap2 >> int32_t(1), int32_t2(0), colour_max);
+    int32_t2 kpn_tap2 = clamp(
+        int32_t2(KpnCoordFromScaledTap(lr_tap2.x, kpn_scale.x, KpnDims().x), KpnCoordFromScaledTap(lr_tap2.y, kpn_scale.y, KpnDims().y)), int32_t2(0), kpn_max);
     half4 tap2_col = LoadColourTap4(lr_tap2);
     half  tap2_w   = SampleKpnWeight(int32_t(lut.base_channel + kTapCh2), kpn_tap2);
     accum_m1 += tap2_col * tap2_w;

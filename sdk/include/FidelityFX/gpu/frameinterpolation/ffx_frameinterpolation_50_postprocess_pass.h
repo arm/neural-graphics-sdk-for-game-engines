@@ -55,6 +55,17 @@ void postprocess(int32_t2 output_pixel)
     if (any(greaterThanEqual(output_pixel, displaySize)))
         return;
 
+#if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OUTPUT)
+    if (HdrPqEnabled() && Reset())
+    {
+        StoreFrameinterpolationOutput(output_pixel, FFX_MIN16_F4(LoadCurrentBackbuffer(output_pixel), 1.0));
+#if FFX_ARM_FRAMEINTERPOLATION_OPTION_MANAGE_PREVIOUS_COLOR
+        StorePreviousInterpolationSourceLinear(output_pixel, LoadCurrentBackbufferLinear(output_pixel));
+#endif
+        return;
+    }
+#endif
+
     //-------------------------------------------------------------------------
     // 2) Motion and OF sampling. Reprojection setup
     //-------------------------------------------------------------------------
@@ -83,6 +94,30 @@ void postprocess(int32_t2 output_pixel)
 
     bool uv_p1_mv_oob = (uv_p1_mv.x <= 0.0f || uv_p1_mv.x >= 1.0f) || (uv_p1_mv.y <= 0.0f || uv_p1_mv.y >= 1.0f);
     bool uv_m1_mv_oob = (uv_m1_mv.x <= 0.0f || uv_m1_mv.x >= 1.0f) || (uv_m1_mv.y <= 0.0f || uv_m1_mv.y >= 1.0f);
+
+#if defined(FFX_ARM_FRAMEINTERPOLATION_BIND_RENDER_TARGET_OUTPUT)
+    if (HdrEnabled())
+    {
+        float4 weights = float4(Stable_Softmax(params));
+        weights /= dot(weights, float4(1.0));
+        float3 rgbHdr = HdrMap(SamplePreviousBackbufferLinear(uv_m1_mv)) * weights.x;
+        rgbHdr += HdrMap(SampleCurrentBackbufferLinear(uv_p1_mv)) * weights.y;
+        rgbHdr += HdrMap(SamplePreviousBackbufferLinear(uv_m1_flow)) * weights.z;
+        rgbHdr += HdrMap(SampleCurrentBackbufferLinear(uv_p1_flow)) * weights.w;
+        bool hole = ((mv_t_f30_m1.x == FFX_MIN16_F(0.0) && mv_t_f30_m1.y == FFX_MIN16_F(0.0)) || (uv_m1_mv_oob && uv_p1_mv_oob)) && !dynamic_oob_hole;
+        if (hole)
+        {
+            float  gate    = float(ffxSaturate(Dequantize(FFX_MIN16_F(SampleOutParamsGateTensor(tensor_uv)), QuantParamsGateSNORM().zw)));
+            float4 inpaint = float4(SampleInpaintResult(uv));
+            rgbHdr         = mix(rgbHdr, inpaint.rgb, inpaint.a * gate);
+        }
+        StoreFrameinterpolationOutputLinear(output_pixel, HdrEncode(HdrInverse(rgbHdr)));
+#if FFX_ARM_FRAMEINTERPOLATION_OPTION_MANAGE_PREVIOUS_COLOR
+        StorePreviousInterpolationSourceLinear(output_pixel, LoadCurrentBackbufferLinear(output_pixel));
+#endif
+        return;
+    }
+#endif
 
     //-------------------------------------------------------------------------
     // 3) Colour motion and OF warping

@@ -676,9 +676,19 @@ def _assemble_modular_pre_validation(workspace_root: Path) -> dict[str, Any] | N
 
     err_count, warn_count, info_count = count_grouped_findings(merged_findings)
 
+    blocking_findings: list[dict[str, Any]] = []
+    if not replayable:
+        raw_blocking = (
+            (variant_plan.get("blocking_findings") if isinstance(variant_plan, dict) else None)
+            or (spec_loaded.get("blocking_findings") if isinstance(spec_loaded, dict) else None)
+            or []
+        )
+        blocking_findings = [dict(item) for item in raw_blocking if isinstance(item, dict)]
+
     base.update({
         "complete_scan": complete_scan,
         "replayable": replayable,
+        "blocking_findings": blocking_findings,
         "status": overall,
         "spec_check_summary": spec_check_summary,
         "integration_validation_summary": integration_validation_summary,
@@ -2725,6 +2735,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
     .val-conclusion-head { font-weight: 600; color: var(--text); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .val-conclusion-list { margin: 2px 0 0 18px; padding: 0; display: flex; flex-direction: column; gap: 4px; color: var(--text-secondary); }
     .val-conclusion-list li { line-height: 1.5; }
+    .blocking-panel {
+      margin-top: 6px; padding: 10px 12px; border-radius: 6px;
+      border: 1px solid var(--fail-border); background: #fffafa;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .blocking-panel-title {
+      font-size: 12px; font-weight: 650; color: #991b1b;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    }
+    .blocking-remediation {
+      margin-top: 2px; font-size: 12px; color: var(--text);
+    }
 
     /* Findings */
     .finding-list { display: flex; flex-direction: column; gap: 10px; }
@@ -3507,9 +3529,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
       const lanes = (seq && Array.isArray(seq.lanes)) ? seq.lanes : [];
       const colorLane = lanes.find(l => l && l.name === 'color') || lanes[0] || null;
       const totalFrames = (colorLane && colorLane.frame_count) || (seq && seq.frame_count) || 0;
+
+      let blockingItems = [];
+      if (!replayable) {
+        const rawBlocking = Array.isArray(preObj.blocking_findings) ? preObj.blocking_findings : [];
+        blockingItems = rawBlocking.filter(b => b && b.check_id && (!seqId || !b.sequence || b.sequence === seqId));
+      }
+
       let replayText = '';
       if (!replayable) {
-        replayText = 'Not replayable — resolve Dataset Spec Check errors before running Dataset Replay.';
+        const badges = blockingItems.map(b => `<span class="badge fail"><code>${esc(b.check_id)}</code></span>`).join(' ');
+        replayText = blockingItems.length
+          ? `Not replayable — blocked by ${badges}. Resolve capture issues below before running Dataset Replay.`
+          : 'Not replayable — resolve Dataset Spec Check errors before running Dataset Replay.';
       } else if (rr && rr.replayable && rr.truncated) {
         replayText = `Replayable on contiguous aligned prefix <code>${esc(rr.contiguous_prefix_steps)}/${esc(rr.declared_steps)}</code> steps (frames <code>${esc(rr.first_frame)}..${esc(rr.last_frame)}</code>).`;
       } else {
@@ -3517,6 +3549,23 @@ _HTML_TEMPLATE = r"""<!doctype html>
           ? `Replayable — all <code>${esc(totalFrames)}</code> aligned frames are ready for replay.`
           : 'Replayable — dataset structure and timeline are ready for replay.';
       }
+
+      const blockingHtml = (!replayable && blockingItems.length)
+        ? `
+          <div class="blocking-panel">
+            <div class="blocking-panel-title">Blocking Spec Check Errors &amp; Capture Remediation (${blockingItems.length})</div>
+            <ul class="val-conclusion-list">
+              ${blockingItems.map(b => {
+                const cntText = b.count > 1 ? ` (${esc(b.count)} occurrences)` : '';
+                const remText = b.remediation
+                  ? `<div class="blocking-remediation"><strong>Remediation:</strong> ${esc(b.remediation)}</div>`
+                  : '';
+                return `<li><strong style="color:#991b1b;">${esc(String(b.severity || 'error').toUpperCase())}:</strong> <code>${esc(b.check_id)}</code>${cntText} — ${esc(b.message)}${remText}</li>`;
+              }).join('')}
+            </ul>
+          </div>
+        `
+        : '';
 
       const emptyNote = (replayable && groups.length === 0 && status !== 'FAIL')
         ? '<div style="font-size:12.5px;color:var(--muted);">Dataset Spec Check passed with 0 errors and 0 warnings.</div>'
@@ -3528,6 +3577,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
             <span>Replayability:</span>
             <span style="font-weight:450;color:var(--text-secondary);">${replayText}</span>
           </div>
+          ${blockingHtml}
           ${emptyNote}
           ${renderGroupedFindingsBlock(groups, 6)}
         </div>
@@ -3871,7 +3921,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
         let sweepValHtml = '<span class="badge">—</span>';
         if (concl) {
           if (!concl.replayable) {
-            replayableValHtml = `<span class="param-item-detail">Dataset Spec Check failed</span><span class="badge fail">No</span>`;
+            const blkIds = ((child.pre_validation && Array.isArray(child.pre_validation.blocking_findings))
+              ? child.pre_validation.blocking_findings
+              : []).map(b => b && b.check_id).filter(Boolean);
+            const blkDetail = blkIds.length ? blkIds.map(id => `<code>${esc(id)}</code>`).join(', ') : 'Dataset Spec Check failed';
+            replayableValHtml = `<span class="param-item-detail">${blkDetail}</span><span class="badge fail">No</span>`;
           } else if (concl.prefixShort) {
             replayableValHtml = `<code>${esc(concl.prefixShort)}</code><span class="badge warn">Yes (Prefix)</span>`;
           } else {

@@ -493,6 +493,8 @@ typedef enum FfxUiCompositionFlags
 {
     FFX_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA                    = (1 << 0),  ///< A bit indicating that we use premultiplied alpha for UI composition
     FFX_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING = (1 << 1),  ///< A bit indicating that the swapchain should doublebuffer the UI resource
+    FFX_UI_COMPOSITION_FLAG_REAL_FRAME_HAS_UI =
+        (1 << 2),  ///< Real frames already contain UI; their present callback receives an empty currentUI. Generated frames retain the registered UI.
 } FfxUiCompositionFlags;
 
 typedef FfxErrorCode (*FfxPresentCallbackFunc)(const FfxPresentCallbackDescription* params, void*);
@@ -515,16 +517,20 @@ typedef struct FfxFrameGenerationConfig
     bool                           onlyPresentInterpolated;  ///< Set to true to only present interpolated frame
     uint64_t                       frameID;                  ///< A frame identifier used to synchronize resource usage in workloads
     bool                           drawDebugPacingLines;     ///< Sets the state of pacing debug lines. Set to true to display debug lines
-    bool                           dumpGeneratedFrame;       ///< Sets the state of frame dumping. Set to true to dump interpolated frames to disk
-    const char*                    dumpGeneratedFramePath;   ///< The path to dump generated frames to disk. If null, a default path will be used
 } FfxFrameGenerationConfig;
 
 typedef FfxErrorCode (*FfxSwapChainConfigureFrameGenerationFunc)(FfxFrameGenerationConfig const* config);
 
 /// Register a <b>Thread Safe</b> constant buffer allocator to be used by the backend.
 ///
+/// Registration is scoped to <c><i>backendInterface</i></c> and persists across backend context resets.
+/// The callback is invoked synchronously during job execution without holding internal backend locks.
+/// Passing <c><i>NULL</i></c> restores the backend's internal fallback allocator for subsequent executions
+/// without waiting for any in-flight invocations; callers must quiesce job execution before unloading
+/// callback code or destroying allocator-owned buffers.
+///
 /// @param [in] backendInterface                    A pointer to the backend interface.
-/// @param [in] constantAllocator                   An <c><i>FfxConstantBufferAllocator</i></c> callback to be used by the backend.
+/// @param [in] constantAllocator                   An <c><i>FfxConstantBufferAllocator</i></c> callback to be used by the backend, or <c><i>NULL</i></c> to restore the default allocator.
 ///
 /// @ingroup FfxInterface
 typedef void (*FfxRegisterConstantBufferAllocatorFunc)(FfxInterface* backendInterface, FfxConstantBufferAllocator constantAllocator);

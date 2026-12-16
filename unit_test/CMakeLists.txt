@@ -18,6 +18,8 @@ set(UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nss_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nfru_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/nfru_resolution_suite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/resource_convert_suite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/component_suites/layer_suite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/sample_suites/gpu_selection_suite.cpp
 )
 
@@ -71,6 +73,7 @@ endif()
 
 set(CAPTURE_UNIT_TEST_LIBRARIES)
 if(FFX_CAPTURE_ENABLED)
+    target_include_directories(sdk_unit_test PRIVATE ${CMAKE_SOURCE_DIR}/sdk/third_party/tinyexr/include)
     list(APPEND CAPTURE_UNIT_TEST_LIBRARIES arm_capture_${FFX_PLATFORM_NAME})
 endif()
 

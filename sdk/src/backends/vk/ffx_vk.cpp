@@ -31,10 +31,11 @@
 #include <FidelityFX/host/ffx_assert.h>
 #include <FidelityFX/host/ffx_interface.h>
 #include <FidelityFX/host/ffx_util.h>
+#include <FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_shader_specialization.h>
 #include <ffx_shader_blobs.h>
 #include <ffx_shader_specialization.h>
-
 #include "ffx_logging.h"
+#include "ffx_string_utils.h"
 #include "ffx_surface_format_utils.h"
 
 #ifdef _WIN32
@@ -44,15 +45,16 @@
 #else
 #include <codecvt>  // this is deprecated so it's just a fallback solution
 #endif
-#include <vector>
+#include <algorithm>
 #include <array>
-#include <cstddef>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <utility>
 #include <vector>
 // For graph shape inference
@@ -416,6 +418,7 @@ FfxErrorCode           CreateOpticalFlowPipelineVK(
 FfxErrorCode DestroyPipelineVK(FfxInterface* backendInterface, FfxPipelineState* pipeline, FfxUInt32 effectContextId);
 FfxErrorCode ScheduleGpuJobVK(FfxInterface* backendInterface, const FfxGpuJobDescription* job);
 FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList commandList, FfxUInt32 effectContextId);
+void         RegisterConstantBufferAllocatorVK(FfxInterface* backendInterface, FfxConstantBufferAllocator fpConstantAllocator);
 
 static VkDeviceContext sVkDeviceContext = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
 
@@ -429,9 +432,6 @@ static VkDeviceContext sVkDeviceContext = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NU
 #define MAX_GRAPHICS_PIPELINE_COUNT (FFX_MAX_QUEUED_FRAMES)
 
 #define FFX_MAX_BINDLESS_DESCRIPTOR_COUNT (65536)
-
-// Constant buffer allocation callback
-static FfxConstantBufferAllocator s_fpConstantAllocator = nullptr;
 
 // Offset the binding of samplers to avoid collisions
 constexpr uint32_t SAMPLER_BINDING_SHIFT = 1000;
@@ -548,10 +548,11 @@ typedef struct BackendContext_VK
     uint32_t maxEffectContexts;
     uint64_t nextResourceRegistrationId;
 
-    FfxGpuVendorId   gpuVendorId    = FfxGpuVendorId::NotQueried;
-    VkInstance       instance       = VK_NULL_HANDLE;
-    VkDevice         device         = VK_NULL_HANDLE;
-    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
+    FfxGpuVendorId     gpuVendorId                 = FfxGpuVendorId::NotQueried;
+    VkInstance         instance                    = VK_NULL_HANDLE;
+    VkDevice           device                      = VK_NULL_HANDLE;
+    VkPhysicalDevice   physicalDevice              = VK_NULL_HANDLE;
+    VkFormatProperties packed10FormatProperties[2] = {};
 
     FfxGpuJobDescription* pGpuJobs;
     uint32_t              gpuJobCount = 0;
@@ -626,21 +627,49 @@ typedef struct BackendContext_VK
     EffectContext* pEffectContexts;
 
     // Allocation defaults
-    FfxConstantAllocation FallbackConstantAllocator(void* data, FfxUInt64 dataSize);
-    VkDeviceMemory        uniformBufferMemory = VK_NULL_HANDLE;
-    VkMemoryPropertyFlags uniformBufferMemoryProperties;
-    VkDeviceSize          uniformBufferAlignment      = 0;
-    void*                 uniformBufferMem            = nullptr;
-    VkBuffer              uniformBuffer               = VK_NULL_HANDLE;
-    VkDeviceSize          uniformBufferSize           = 0;
-    VkDeviceSize          uniformBufferAllocationSize = 0;
-    VkDeviceSize          uniformBufferOffset         = 0;
-    std::mutex            uniformBufferMutex;
+    static constexpr uint64_t  kUniformBufferMutexInitMagic = 0x464658564B4D5458ULL;
+    FfxConstantAllocation      FallbackConstantAllocator(void* data, FfxUInt64 dataSize, FfxErrorCode* outError = nullptr);
+    FfxConstantBufferAllocator fpConstantAllocator              = nullptr;
+    VkDeviceMemory             uniformBufferMemory              = VK_NULL_HANDLE;
+    VkMemoryPropertyFlags      uniformBufferMemoryProperties    = 0;
+    VkDeviceSize               minUniformBufferOffsetAlignment  = 1;
+    VkDeviceSize               uniformBufferAlignment           = 0;
+    VkDeviceSize               uniformBufferNonCoherentAtomSize = 1;
+    VkDeviceSize               uniformBufferMaxRange            = 0;
+    void*                      uniformBufferMem                 = nullptr;
+    VkBuffer                   uniformBuffer                    = VK_NULL_HANDLE;
+    VkDeviceSize               uniformBufferSize                = 0;
+    VkDeviceSize               uniformBufferAllocationSize      = 0;
+    VkDeviceSize               uniformBufferOffset              = 0;
+    uint64_t                   uniformBufferMutexInitMagic      = 0;
+    std::mutex                 uniformBufferMutex;
 
     uint32_t               numDeviceExtensions = 0;
     VkExtensionProperties* extensionProperties = nullptr;
 
 } BackendContext_VK;
+
+// Check cached packed-format support before creating images or fragment pipelines.
+static FfxErrorCode validatePacked10FormatUsageVK(
+    const BackendContext_VK* backendContext, FfxSurfaceFormat format, FfxResourceUsage usage, VkImageTiling tiling, bool linearFiltering = false)
+{
+    uint32_t formatIndex = 0;
+    if (format == FFX_SURFACE_FORMAT_R10G10B10A2_UNORM)
+        formatIndex = 1;
+    else if (format != FFX_SURFACE_FORMAT_B10G10R10A2_UNORM)
+        return FFX_OK;
+
+    const VkFormatProperties&  properties = backendContext->packed10FormatProperties[formatIndex];
+    const VkFormatFeatureFlags available  = tiling == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+    VkFormatFeatureFlags       required   = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (usage & FFX_RESOURCE_USAGE_RENDERTARGET)
+        required |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (linearFiltering)
+        required |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if ((available & required) != required)
+        return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "packed 10-bit format lacks the required sampling, filtering or color-attachment support");
+    return FFX_OK;
+}
 
 FFX_API size_t ffxGetScratchMemorySizeVK(VkDeviceContext& deviceContext, size_t maxContexts)
 {
@@ -666,6 +695,19 @@ FFX_API size_t ffxGetScratchMemorySizeVK(VkDeviceContext& deviceContext, size_t 
     return FFX_ALIGN_UP(sizeof(BackendContext_VK) + extensionPropArraySize + gpuJobDescArraySize + resourceViewArraySize + stagingRingBufferArraySize +
                             pipelineArraySize + resourceArraySize + effectContextAlignPadding + contextArraySize,
                         sizeof(uint64_t));
+}
+
+// Clears a BackendContext_VK scratch buffer while safely managing uniformBufferMutex lifetime
+// across initial creation, context reset, and scratch-buffer reuse.
+static void reinitializeBackendContextMemoryVK(BackendContext_VK* backendContext)
+{
+    if (backendContext->uniformBufferMutexInitMagic == BackendContext_VK::kUniformBufferMutexInitMagic)
+    {
+        backendContext->uniformBufferMutex.~mutex();
+    }
+    memset(backendContext, 0, sizeof(*backendContext));
+    new (&backendContext->uniformBufferMutex) std::mutex();
+    backendContext->uniformBufferMutexInitMagic = BackendContext_VK::kUniformBufferMutexInitMagic;
 }
 
 // Create a FfxDevice from a VkDevice
@@ -707,12 +749,16 @@ FfxErrorCode ffxGetInterfaceVK(FfxInterface* backendInterface, FfxDevice device,
     backendInterface->fpCreateDataGraphPipeline   = CreateDataGraphPipelineVK;
     backendInterface->fpCreateOpticalFlowPipeline = CreateOpticalFlowPipelineVK;
     // ~ARM
-    backendInterface->fpDestroyPipeline           = DestroyPipelineVK;
-    backendInterface->fpGetPermutationBlobByIndex = ffxGetPermutationBlobByIndex;
-    backendInterface->fpScheduleGpuJob            = ScheduleGpuJobVK;
-    backendInterface->fpExecuteGpuJobs            = ExecuteGpuJobsVK;
-    //backendInterface->fpRegisterConstantBufferAllocator   = RegisterConstantBufferAllocatorVK;
+    backendInterface->fpDestroyPipeline                 = DestroyPipelineVK;
+    backendInterface->fpGetPermutationBlobByIndex       = ffxGetPermutationBlobByIndex;
+    backendInterface->fpScheduleGpuJob                  = ScheduleGpuJobVK;
+    backendInterface->fpExecuteGpuJobs                  = ExecuteGpuJobsVK;
+    backendInterface->fpRegisterConstantBufferAllocator = RegisterConstantBufferAllocatorVK;
+#if defined(FFX_FI)
     backendInterface->fpSwapChainConfigureFrameGeneration = ffxSetFrameGenerationConfigToSwapchainVK;
+#else
+    backendInterface->fpSwapChainConfigureFrameGeneration = nullptr;
+#endif
 
     // Memory assignments
     backendInterface->scratchBuffer     = scratchBuffer;
@@ -722,8 +768,8 @@ FfxErrorCode ffxGetInterfaceVK(FfxInterface* backendInterface, FfxDevice device,
 
     FFX_RETURN_ON_ERROR(!backendContext->refCount, FFX_ERROR_BACKEND_API_ERROR);
 
-    // Clear everything out
-    memset(backendContext, 0, sizeof(*backendContext));
+    // Clear everything out while ending any prior uniformBufferMutex lifetime on reused scratch buffers.
+    reinitializeBackendContextMemoryVK(backendContext);
 
     // Map the device
     backendInterface->device = device;
@@ -762,8 +808,7 @@ FfxResource ffxGetResourceVK(void*                  vkResource,
 #ifdef _DEBUG
     if (ffxResName)
     {
-        strncpy(resource.name, ffxResName, FFX_RESOURCE_NAME_SIZE - 1);
-        resource.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(resource.name, ffxResName);
     }
 #endif
 
@@ -1588,13 +1633,25 @@ VkFormat ffxGetVkFormatForTensorAliasedImage(FfxSurfaceFormat tensorFormat, cons
     }
 }
 
-VkImageAspectFlags getImageAspect(FfxResourceUsage usage)
+VkImageAspectFlags getImageViewAspect(FfxResourceUsage usage)
 {
-    // No VK_IMAGE_ASPECT_STENCIL_BIT support for now
+    // Image views and single-aspect copy regions must select only one aspect on combined depth/stencil images.
     if (FFX_CONTAINS_FLAG(usage, FFX_RESOURCE_USAGE_DEPTHTARGET))
         return VK_IMAGE_ASPECT_DEPTH_BIT;
-    else
-        return VK_IMAGE_ASPECT_COLOR_BIT;
+    if (FFX_CONTAINS_FLAG(usage, FFX_RESOURCE_USAGE_STENCILTARGET))
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+VkImageAspectFlags getImageBarrierAspect(FfxResourceUsage usage)
+{
+    // Image memory barriers using combined layouts must include both depth and stencil aspects when both exist.
+    VkImageAspectFlags aspect = 0;
+    if (FFX_CONTAINS_FLAG(usage, FFX_RESOURCE_USAGE_DEPTHTARGET))
+        aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (FFX_CONTAINS_FLAG(usage, FFX_RESOURCE_USAGE_STENCILTARGET))
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    return aspect != 0 ? aspect : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
 VkFormat getVkFormatFromSurfaceFormatAndUsage(FfxSurfaceFormat fmt, FfxResourceUsage usage)
@@ -1652,6 +1709,8 @@ VkImageUsageFlags getVKImageCreateUsageFlagsFromResourceUsage(FfxResourceUsage f
     VkImageUsageFlags ret = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_RENDERTARGET))
         ret |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_DEPTHTARGET) || FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_STENCILTARGET))
+        ret |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (FFX_CONTAINS_FLAG(flags, FFX_RESOURCE_USAGE_UAV))
         ret |= VK_IMAGE_USAGE_STORAGE_BIT;
     return ret;
@@ -1711,6 +1770,9 @@ FfxResourceDescription ffxGetImageResourceDescriptionVK(const VkImage           
     // Unordered access use
     if (FFX_CONTAINS_FLAG(createInfo.usage, VK_IMAGE_USAGE_STORAGE_BIT))
         resourceDescription.usage = (FfxResourceUsage)(resourceDescription.usage | FFX_RESOURCE_USAGE_UAV);
+    if (FFX_CONTAINS_FLAG(createInfo.usage, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange): Resource usage is a bitmask; combined flags are valid.
+        resourceDescription.usage = static_cast<FfxResourceUsage>(resourceDescription.usage | FFX_RESOURCE_USAGE_RENDERTARGET);
 
     // Resource-specific supplemental use flags
     resourceDescription.usage = (FfxResourceUsage)(resourceDescription.usage | additionalUsages);
@@ -1855,6 +1917,8 @@ VkAccessFlags2 getVKAccessFlagsFromResourceState(FfxResourceStates state)
         return VK_ACCESS_2_DATA_GRAPH_WRITE_BIT_ARM;
     case FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT:
         return VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    case FFX_RESOURCE_STATE_DEPTH_STENCIL_READ:
+        return VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
     default:
         FFX_ASSERT_MESSAGE(false, "State flag not yet supported");
         return VK_ACCESS_2_SHADER_READ_BIT;
@@ -1893,6 +1957,9 @@ VkPipelineStageFlags2 getVKPipelineStageFlagsFromResourceState(FfxResourceStates
         return VK_PIPELINE_STAGE_2_DATA_GRAPH_BIT_ARM;
     case (FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT):
         return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    case (FFX_RESOURCE_STATE_DEPTH_STENCIL_READ):
+        return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     default:
         FFX_ASSERT_MESSAGE(false, "Pipeline stage flag not yet supported");
         return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -1935,6 +2002,8 @@ VkImageLayout getVKImageLayoutFromResourceState(FfxResourceStates state)
         return VK_IMAGE_LAYOUT_GENERAL;
     case FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT:
         return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    case FFX_RESOURCE_STATE_DEPTH_STENCIL_READ:
+        return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     case FFX_RESOURCE_STATE_INDIRECT_ARGUMENT:
         // this case is for buffers
     default:
@@ -2096,7 +2165,7 @@ void addBarrier(BackendContext_VK* backendContext, VkCommandBuffer vkCommandBuff
         VkImageMemoryBarrier2* barrier = &backendContext->imageMemoryBarriers[backendContext->scheduledImageBarrierCount];
 
         VkImageSubresourceRange range;
-        range.aspectMask     = getImageAspect(ffxResource.resourceDescription.usage);
+        range.aspectMask     = getImageBarrierAspect(ffxResource.resourceDescription.usage);
         range.baseMipLevel   = 0;
         range.levelCount     = VK_REMAINING_MIP_LEVELS;
         range.baseArrayLayer = 0;
@@ -2186,9 +2255,9 @@ void flushBarriers(BackendContext_VK* backendContext, VkCommandBuffer vkCommandB
 
         const VkDependencyInfo dependencyInfo = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                                                  backendContext->scheduledTensorBarrierCount != 0 ? &tensorDependencyInfo : NULL,
-                                                 VK_DEPENDENCY_BY_REGION_BIT,  // dependencyFlags
-                                                 0,                            // memoryBarrierCount
-                                                 nullptr,                      // pMemoryBarriers
+                                                 0,        // Scatter and texture reads can cross framebuffer regions.
+                                                 0,        // memoryBarrierCount
+                                                 nullptr,  // pMemoryBarriers
                                                  backendContext->scheduledBufferBarrierCount,
                                                  backendContext->bufferMemoryBarriers,
                                                  backendContext->scheduledImageBarrierCount,
@@ -2202,120 +2271,391 @@ void flushBarriers(BackendContext_VK* backendContext, VkCommandBuffer vkCommandB
     }
 }
 
-FfxConstantAllocation BackendContext_VK::FallbackConstantAllocator(void* data, FfxUInt64 dataSize)
+// Multiplies two VkDeviceSize values with overflow checking; returns false on overflow.
+static bool checkedMulDeviceSize(VkDeviceSize a, VkDeviceSize b, VkDeviceSize& out)
 {
-    FfxConstantAllocation       allocation;
-    std::lock_guard<std::mutex> cbLock{uniformBufferMutex};
-    memset(&allocation, 0, sizeof(FfxConstantAllocation));
-
-    if (!uniformBufferMem)
+    if (a == 0 || b == 0)
     {
-        // allocate dynamic uniform buffer
+        out = 0;
+        return true;
+    }
+    if (a > (std::numeric_limits<VkDeviceSize>::max)() / b)
+    {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
 
-        // get alignment
-        VkPhysicalDeviceProperties physicalDeviceProperties = {};
-        VulkanWrapper().vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
-        uniformBufferAlignment = physicalDeviceProperties.limits.minUniformBufferOffsetAlignment;
+// Rounds value up to the next multiple of positive alignment (not limited to powers of two).
+// Returns false if alignment is zero or the rounded result overflows VkDeviceSize.
+static bool alignUpDeviceSize(VkDeviceSize value, VkDeviceSize alignment, VkDeviceSize& out)
+{
+    if (alignment == 0)
+    {
+        return false;
+    }
+    const VkDeviceSize remainder = value % alignment;
+    if (remainder == 0)
+    {
+        out = value;
+        return true;
+    }
+    const VkDeviceSize padding = alignment - remainder;
+    if (value > (std::numeric_limits<VkDeviceSize>::max)() - padding)
+    {
+        return false;
+    }
+    out = value + padding;
+    return true;
+}
 
-        uniformBufferSize = FFX_ALIGN_UP(FFX_BUFFER_SIZE, uniformBufferAlignment) * maxEffectContexts * FFX_MAX_PASS_COUNT * FFX_MAX_QUEUED_FRAMES;
+// Computes the least common multiple of two positive VkDeviceSize values with overflow checking.
+static bool checkedLcmDeviceSize(VkDeviceSize a, VkDeviceSize b, VkDeviceSize& out)
+{
+    if (a == 0 || b == 0)
+    {
+        return false;
+    }
+    const VkDeviceSize divisor = std::gcd(a, b);
+    return checkedMulDeviceSize(a / divisor, b, out);
+}
 
-        VkBufferCreateInfo bufferInfo = {};
-        bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size               = static_cast<VkDeviceSize>(uniformBufferSize);
-        bufferInfo.usage              = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+// Computes the dynamic UBO ring-buffer capacity across all contexts, passes, and queued frames,
+// budgeting for both large single CBs and multi-CB per-dispatch alignment.
+static bool computeDynamicUniformBufferSize(uint32_t maxEffectContexts, VkDeviceSize strideAlignment, VkDeviceSize& outBufferSize)
+{
+    if (maxEffectContexts == 0 || strideAlignment == 0)
+    {
+        return false;
+    }
 
-        VkResult res = VulkanWrapper().vkCreateBuffer(device, &bufferInfo, NULL, &uniformBuffer);
-        FFX_ASSERT(res == VK_SUCCESS);
+    VkDeviceSize alignedBufferSize = 0;
+    if (!alignUpDeviceSize(FFX_BUFFER_SIZE, strideAlignment, alignedBufferSize))
+    {
+        return false;
+    }
 
-        VkMemoryAllocateInfo allocInfo = {};
-        if (res == VK_SUCCESS)
+    VkDeviceSize singleCbBudget = 0;
+    if (!alignUpDeviceSize(FFX_MAX_CONST_SIZE, strideAlignment, singleCbBudget))
+    {
+        return false;
+    }
+
+    VkDeviceSize multiCbBudget = 0;
+    if (!checkedMulDeviceSize(static_cast<VkDeviceSize>(FFX_MAX_NUM_CONST_BUFFERS), singleCbBudget, multiCbBudget))
+    {
+        return false;
+    }
+
+    const VkDeviceSize perDispatchBudget = (std::max)(alignedBufferSize, multiCbBudget);
+    VkDeviceSize       totalDispatches   = static_cast<VkDeviceSize>(maxEffectContexts);
+    const VkDeviceSize multipliers[]     = {
+        static_cast<VkDeviceSize>(FFX_MAX_PASS_COUNT),
+        static_cast<VkDeviceSize>(FFX_MAX_QUEUED_FRAMES),
+    };
+    for (VkDeviceSize factor : multipliers)
+    {
+        if (!checkedMulDeviceSize(totalDispatches, factor, totalDispatches))
         {
-            // allocate memory block for all uniform buffers
-            VkMemoryRequirements memRequirements = {};
-            VulkanWrapper().vkGetBufferMemoryRequirements(device, uniformBuffer, &memRequirements);
+            return false;
+        }
+    }
 
-            // this is the real alignment
-            uniformBufferAlignment = memRequirements.alignment;
+    return checkedMulDeviceSize(perDispatchBudget, totalDispatches, outBufferSize);
+}
 
-            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+// Unmaps and destroys the backend dynamic uniform buffer and backing memory, then resets UBO state.
+static void destroyDynamicUniformBufferVK(BackendContext_VK* backendContext)
+{
+    if (!backendContext)
+    {
+        return;
+    }
 
-            allocInfo.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            allocInfo.allocationSize  = memRequirements.size;
-            allocInfo.memoryTypeIndex = findMemoryTypeIndex(this, memRequirements, requiredMemoryProperties, uniformBufferMemoryProperties);
+    if (backendContext->device != VK_NULL_HANDLE)
+    {
+        if (backendContext->uniformBufferMem != nullptr && backendContext->uniformBufferMemory != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkUnmapMemory(backendContext->device, backendContext->uniformBufferMemory);
+        }
+        if (backendContext->uniformBuffer != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkDestroyBuffer(backendContext->device, backendContext->uniformBuffer, VK_NULL_HANDLE);
+        }
+        if (backendContext->uniformBufferMemory != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkFreeMemory(backendContext->device, backendContext->uniformBufferMemory, VK_NULL_HANDLE);
+        }
+    }
 
-            if (allocInfo.memoryTypeIndex == UINT32_MAX)
+    backendContext->uniformBufferMem                 = nullptr;
+    backendContext->uniformBuffer                    = VK_NULL_HANDLE;
+    backendContext->uniformBufferMemory              = VK_NULL_HANDLE;
+    backendContext->uniformBufferMemoryProperties    = 0;
+    backendContext->minUniformBufferOffsetAlignment  = 1;
+    backendContext->uniformBufferAlignment           = 0;
+    backendContext->uniformBufferNonCoherentAtomSize = 1;
+    backendContext->uniformBufferMaxRange            = 0;
+    backendContext->uniformBufferSize                = 0;
+    backendContext->uniformBufferAllocationSize      = 0;
+    backendContext->uniformBufferOffset              = 0;
+}
+
+// Creates, binds, and persistently maps the dynamic uniform buffer with sub-allocation alignment
+// honoring minUniformBufferOffsetAlignment (and nonCoherentAtomSize for non-coherent memory).
+static FfxErrorCode createDynamicUniformBufferVK(BackendContext_VK* backendContext)
+{
+    FFX_ASSERT(backendContext != nullptr);
+
+    VkPhysicalDeviceProperties physicalDeviceProperties = {};
+    VulkanWrapper().vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &physicalDeviceProperties);
+
+    backendContext->gpuVendorId = static_cast<FfxGpuVendorId>(physicalDeviceProperties.vendorID);
+
+    const VkDeviceSize minUboOffsetAlignment = (std::max)(physicalDeviceProperties.limits.minUniformBufferOffsetAlignment, VkDeviceSize{1});
+    const VkDeviceSize nonCoherentAtomSize   = (std::max)(physicalDeviceProperties.limits.nonCoherentAtomSize, VkDeviceSize{1});
+
+    backendContext->minUniformBufferOffsetAlignment  = minUboOffsetAlignment;
+    backendContext->uniformBufferNonCoherentAtomSize = nonCoherentAtomSize;
+    backendContext->uniformBufferMaxRange            = physicalDeviceProperties.limits.maxUniformBufferRange;
+
+    VkDeviceSize strideAlignment = minUboOffsetAlignment;
+    if (!computeDynamicUniformBufferSize(backendContext->maxEffectContexts, strideAlignment, backendContext->uniformBufferSize))
+    {
+        destroyDynamicUniformBufferVK(backendContext);
+        return ffxLogError(FFX_ERROR_OUT_OF_MEMORY, "uniform buffer size calculation overflowed");
+    }
+
+    VkBufferCreateInfo bufferInfo = {};
+    bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size               = backendContext->uniformBufferSize;
+    bufferInfo.usage              = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (VulkanWrapper().vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &backendContext->uniformBuffer) != VK_SUCCESS)
+    {
+        destroyDynamicUniformBufferVK(backendContext);
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the uniform buffer");
+    }
+
+    const auto selectUniformBufferMemory = [&](const VkMemoryRequirements& reqs, uint32_t& outTypeIndex, VkMemoryPropertyFlags& outProps) -> bool {
+        outTypeIndex = findMemoryTypeIndex(backendContext, reqs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, outProps);
+        if (outTypeIndex == UINT32_MAX)
+        {
+            outTypeIndex = findMemoryTypeIndex(backendContext, reqs, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, outProps);
+        }
+        return outTypeIndex != UINT32_MAX;
+    };
+
+    VkMemoryRequirements memRequirements = {};
+    VulkanWrapper().vkGetBufferMemoryRequirements(backendContext->device, backendContext->uniformBuffer, &memRequirements);
+
+    uint32_t memoryTypeIndex = UINT32_MAX;
+    if (!selectUniformBufferMemory(memRequirements, memoryTypeIndex, backendContext->uniformBufferMemoryProperties))
+    {
+        destroyDynamicUniformBufferVK(backendContext);
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "failed to find a compatible memory type for the uniform buffer");
+    }
+
+    // Non-coherent allocations cannot share a flush atom between adjacent sub-allocations.
+    if ((backendContext->uniformBufferMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
+    {
+        VkDeviceSize nonCoherentStride = 0;
+        if (!checkedLcmDeviceSize(minUboOffsetAlignment, nonCoherentAtomSize, nonCoherentStride))
+        {
+            destroyDynamicUniformBufferVK(backendContext);
+            return ffxLogError(FFX_ERROR_OUT_OF_MEMORY, "uniform buffer alignment calculation overflowed");
+        }
+
+        if (nonCoherentStride != strideAlignment)
+        {
+            strideAlignment                = nonCoherentStride;
+            VkDeviceSize resizedBufferSize = 0;
+            if (!computeDynamicUniformBufferSize(backendContext->maxEffectContexts, strideAlignment, resizedBufferSize))
             {
-                requiredMemoryProperties  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-                allocInfo.memoryTypeIndex = findMemoryTypeIndex(this, memRequirements, requiredMemoryProperties, uniformBufferMemoryProperties);
+                destroyDynamicUniformBufferVK(backendContext);
+                return ffxLogError(FFX_ERROR_OUT_OF_MEMORY, "uniform buffer size calculation overflowed");
+            }
 
-                if (allocInfo.memoryTypeIndex == UINT32_MAX)
-                    res = VK_ERROR_INITIALIZATION_FAILED;
+            VulkanWrapper().vkDestroyBuffer(backendContext->device, backendContext->uniformBuffer, nullptr);
+            backendContext->uniformBuffer     = VK_NULL_HANDLE;
+            backendContext->uniformBufferSize = resizedBufferSize;
+
+            bufferInfo.size = backendContext->uniformBufferSize;
+            if (VulkanWrapper().vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &backendContext->uniformBuffer) != VK_SUCCESS)
+            {
+                destroyDynamicUniformBufferVK(backendContext);
+                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the uniform buffer");
+            }
+
+            memRequirements = {};
+            VulkanWrapper().vkGetBufferMemoryRequirements(backendContext->device, backendContext->uniformBuffer, &memRequirements);
+            if (!selectUniformBufferMemory(memRequirements, memoryTypeIndex, backendContext->uniformBufferMemoryProperties))
+            {
+                destroyDynamicUniformBufferVK(backendContext);
+                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "failed to find a compatible memory type for the uniform buffer");
             }
         }
-
-        if (res == VK_SUCCESS)
-            res = VulkanWrapper().vkAllocateMemory(device, &allocInfo, nullptr, &uniformBufferMemory);
-        FFX_ASSERT(res == VK_SUCCESS);
-        if (res == VK_SUCCESS)
-            uniformBufferAllocationSize = allocInfo.allocationSize;
-
-        if (res == VK_SUCCESS)
-            res = VulkanWrapper().vkBindBufferMemory(device, uniformBuffer, uniformBufferMemory, 0);
-        FFX_ASSERT(res == VK_SUCCESS);
-
-        // map the memory block
-        if (res == VK_SUCCESS)
-            res = VulkanWrapper().vkMapMemory(device, uniformBufferMemory, 0, uniformBufferSize, 0, &uniformBufferMem);
-        FFX_ASSERT(res == VK_SUCCESS);
     }
 
-    FFX_ASSERT(uniformBufferMem);
+    backendContext->uniformBufferAlignment = strideAlignment;
 
-    allocation.resource.resource = uniformBuffer;
-    allocation.handle            = 0;
+    VkMemoryAllocateInfo allocInfo{};
+    allocInfo.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize  = memRequirements.size;
+    allocInfo.memoryTypeIndex = memoryTypeIndex;
 
-    if (data && uniformBufferMem)
+    const VkResult allocResult = VulkanWrapper().vkAllocateMemory(backendContext->device, &allocInfo, nullptr, &backendContext->uniformBufferMemory);
+    if (allocResult != VK_SUCCESS)
     {
-        if (uniformBufferOffset + dataSize >= uniformBufferSize)
-            uniformBufferOffset = 0;
-
-        allocation.handle = static_cast<FfxUInt64>(uniformBufferOffset);
-
-        void* pBuffer = static_cast<void*>(static_cast<uint8_t*>(uniformBufferMem) + uniformBufferOffset);
-        memcpy(pBuffer, data, dataSize);
-
-        // flush mapped range if memory type is not coherent
-        if ((uniformBufferMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
+        destroyDynamicUniformBufferVK(backendContext);
+        switch (allocResult)
         {
-            VkMappedMemoryRange memoryRange;
-            memset(&memoryRange, 0, sizeof(memoryRange));
+        case VK_ERROR_OUT_OF_HOST_MEMORY:
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+            return ffxLogError(FFX_ERROR_OUT_OF_MEMORY, "vkAllocateMemory ran out of host or device memory for the uniform buffer");
+        default:
+            return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkAllocateMemory returned an unexpected error for the uniform buffer");
+        }
+    }
+    backendContext->uniformBufferAllocationSize = allocInfo.allocationSize;
 
-            memoryRange.sType  = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            memoryRange.memory = uniformBufferMemory;
-            memoryRange.offset = uniformBufferOffset;
-            memoryRange.size   = dataSize;
+    if (VulkanWrapper().vkBindBufferMemory(backendContext->device, backendContext->uniformBuffer, backendContext->uniformBufferMemory, 0) != VK_SUCCESS)
+    {
+        destroyDynamicUniformBufferVK(backendContext);
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkBindBufferMemory failed for the uniform buffer");
+    }
 
-            VulkanWrapper().vkFlushMappedMemoryRanges(device, 1, &memoryRange);
+    // Map the entire allocation so atom-aligned tail flushes stay within the mapped range.
+    if (VulkanWrapper().vkMapMemory(backendContext->device, backendContext->uniformBufferMemory, 0, VK_WHOLE_SIZE, 0, &backendContext->uniformBufferMem) !=
+        VK_SUCCESS)
+    {
+        destroyDynamicUniformBufferVK(backendContext);
+        return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkMapMemory failed for the uniform buffer");
+    }
+
+    backendContext->uniformBufferOffset = 0;
+    return FFX_OK;
+}
+
+FfxConstantAllocation BackendContext_VK::FallbackConstantAllocator(void* data, FfxUInt64 dataSize, FfxErrorCode* outError)
+{
+    FfxConstantAllocation       allocation{};
+    std::lock_guard<std::mutex> cbLock{uniformBufferMutex};
+
+    const auto setError = [&](FfxErrorCode code) {
+        if (outError != nullptr)
+        {
+            *outError = code;
+        }
+    };
+    setError(FFX_OK);
+
+    if (data == nullptr || dataSize == 0)
+    {
+        setError(FFX_ERROR_INVALID_ARGUMENT);
+        return allocation;
+    }
+
+    if (uniformBufferMem == nullptr || uniformBuffer == VK_NULL_HANDLE || uniformBufferAlignment == 0)
+    {
+        setError(FFX_ERROR_INSUFFICIENT_MEMORY);
+        return allocation;
+    }
+
+    const VkDeviceSize requestedSize = static_cast<VkDeviceSize>(dataSize);
+    if (requestedSize > uniformBufferSize)
+    {
+        setError(FFX_ERROR_INSUFFICIENT_MEMORY);
+        return allocation;
+    }
+    if (uniformBufferMaxRange > 0 && requestedSize > uniformBufferMaxRange)
+    {
+        setError(FFX_ERROR_INVALID_ARGUMENT);
+        return allocation;
+    }
+
+    VkDeviceSize alignedDataSize = 0;
+    if (!alignUpDeviceSize(requestedSize, uniformBufferAlignment, alignedDataSize) || alignedDataSize > uniformBufferSize)
+    {
+        setError(FFX_ERROR_INSUFFICIENT_MEMORY);
+        return allocation;
+    }
+
+    if (uniformBufferOffset > uniformBufferSize || alignedDataSize > uniformBufferSize - uniformBufferOffset)
+    {
+        uniformBufferOffset = 0;
+    }
+
+    const VkDeviceSize writeOffset = uniformBufferOffset;
+    void*              pBuffer     = static_cast<uint8_t*>(uniformBufferMem) + writeOffset;
+    memcpy(pBuffer, data, static_cast<size_t>(requestedSize));
+
+    if ((uniformBufferMemoryProperties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
+    {
+        const VkDeviceSize atomSize    = (std::max)(uniformBufferNonCoherentAtomSize, VkDeviceSize{1});
+        const VkDeviceSize flushOffset = (writeOffset / atomSize) * atomSize;
+        const VkDeviceSize writeEnd    = writeOffset + requestedSize;
+
+        VkDeviceSize flushEnd = 0;
+        if (!alignUpDeviceSize(writeEnd, atomSize, flushEnd))
+        {
+            if (uniformBufferAllocationSize == 0)
+            {
+                setError(FFX_ERROR_BACKEND_API_ERROR);
+                return allocation;
+            }
+            flushEnd = uniformBufferAllocationSize;
+        }
+        else if (uniformBufferAllocationSize > 0 && flushEnd > uniformBufferAllocationSize)
+        {
+            flushEnd = uniformBufferAllocationSize;
         }
 
-        uniformBufferOffset += FFX_ALIGN_UP(dataSize, uniformBufferAlignment);
-        if (uniformBufferOffset > uniformBufferSize)
-            uniformBufferOffset = 0;
+        if (flushEnd <= flushOffset)
+        {
+            setError(FFX_ERROR_BACKEND_API_ERROR);
+            return allocation;
+        }
+
+        VkMappedMemoryRange memoryRange = {};
+        memoryRange.sType               = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        memoryRange.memory              = uniformBufferMemory;
+        memoryRange.offset              = flushOffset;
+        memoryRange.size                = flushEnd - flushOffset;
+
+        if (VulkanWrapper().vkFlushMappedMemoryRanges(device, 1, &memoryRange) != VK_SUCCESS)
+        {
+            setError(FFX_ERROR_BACKEND_API_ERROR);
+            return allocation;
+        }
     }
 
+    if (alignedDataSize >= uniformBufferSize - writeOffset)
+    {
+        uniformBufferOffset = 0;
+    }
+    else
+    {
+        uniformBufferOffset = writeOffset + alignedDataSize;
+    }
+
+    allocation.resource.resource = uniformBuffer;
+    allocation.handle            = static_cast<FfxUInt64>(writeOffset);
     return allocation;
 }
 
 void resetBackendContext(BackendContext_VK* backendContext)
 {
-    // reset the context except the maxEffectContexts in case the memory is reused for a new context
-    uint32_t maxEffectContexts = backendContext->maxEffectContexts;
+    // Reset the context while preserving maxEffectContexts and any registered custom allocator.
+    uint32_t                   maxEffectContexts   = backendContext->maxEffectContexts;
+    FfxConstantBufferAllocator fpConstantAllocator = backendContext->fpConstantAllocator;
 
-    memset(backendContext, 0, sizeof(BackendContext_VK));
+    reinitializeBackendContextMemoryVK(backendContext);
 
-    // restore the maxEffectContexts
-    backendContext->maxEffectContexts = maxEffectContexts;
+    backendContext->maxEffectContexts   = maxEffectContexts;
+    backendContext->fpConstantAllocator = fpConstantAllocator;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -2434,12 +2774,22 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
     // set up some internal resources we need (space for resource views and constant buffers)
     BackendContext_VK* backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
 
+    if (bindlessConfig)
+    {
+        const uint64_t bindlessPoolStart     = static_cast<uint64_t>(backendContext->maxEffectContexts) * FFX_MAX_QUEUED_FRAMES * FFX_MAX_RESOURCE_COUNT * 2;
+        const uint64_t bindlessPoolEnd       = bindlessPoolStart + FFX_MAX_BINDLESS_DESCRIPTOR_COUNT;
+        const uint64_t effectiveBindlessBase = backendContext->refCount ? static_cast<uint64_t>(backendContext->bindlessBase) : bindlessPoolStart;
+        const uint64_t requiredBindlessViews = static_cast<uint64_t>(bindlessConfig->maxTextureSrvs) + static_cast<uint64_t>(bindlessConfig->maxTextureUavs);
+        if (effectiveBindlessBase > bindlessPoolEnd || requiredBindlessViews > bindlessPoolEnd - effectiveBindlessBase)
+        {
+            return ffxLogError(FFX_ERROR_INSUFFICIENT_MEMORY, "bindless texture resource views exceed FFX_MAX_BINDLESS_DESCRIPTOR_COUNT");
+        }
+    }
+
     // Set things up if this is the first invocation
     if (!backendContext->refCount)
     {
         resetBackendContext(backendContext);
-
-        new (&backendContext->uniformBufferMutex) std::mutex();
 
         // Map all of our pointers
         uint32_t gpuJobDescArraySize = FFX_ALIGN_UP(backendContext->maxEffectContexts * FFX_MAX_GPU_JOBS * sizeof(FfxGpuJobDescription), sizeof(uint32_t));
@@ -2483,7 +2833,9 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         // Clear out all resource mappings
         for (uint32_t i = 0; i < backendContext->maxEffectContexts * FFX_MAX_RESOURCE_COUNT; ++i)
         {
-            backendContext->pResources[i].uavViewIndex = backendContext->pResources[i].srvViewIndex = -1;
+            backendContext->pResources[i].uavViewIndex    = -1;
+            backendContext->pResources[i].srvViewIndex    = -1;
+            backendContext->pResources[i].tensorViewIndex = -1;
         }
 
         // Map context array — align pMem to EffectContext's required alignment before assigning
@@ -2521,6 +2873,11 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         // Initialize the device capabilities
         GetDeviceCapabilitiesVK(backendInterface, &backendInterface->deviceCapabilities);
 
+        constexpr std::array<VkFormat, 2> packed10Formats = {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32};
+        for (size_t index = 0; index < packed10Formats.size(); ++index)
+            VulkanWrapper().vkGetPhysicalDeviceFormatProperties(
+                backendContext->physicalDevice, packed10Formats[index], &backendContext->packed10FormatProperties[index]);
+
         // create a global descriptor pool to hold all descriptors we'll need
         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
         VkDescriptorPoolSize       poolSizes[]              = {
@@ -2555,83 +2912,18 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         // set bindless resource view to base
         backendContext->bindlessBase = (backendContext->maxEffectContexts * FFX_MAX_QUEUED_FRAMES * FFX_MAX_RESOURCE_COUNT * 2);
 
-        // allocate dynamic uniform buffer
+        const FfxErrorCode uboResult = createDynamicUniformBufferVK(backendContext);
+        if (uboResult != FFX_OK)
         {
-            // get alignment
-            VkPhysicalDeviceProperties physicalDeviceProperties = {};
-            VulkanWrapper().vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &physicalDeviceProperties);
-            backendContext->uniformBufferAlignment = physicalDeviceProperties.limits.minUniformBufferOffsetAlignment;
-
-            backendContext->uniformBufferSize = FFX_ALIGN_UP(FFX_BUFFER_SIZE, backendContext->uniformBufferAlignment) * backendContext->maxEffectContexts *
-                                                FFX_MAX_PASS_COUNT * FFX_MAX_QUEUED_FRAMES;
-
-            backendContext->gpuVendorId = static_cast<FfxGpuVendorId>(physicalDeviceProperties.vendorID);
-
-            VkBufferCreateInfo bufferInfo = {};
-            bufferInfo.sType              = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bufferInfo.size               = static_cast<VkDeviceSize>(backendContext->uniformBufferSize);
-            bufferInfo.usage              = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
-
-            if (VulkanWrapper().vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendContext->uniformBuffer) != VK_SUCCESS)
+            if (backendContext->descriptorPool != VK_NULL_HANDLE)
             {
-                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkCreateBuffer failed for the uniform buffer");
+                VulkanWrapper().vkDestroyDescriptorPool(backendContext->device, backendContext->descriptorPool, nullptr);
+                backendContext->descriptorPool = VK_NULL_HANDLE;
             }
-
-            // allocate memory block for all uniform buffers
-            VkMemoryRequirements memRequirements = {};
-            VulkanWrapper().vkGetBufferMemoryRequirements(backendContext->device, backendContext->uniformBuffer, &memRequirements);
-
-            // this is the real alignment
-            backendContext->uniformBufferAlignment = memRequirements.alignment;
-
-            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-
-            VkMemoryAllocateInfo allocInfo{};
-            allocInfo.sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            allocInfo.allocationSize = memRequirements.size;
-            allocInfo.memoryTypeIndex =
-                findMemoryTypeIndex(backendContext, memRequirements, requiredMemoryProperties, backendContext->uniformBufferMemoryProperties);
-
-            if (allocInfo.memoryTypeIndex == UINT32_MAX)
-            {
-                requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-                allocInfo.memoryTypeIndex =
-                    findMemoryTypeIndex(backendContext, memRequirements, requiredMemoryProperties, backendContext->uniformBufferMemoryProperties);
-
-                if (allocInfo.memoryTypeIndex == UINT32_MAX)
-                {
-                    return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "failed to find a compatible memory type for the uniform buffer");
-                }
-            }
-
-            VkResult result = VulkanWrapper().vkAllocateMemory(backendContext->device, &allocInfo, nullptr, &backendContext->uniformBufferMemory);
-
-            if (result != VK_SUCCESS)
-            {
-                switch (result)
-                {
-                case (VK_ERROR_OUT_OF_HOST_MEMORY):
-                case (VK_ERROR_OUT_OF_DEVICE_MEMORY):
-                    return ffxLogError(FFX_ERROR_OUT_OF_MEMORY, "vkAllocateMemory ran out of host or device memory for the uniform buffer");
-                default:
-                    return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkAllocateMemory returned an unexpected error for the uniform buffer");
-                }
-            }
-            backendContext->uniformBufferAllocationSize = allocInfo.allocationSize;
-
-            // map the memory block
-            if (VulkanWrapper().vkMapMemory(
-                    backendContext->device, backendContext->uniformBufferMemory, 0, backendContext->uniformBufferSize, 0, &backendContext->uniformBufferMem) !=
-                VK_SUCCESS)
-            {
-                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkMapMemory failed for the uniform buffer");
-            }
-
-            if (VulkanWrapper().vkBindBufferMemory(backendContext->device, backendContext->uniformBuffer, backendContext->uniformBufferMemory, 0) != VK_SUCCESS)
-            {
-                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkBindBufferMemory failed for the uniform buffer");
-            }
+            backendContext->device         = VK_NULL_HANDLE;
+            backendContext->physicalDevice = VK_NULL_HANDLE;
+            resetBackendContext(backendContext);
+            return uboResult;
         }
     }
 
@@ -2708,7 +3000,7 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
 
                 descriptorPoolCreateInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
                 descriptorPoolCreateInfo.pNext         = nullptr;
-                descriptorPoolCreateInfo.flags         = 0;
+                descriptorPoolCreateInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
                 descriptorPoolCreateInfo.poolSizeCount = poolSizeCount;
                 descriptorPoolCreateInfo.pPoolSizes    = poolSizes;
                 descriptorPoolCreateInfo.maxSets       = poolSizeCount;
@@ -3126,8 +3418,7 @@ FfxErrorCode GetDeviceCapabilitiesVK(FfxInterface* backendInterface, FfxDeviceCa
                     queueFamilyDataGraphProperties.engine.type                         = VK_PHYSICAL_DEVICE_DATA_GRAPH_PROCESSING_ENGINE_TYPE_DEFAULT_ARM;
                     queueFamilyDataGraphProperties.engine.isForeign                    = VK_FALSE;
                     queueFamilyDataGraphProperties.operation.operationType             = VK_PHYSICAL_DEVICE_DATA_GRAPH_OPERATION_TYPE_OPTICAL_FLOW_ARM;
-                    std::strncpy(
-                        queueFamilyDataGraphProperties.operation.name, "OpticalFlow", VK_MAX_PHYSICAL_DEVICE_DATA_GRAPH_OPERATION_SET_NAME_SIZE_ARM - 1);
+                    ffxCopyBoundedString(queueFamilyDataGraphProperties.operation.name, "OpticalFlow");
                     queueFamilyDataGraphProperties.operation.version = 1;
 
                     const VkResult queryRes = queryQueueFamilyDataGraphOpProperties(backendContext->physicalDevice,
@@ -3171,8 +3462,36 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
     BackendContext_VK* backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
     FFX_ASSERT(backendContext->refCount > 0);
 
-    // Delete any resources allocated by this context
+    // Destroy dynamic and bindless image views before destroying any backing SDK resources
     BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
+    for (uint32_t frameIndex = 0; frameIndex < FFX_MAX_QUEUED_FRAMES; ++frameIndex)
+        destroyDynamicViews(backendContext, effectContextId, frameIndex);
+
+    for (uint32_t i = 0; i < effectContext.bindlessTextureSrvHeapSize; ++i)
+    {
+        const uint32_t viewIndex = effectContext.bindlessTextureSrvHeapStart + i;
+        if (backendContext->pResourceViews[viewIndex].imageView != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkDestroyImageView(backendContext->device, backendContext->pResourceViews[viewIndex].imageView, nullptr);
+            backendContext->pResourceViews[viewIndex].imageView = VK_NULL_HANDLE;
+        }
+    }
+    effectContext.bindlessTextureSrvHeapStart = 0;
+    effectContext.bindlessTextureSrvHeapSize  = 0;
+
+    for (uint32_t i = 0; i < effectContext.bindlessTextureUavHeapSize; ++i)
+    {
+        const uint32_t viewIndex = effectContext.bindlessTextureUavHeapStart + i;
+        if (backendContext->pResourceViews[viewIndex].imageView != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkDestroyImageView(backendContext->device, backendContext->pResourceViews[viewIndex].imageView, nullptr);
+            backendContext->pResourceViews[viewIndex].imageView = VK_NULL_HANDLE;
+        }
+    }
+    effectContext.bindlessTextureUavHeapStart = 0;
+    effectContext.bindlessTextureUavHeapSize  = 0;
+
+    // Delete any resources allocated by this context
     for (uint32_t currentStaticResourceIndex = effectContextId * FFX_MAX_RESOURCE_COUNT; currentStaticResourceIndex < effectContext.nextStaticResource;
          ++currentStaticResourceIndex)
     {
@@ -3184,9 +3503,6 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
             DestroyResourceVK(backendInterface, internalResource, effectContextId);
         }
     }
-
-    for (uint32_t frameIndex = 0; frameIndex < FFX_MAX_QUEUED_FRAMES; ++frameIndex)
-        destroyDynamicViews(backendContext, effectContextId, frameIndex);
 
     // clean up descriptor set layouts
     if (effectContext.bindlessTextureSrvDescriptorSetLayout)
@@ -3227,6 +3543,20 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
     effectContext.nextStaticResource = 0;
     effectContext.active             = false;
 
+    // Reclaim trailing bindless view slots no longer referenced by any active context
+    uint32_t maxBindlessEnd = backendContext->maxEffectContexts * FFX_MAX_QUEUED_FRAMES * FFX_MAX_RESOURCE_COUNT * 2;
+    for (uint32_t i = 0; i < backendContext->maxEffectContexts; ++i)
+    {
+        const BackendContext_VK::EffectContext& other = backendContext->pEffectContexts[i];
+        if (!other.active)
+            continue;
+        if (other.bindlessTextureSrvHeapSize > 0)
+            maxBindlessEnd = FFX_MAXIMUM(maxBindlessEnd, other.bindlessTextureSrvHeapStart + other.bindlessTextureSrvHeapSize);
+        if (other.bindlessTextureUavHeapSize > 0)
+            maxBindlessEnd = FFX_MAXIMUM(maxBindlessEnd, other.bindlessTextureUavHeapStart + other.bindlessTextureUavHeapSize);
+    }
+    backendContext->bindlessBase = maxBindlessEnd;
+
     // Decrement ref count
     --backendContext->refCount;
 
@@ -3237,9 +3567,7 @@ FfxErrorCode DestroyBackendContextVK(FfxInterface* backendInterface, FfxUInt32 e
         backendContext->descriptorPool = VK_NULL_HANDLE;
 
         // clean up dynamic uniform buffer & memory
-        VulkanWrapper().vkUnmapMemory(backendContext->device, backendContext->uniformBufferMemory);
-        VulkanWrapper().vkFreeMemory(backendContext->device, backendContext->uniformBufferMemory, VK_NULL_HANDLE);
-        VulkanWrapper().vkDestroyBuffer(backendContext->device, backendContext->uniformBuffer, VK_NULL_HANDLE);
+        destroyDynamicUniformBufferVK(backendContext);
 
         backendContext->device         = VK_NULL_HANDLE;
         backendContext->physicalDevice = VK_NULL_HANDLE;
@@ -3306,7 +3634,7 @@ static FfxErrorCode createResourceImageViews(BackendContext_VK*                b
     imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
     imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
     imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-    imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(backendResource->resourceDescription.usage);
+    imageViewCreateInfo.subresourceRange.aspectMask     = getImageViewAspect(backendResource->resourceDescription.usage);
     imageViewCreateInfo.subresourceRange.baseMipLevel   = 0;
     imageViewCreateInfo.subresourceRange.levelCount     = backendResource->resourceDescription.mipCount;
     imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
@@ -3367,6 +3695,37 @@ static FfxErrorCode createResourceImageViews(BackendContext_VK*                b
     }
 
     return FFX_OK;
+}
+
+static void destroyResourceImageViews(BackendContext_VK* backendContext, BackendContext_VK::Resource& backendResource)
+{
+    // Destroy SRV
+    if (backendResource.srvViewIndex >= 0)
+    {
+        if (backendContext->pResourceViews[backendResource.srvViewIndex].imageView != VK_NULL_HANDLE)
+        {
+            VulkanWrapper().vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backendResource.srvViewIndex].imageView, nullptr);
+            backendContext->pResourceViews[backendResource.srvViewIndex].imageView = VK_NULL_HANDLE;
+        }
+        backendResource.srvViewIndex = -1;
+    }
+
+    // And UAVs
+    if (FFX_CONTAINS_FLAG(backendResource.resourceDescription.usage, FFX_RESOURCE_USAGE_UAV) && backendResource.uavViewIndex >= 0)
+    {
+        for (uint32_t i = 0; i < backendResource.uavViewCount; ++i)
+        {
+            if (backendContext->pResourceViews[backendResource.uavViewIndex + i].imageView != VK_NULL_HANDLE)
+            {
+                VulkanWrapper().vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backendResource.uavViewIndex + i].imageView, nullptr);
+                backendContext->pResourceViews[backendResource.uavViewIndex + i].imageView = VK_NULL_HANDLE;
+            }
+        }
+    }
+
+    // Reset indices to resource views
+    backendResource.uavViewIndex = -1;
+    backendResource.uavViewCount = 0;
 }
 
 static FfxErrorCode createAliasedResourceBuffer(
@@ -3475,6 +3834,13 @@ static FfxErrorCode CreateTensorResourceVK(BackendContext_VK*                  b
         imageAliased ? ffxGetVkFormatForTensorAliasedImage(createResourceDescription->resourceDescription.format, channels) : VK_FORMAT_UNDEFINED;
     if (imageAliased)
     {
+        VkImageUsageFlags aliasedImageUsage = VK_IMAGE_USAGE_TENSOR_ALIASING_BIT_ARM |  // Aliasing bit required when using optimal tiling.
+                                              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (FFX_CONTAINS_FLAG(createResourceDescription->resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
+        {
+            aliasedImageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+
         VkExtent3D              imageOutExtent     = {static_cast<uint32_t>(dimensions[2]), static_cast<uint32_t>(dimensions[1]), 1};
         const VkImageCreateInfo imageOutCreateInfo = {
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -3488,8 +3854,7 @@ static FfxErrorCode CreateTensorResourceVK(BackendContext_VK*                  b
             VK_SAMPLE_COUNT_1_BIT,    // samples
             VK_IMAGE_TILING_OPTIMAL,  // See VUID-VkImageCreateInfo-tiling-09711
                                       // If tiling is VK_IMAGE_TILING_LINEAR then VK_IMAGE_USAGE_TENSOR_ALIASING_BIT_ARM must not be set in usage
-            (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TENSOR_ALIASING_BIT_ARM |  // Aliasing bit required when using optimal tiling.
-             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT),
+            aliasedImageUsage,
             VK_SHARING_MODE_EXCLUSIVE,
             0,        // queueFamilyIndexCount
             nullptr,  // pQueueFamilyIndices
@@ -3644,6 +4009,11 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
                             FFX_ERROR_INVALID_ARGUMENT);
         FFX_RETURN_ON_ERROR(ffxIsCubeLayerCountValidVK(resourceDesc) && ffxIsMipCountValidVK(resourceDesc), FFX_ERROR_INVALID_ARGUMENT);
         const bool isImageResource = ffxGetVKImageTypeFromResourceType(resourceDesc.type) != VK_IMAGE_TYPE_MAX_ENUM;
+        if (isImageResource)
+        {
+            const VkImageTiling tiling = (resourceDesc.flags & FFX_RESOURCE_FLAGS_BUFFER_ALIASED) ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+            FFX_VALIDATE(validatePacked10FormatUsageVK(backendContext, resourceDesc.format, resourceDesc.usage, tiling));
+        }
         if (isImageResource && resourceDesc.mipCount == 0)
             resourceDesc.mipCount = ffxGetFullMipCountVK(resourceDesc);
         FFX_RETURN_ON_ERROR((isImageResource && resourceDesc.mipCount > 0) || (resourceDesc.type == FFX_RESOURCE_TYPE_BUFFER && resourceDesc.width > 0),
@@ -3678,8 +4048,7 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
 #ifdef _DEBUG
     if (createResourceDescription->name)
     {
-        strncpy(backendResource->resourceName, createResourceDescription->name, sizeof(backendResource->resourceName) - 1);
-        backendResource->resourceName[sizeof(backendResource->resourceName) - 1] = '\0';
+        ffxCopyBoundedString(backendResource->resourceName, createResourceDescription->name);
     }
 #endif
 
@@ -3878,8 +4247,8 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
             VkImageSubresource  subResource{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
             VkSubresourceLayout subResourceLayout;
             VulkanWrapper().vkGetImageSubresourceLayout(backendContext->device, backendResource->imageResource, &subResource, &subResourceLayout);
-            outResource->alignedWidth =
-                subResourceLayout.rowPitch / ffxGetBytesPerElementFromSurfaceFormat(createResourceDescription->resourceDescription.format);
+            outResource->alignedWidth = static_cast<uint32_t>(subResourceLayout.rowPitch /
+                                                              ffxGetBytesPerElementFromSurfaceFormat(createResourceDescription->resourceDescription.format));
 
             const FfxErrorCode aliasErrorCode =
                 createAliasedResourceBuffer(backendContext, backendResource->deviceMemory, subResourceLayout.size, 0, &backendResource->aliasedBufferResource);
@@ -3922,8 +4291,7 @@ FfxErrorCode CreateResourceVK(FfxInterface*                       backendInterfa
         // setup the upload job
         FfxGpuJobDescription copyJob = {FFX_GPU_JOB_COPY};
 #ifdef FFX_DEBUG
-        strncpy(copyJob.jobLabel, "Resource Initialization Copy", FFX_RESOURCE_NAME_SIZE - 1);
-        copyJob.jobLabel[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(copyJob.jobLabel, "Resource Initialization Copy");
 #endif
         copyJob.copyJobDescriptor.src       = copySrc;
         copyJob.copyJobDescriptor.dst       = *outResource;
@@ -3970,12 +4338,15 @@ FfxErrorCode DestroyResourceVK(FfxInterface* backendInterface, FfxResourceIntern
         else if (backgroundResource.resourceDescription.type == FFX_RESOURCE_TYPE_TENSOR)
         {
             // Destroy tensor view
-            if (backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView != VK_NULL_HANDLE)
+            if (backgroundResource.tensorViewIndex >= 0)
             {
-                VulkanWrapper().vkDestroyTensorViewARM(
-                    backendContext->device, backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView, nullptr);
-                backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView = VK_NULL_HANDLE;
-                backgroundResource.tensorViewIndex                                            = -1;
+                if (backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView != VK_NULL_HANDLE)
+                {
+                    VulkanWrapper().vkDestroyTensorViewARM(
+                        backendContext->device, backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView, nullptr);
+                    backendContext->pResourceViews[backgroundResource.tensorViewIndex].tensorView = VK_NULL_HANDLE;
+                }
+                backgroundResource.tensorViewIndex = -1;
             }
             // Destroy the tensor
             if (backgroundResource.tensorResource != VK_NULL_HANDLE)
@@ -3990,32 +4361,7 @@ FfxErrorCode DestroyResourceVK(FfxInterface* backendInterface, FfxResourceIntern
 
             if (imageAliased && backgroundResource.aliasedTensorImageResource != VK_NULL_HANDLE)
             {
-                // Destroy SRV
-                if (backgroundResource.srvViewIndex >= 0)
-                {
-                    VulkanWrapper().vkDestroyImageView(
-                        backendContext->device, backendContext->pResourceViews[backgroundResource.srvViewIndex].imageView, nullptr);
-                    backendContext->pResourceViews[backgroundResource.srvViewIndex].imageView = VK_NULL_HANDLE;
-                    backgroundResource.srvViewIndex                                           = 0;
-                }
-
-                // And UAVs
-                if (FFX_CONTAINS_FLAG(backgroundResource.resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
-                {
-                    for (uint32_t i = 0; i < backgroundResource.uavViewCount; ++i)
-                    {
-                        if (backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView != VK_NULL_HANDLE)
-                        {
-                            VulkanWrapper().vkDestroyImageView(
-                                backendContext->device, backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView, nullptr);
-                            backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView = VK_NULL_HANDLE;
-                        }
-                    }
-                }
-
-                // Reset indices to resource views
-                backgroundResource.uavViewIndex = backgroundResource.srvViewIndex = -1;
-                backgroundResource.uavViewCount                                   = 0;
+                destroyResourceImageViews(backendContext, backgroundResource);
 
                 VulkanWrapper().vkDestroyImage(backendContext->device, backgroundResource.aliasedTensorImageResource, nullptr);
                 backgroundResource.aliasedTensorImageResource = VK_NULL_HANDLE;
@@ -4030,31 +4376,7 @@ FfxErrorCode DestroyResourceVK(FfxInterface* backendInterface, FfxResourceIntern
         }
         else
         {
-            // Destroy SRV
-            if (backgroundResource.srvViewIndex >= 0)
-            {
-                VulkanWrapper().vkDestroyImageView(backendContext->device, backendContext->pResourceViews[backgroundResource.srvViewIndex].imageView, nullptr);
-                backendContext->pResourceViews[backgroundResource.srvViewIndex].imageView = VK_NULL_HANDLE;
-                backgroundResource.srvViewIndex                                           = 0;
-            }
-
-            // And UAVs
-            if (FFX_CONTAINS_FLAG(backgroundResource.resourceDescription.usage, FFX_RESOURCE_USAGE_UAV))
-            {
-                for (uint32_t i = 0; i < backgroundResource.uavViewCount; ++i)
-                {
-                    if (backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView != VK_NULL_HANDLE)
-                    {
-                        VulkanWrapper().vkDestroyImageView(
-                            backendContext->device, backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView, nullptr);
-                        backendContext->pResourceViews[backgroundResource.uavViewIndex + i].imageView = VK_NULL_HANDLE;
-                    }
-                }
-            }
-
-            // Reset indices to resource views
-            backgroundResource.uavViewIndex = backgroundResource.srvViewIndex = -1;
-            backgroundResource.uavViewCount                                   = 0;
+            destroyResourceImageViews(backendContext, backgroundResource);
 
             // Destroy the resource
             if (backgroundResource.imageResource != VK_NULL_HANDLE)
@@ -4204,8 +4526,7 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
 #ifdef _DEBUG
     if (inFfxResource->name[0])
     {
-        strncpy(backendResource->resourceName, inFfxResource->name, sizeof(backendResource->resourceName) - 1);
-        backendResource->resourceName[sizeof(backendResource->resourceName) - 1] = '\0';
+        ffxCopyBoundedString(backendResource->resourceName, inFfxResource->name);
     }
 #endif
 
@@ -4237,7 +4558,7 @@ FfxErrorCode RegisterResourceVK(FfxInterface*        backendInterface,
         imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(backendResource->resourceDescription.usage);
+        imageViewCreateInfo.subresourceRange.aspectMask     = getImageViewAspect(backendResource->resourceDescription.usage);
         imageViewCreateInfo.subresourceRange.baseMipLevel   = 0;
         imageViewCreateInfo.subresourceRange.levelCount     = backendResource->resourceDescription.mipCount;
         imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
@@ -4333,10 +4654,9 @@ FfxResource GetResourceVK(FfxInterface* backendInterface, FfxResourceInternal in
     resource.description = ffxResDescription;
 
 #ifdef _DEBUG
-    if (backendResource.resourceName)
+    if (backendResource.resourceName[0] != '\0')
     {
-        strncpy(resource.name, backendResource.resourceName, FFX_RESOURCE_NAME_SIZE - 1);
-        resource.name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(resource.name, backendResource.resourceName);
     }
 #endif
 
@@ -4428,7 +4748,7 @@ FfxErrorCode registerStaticTextureSrv(BackendContext_VK* backendContext, const F
         imageViewCreateInfo.components.g                  = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.b                  = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.a                  = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask   = getImageAspect(inResource->description.usage);
+        imageViewCreateInfo.subresourceRange.aspectMask   = getImageViewAspect(inResource->description.usage);
         imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
         imageViewCreateInfo.subresourceRange.levelCount   = ffxGetEffectiveMipCountVK(inResource->description);
         imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
@@ -4461,8 +4781,9 @@ FfxErrorCode registerStaticTextureSrv(BackendContext_VK* backendContext, const F
         writeDescriptorSet.dstBinding      = 0;
         writeDescriptorSet.dstArrayElement = index;
 
-        imageDescriptorInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        imageDescriptorInfo.imageView   = backendContext->pResourceViews[imageViewIndex].imageView;
+        imageDescriptorInfo.imageLayout = (inResource->state == FFX_RESOURCE_STATE_DEPTH_STENCIL_READ) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        imageDescriptorInfo.imageView = backendContext->pResourceViews[imageViewIndex].imageView;
 
         VulkanWrapper().vkUpdateDescriptorSets(backendContext->device, 1, &writeDescriptorSet, 0, nullptr);
 
@@ -4566,7 +4887,7 @@ FfxErrorCode registerStaticTextureUav(BackendContext_VK* backendContext, const F
         imageViewCreateInfo.components.g                    = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.b                    = VK_COMPONENT_SWIZZLE_IDENTITY;
         imageViewCreateInfo.components.a                    = VK_COMPONENT_SWIZZLE_IDENTITY;
-        imageViewCreateInfo.subresourceRange.aspectMask     = getImageAspect(inResource->description.usage);
+        imageViewCreateInfo.subresourceRange.aspectMask     = getImageViewAspect(inResource->description.usage);
         imageViewCreateInfo.subresourceRange.baseMipLevel   = mip;
         imageViewCreateInfo.subresourceRange.levelCount     = 1;
         imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
@@ -5064,8 +5385,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
             outPipeline->srvTextureBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->srvTextureBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->srvTextureBindings[bindingIndex].name, shaderBlob.boundSRVTextureNames[srvIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->srvTextureBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->srvTextureBindings[bindingIndex].name, shaderBlob.boundSRVTextureNames[srvIndex]);
         }
     }
 
@@ -5085,8 +5405,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
             outPipeline->uavTextureBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->uavTextureBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->uavTextureBindings[bindingIndex].name, shaderBlob.boundUAVTextureNames[uavIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->uavTextureBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->uavTextureBindings[bindingIndex].name, shaderBlob.boundUAVTextureNames[uavIndex]);
         }
     }
 
@@ -5111,8 +5430,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
             outPipeline->srvBufferBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->srvBufferBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->srvBufferBindings[bindingIndex].name, shaderBlob.boundSRVBufferNames[srvIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->srvBufferBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->srvBufferBindings[bindingIndex].name, shaderBlob.boundSRVBufferNames[srvIndex]);
         }
     }
 
@@ -5132,8 +5450,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
             outPipeline->uavBufferBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->uavBufferBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->uavBufferBindings[bindingIndex].name, shaderBlob.boundUAVBufferNames[uavIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->uavBufferBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->uavBufferBindings[bindingIndex].name, shaderBlob.boundUAVBufferNames[uavIndex]);
         }
     }
 
@@ -5154,8 +5471,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
                 outPipeline->srvTensorBindings[bindingIndex].slotIndex  = slotIndex;
                 outPipeline->srvTensorBindings[bindingIndex].arrayIndex = arrayIndex;
-                strncpy(outPipeline->srvTensorBindings[bindingIndex].name, shaderBlob.boundSRVTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-                outPipeline->srvTensorBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+                ffxCopyBoundedString(outPipeline->srvTensorBindings[bindingIndex].name, shaderBlob.boundSRVTensorNames[tensorIndex]);
             }
         }
 
@@ -5177,8 +5493,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
 
                 outPipeline->uavTensorBindings[bindingIndex].slotIndex  = slotIndex;
                 outPipeline->uavTensorBindings[bindingIndex].arrayIndex = arrayIndex;
-                strncpy(outPipeline->uavTensorBindings[bindingIndex].name, shaderBlob.boundUAVTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-                outPipeline->uavTensorBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+                ffxCopyBoundedString(outPipeline->uavTensorBindings[bindingIndex].name, shaderBlob.boundUAVTensorNames[tensorIndex]);
             }
         }
 
@@ -5190,8 +5505,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
     {
         outPipeline->constantBufferBindings[cbIndex].slotIndex  = shaderBlob.boundConstantBuffers[cbIndex];
         outPipeline->constantBufferBindings[cbIndex].arrayIndex = 1;
-        strncpy(outPipeline->constantBufferBindings[cbIndex].name, shaderBlob.boundConstantBufferNames[cbIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->constantBufferBindings[cbIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->constantBufferBindings[cbIndex].name, shaderBlob.boundConstantBufferNames[cbIndex]);
     }
 
     outPipeline->constCount = shaderBlob.cbvCount;
@@ -5276,8 +5590,7 @@ FfxErrorCode CreateComputePipelineVK(FfxInterface*                 backendInterf
     outPipeline->pipeline = reinterpret_cast<FfxPipeline>(computePipeline);
 
     // Setup the pipeline name
-    strncpy(outPipeline->name, pipelineDescription->name, FFX_RESOURCE_NAME_SIZE - 1);
-    outPipeline->name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(outPipeline->name, pipelineDescription->name);
 
     return FFX_OK;
 }
@@ -5290,11 +5603,19 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
                                       FfxUInt32                     effectContextId,
                                       FfxPipelineState*             outPipeline)
 {
-    FFX_ASSERT(NULL != backendInterface);
-    FFX_ASSERT(NULL != pipelineDescription);
+    FFX_RETURN_ON_ERROR(backendInterface && pipelineDescription, FFX_ERROR_INVALID_POINTER);
 
     BackendContext_VK*                backendContext = (BackendContext_VK*)backendInterface->scratchBuffer;
     BackendContext_VK::EffectContext& effectContext  = backendContext->pEffectContexts[effectContextId];
+
+    // Packed LINEAR uses hardware filtering; PQ decodes individual texels before interpolation.
+    const FfxShaderSpecialization specialization  = ffxGetShaderSpecialization(effect, permutationOptions);
+    const bool                    linearFiltering = effect == ARM_EFFECT_FRAMEINTERPOLATION &&
+                                 std::none_of(specialization.constants, specialization.constants + specialization.count, [](const auto& constant) {
+                                     return constant.constantId == FFX_FI_SPEC_ID_HDR_PQ_ENABLED && constant.value != 0;
+                                 });
+    FFX_VALIDATE(validatePacked10FormatUsageVK(
+        backendContext, pipelineDescription->backbufferFormat, FFX_RESOURCE_USAGE_RENDERTARGET, VK_IMAGE_TILING_OPTIMAL, linearFiltering));
 
     // start by fetching the shader blob
     FfxShaderBlob shaderBlob     = {};
@@ -5583,8 +5904,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
             outPipeline->srvTextureBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->srvTextureBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->srvTextureBindings[bindingIndex].name, shaderBlob.boundSRVTextureNames[srvIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->srvTextureBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->srvTextureBindings[bindingIndex].name, shaderBlob.boundSRVTextureNames[srvIndex]);
         }
     }
 
@@ -5604,8 +5924,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
             outPipeline->uavTextureBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->uavTextureBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->uavTextureBindings[bindingIndex].name, shaderBlob.boundUAVTextureNames[uavIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->uavTextureBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->uavTextureBindings[bindingIndex].name, shaderBlob.boundUAVTextureNames[uavIndex]);
         }
     }
 
@@ -5625,13 +5944,23 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
             outPipeline->rtBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->rtBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->rtBindings[bindingIndex].name, shaderBlob.boundRTTextureNames[rtIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->rtBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->rtBindings[bindingIndex].name, shaderBlob.boundRTTextureNames[rtIndex]);
         }
     }
 
     outPipeline->rtCount = flattenedRtTextureCount;
     FFX_ASSERT(outPipeline->rtCount < FFX_MAX_NUM_RTS);
+    std::sort(outPipeline->rtBindings, outPipeline->rtBindings + outPipeline->rtCount, [](const FfxResourceBinding& a, const FfxResourceBinding& b) {
+        return a.slotIndex + a.arrayIndex < b.slotIndex + b.arrayIndex;
+    });
+    for (uint32_t i = 0; i < outPipeline->rtCount; ++i)
+    {
+        if (outPipeline->rtBindings[i].slotIndex + outPipeline->rtBindings[i].arrayIndex != i)
+        {
+            PrintMessage(backendInterface, FFX_MESSAGE_TYPE_ERROR, "Fragment output attachment locations must be contiguous.");
+            return FFX_ERROR_INVALID_ARGUMENT;
+        }
+    }
 
     uint32_t flattenedSrvBufferCount = 0;
 
@@ -5651,8 +5980,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
             outPipeline->srvBufferBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->srvBufferBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->srvBufferBindings[bindingIndex].name, shaderBlob.boundSRVBufferNames[srvIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->srvBufferBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->srvBufferBindings[bindingIndex].name, shaderBlob.boundSRVBufferNames[srvIndex]);
         }
     }
 
@@ -5672,8 +6000,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
             outPipeline->uavBufferBindings[bindingIndex].slotIndex  = slotIndex;
             outPipeline->uavBufferBindings[bindingIndex].arrayIndex = arrayIndex;
-            strncpy(outPipeline->uavBufferBindings[bindingIndex].name, shaderBlob.boundUAVBufferNames[uavIndex], FFX_RESOURCE_NAME_SIZE - 1);
-            outPipeline->uavBufferBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+            ffxCopyBoundedString(outPipeline->uavBufferBindings[bindingIndex].name, shaderBlob.boundUAVBufferNames[uavIndex]);
         }
     }
 
@@ -5694,8 +6021,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
                 outPipeline->srvTensorBindings[bindingIndex].slotIndex  = slotIndex;
                 outPipeline->srvTensorBindings[bindingIndex].arrayIndex = arrayIndex;
-                strncpy(outPipeline->srvTensorBindings[bindingIndex].name, shaderBlob.boundSRVTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-                outPipeline->srvTensorBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+                ffxCopyBoundedString(outPipeline->srvTensorBindings[bindingIndex].name, shaderBlob.boundSRVTensorNames[tensorIndex]);
             }
         }
 
@@ -5717,8 +6043,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
 
                 outPipeline->uavTensorBindings[bindingIndex].slotIndex  = slotIndex;
                 outPipeline->uavTensorBindings[bindingIndex].arrayIndex = arrayIndex;
-                strncpy(outPipeline->uavTensorBindings[bindingIndex].name, shaderBlob.boundUAVTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-                outPipeline->uavTensorBindings[bindingIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+                ffxCopyBoundedString(outPipeline->uavTensorBindings[bindingIndex].name, shaderBlob.boundUAVTensorNames[tensorIndex]);
             }
         }
 
@@ -5730,8 +6055,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
     {
         outPipeline->constantBufferBindings[cbIndex].slotIndex  = shaderBlob.boundConstantBuffers[cbIndex];
         outPipeline->constantBufferBindings[cbIndex].arrayIndex = 1;
-        strncpy(outPipeline->constantBufferBindings[cbIndex].name, shaderBlob.boundConstantBufferNames[cbIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->constantBufferBindings[cbIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->constantBufferBindings[cbIndex].name, shaderBlob.boundConstantBufferNames[cbIndex]);
     }
 
     outPipeline->constCount = shaderBlob.cbvCount;
@@ -5786,8 +6110,7 @@ FfxErrorCode CreateGraphicsPipelineVK(FfxInterface*                 backendInter
     }
 
     // Setup the pipeline name
-    strncpy(outPipeline->name, pipelineDescription->name, FFX_RESOURCE_NAME_SIZE - 1);
-    outPipeline->name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(outPipeline->name, pipelineDescription->name);
 
     return FFX_OK;
 }
@@ -5956,8 +6279,18 @@ FfxErrorCode getOrCreateRenderPass(BackendContext_VK* backendContext, FfxGpuJobD
     {
         const FfxUInt32         resourceIndex         = job->fragmentJobDescriptor.rtTextures[rtIndex].resource.internalIndex;
         VkAttachmentDescription attachmentDescription = {};
-        attachmentDescription.format         = getVkFormatFromSurfaceFormatAndUsage(backendContext->pResources[resourceIndex].resourceDescription.format,
+        // NOLINTNEXTLINE(clang-analyzer-core.NullDereference): The internal caller requires the non-null context asserted above.
+        attachmentDescription.format = getVkFormatFromSurfaceFormatAndUsage(backendContext->pResources[resourceIndex].resourceDescription.format,
                                                                             backendContext->pResources[resourceIndex].resourceDescription.usage);
+        if (attachmentDescription.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || attachmentDescription.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        {
+            FFX_VALIDATE(validatePacked10FormatUsageVK(backendContext,
+                                                       backendContext->pResources[resourceIndex].resourceDescription.format,
+                                                       FFX_RESOURCE_USAGE_RENDERTARGET,
+                                                       VK_IMAGE_TILING_OPTIMAL));
+            if (!(backendContext->pResources[resourceIndex].resourceDescription.usage & FFX_RESOURCE_USAGE_RENDERTARGET))
+                return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "packed 10-bit render target requires render-target image usage");
+        }
         attachmentDescription.samples        = VK_SAMPLE_COUNT_1_BIT;
         attachmentDescription.loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         attachmentDescription.storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
@@ -6285,8 +6618,7 @@ FfxErrorCode CreateDataGraphPipelineVK(FfxInterface*                 backendInte
     {
         outPipeline->uavTensorBindings[tensorIndex].slotIndex  = dataGraphBlob.outputTensorBindings[tensorIndex];
         outPipeline->uavTensorBindings[tensorIndex].arrayIndex = 0;
-        strncpy(outPipeline->uavTensorBindings[tensorIndex].name, dataGraphBlob.outputTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->uavTensorBindings[tensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->uavTensorBindings[tensorIndex].name, dataGraphBlob.outputTensorNames[tensorIndex]);
     }
 
     outPipeline->srvTensorCount = dataGraphBlob.inputTensorNums;
@@ -6295,8 +6627,7 @@ FfxErrorCode CreateDataGraphPipelineVK(FfxInterface*                 backendInte
     {
         outPipeline->srvTensorBindings[tensorIndex].slotIndex  = dataGraphBlob.inputTensorBindings[tensorIndex];
         outPipeline->srvTensorBindings[tensorIndex].arrayIndex = 0;
-        strncpy(outPipeline->srvTensorBindings[tensorIndex].name, dataGraphBlob.inputTensorNames[tensorIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->srvTensorBindings[tensorIndex].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->srvTensorBindings[tensorIndex].name, dataGraphBlob.inputTensorNames[tensorIndex]);
     }
 
     DescriptorSetBindingToShapeMap inputShapes = GetInputShapes(dataGraphBlob, dataGraphWidth, dataGraphHeight);
@@ -6386,13 +6717,13 @@ FfxErrorCode CreateDataGraphPipelineVK(FfxInterface*                 backendInte
     {
         std::pair<uint32_t, uint32_t> binding{0, dataGraphBlob.inputTensorBindings[tensorIndex]};  // [set, binding]
         const auto&                   tensorShape       = ShapeInferenceResults.Shapes[binding];
-        const uint32_t                dimensionCount    = tensorShape.size();
+        const uint32_t                dimensionCount    = static_cast<uint32_t>(tensorShape.size());
         const bool                    bufferAliased     = isTensorBufferAliased(dataGraphBlob.inputTensorNames[tensorIndex]);
         VkTensorDescriptionARM        tensorDescription = {VK_STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
                                                     nullptr,
                                                     GetTensorTiling(bufferAliased),
                                                     (VkFormat)dataGraphBlob.inputTensorFormats[tensorIndex],
-                                                    static_cast<uint32_t>(dimensionCount),
+                                                    dimensionCount,
                                                     tensorShape.data(),
                                                     nullptr,  // pStrides
                                                     VK_TENSOR_USAGE_DATA_GRAPH_BIT_ARM};
@@ -6430,14 +6761,14 @@ FfxErrorCode CreateDataGraphPipelineVK(FfxInterface*                 backendInte
     {
         std::pair<uint32_t, uint32_t> binding{0, dataGraphBlob.outputTensorBindings[tensorIndex]};  // [set, binding]
         const auto&                   tensorShape    = ShapeInferenceResults.Shapes[binding];
-        const uint32_t                dimensionCount = tensorShape.size();
+        const uint32_t                dimensionCount = static_cast<uint32_t>(tensorShape.size());
         const bool                    bufferAliased  = isTensorBufferAliased(dataGraphBlob.outputTensorNames[tensorIndex]);
 
         VkTensorDescriptionARM tensorDescription = {VK_STRUCTURE_TYPE_TENSOR_DESCRIPTION_ARM,
                                                     nullptr,
                                                     GetTensorTiling(bufferAliased),
                                                     (VkFormat)dataGraphBlob.outputTensorFormats[tensorIndex],
-                                                    static_cast<uint32_t>(dimensionCount),
+                                                    dimensionCount,
                                                     tensorShape.data(),
                                                     nullptr,  // pStrides
                                                     VK_TENSOR_USAGE_DATA_GRAPH_BIT_ARM};
@@ -6496,8 +6827,7 @@ FfxErrorCode CreateDataGraphPipelineVK(FfxInterface*                 backendInte
     outPipeline->pipeline = reinterpret_cast<FfxPipeline>(dataGraphPipeline);
 
     // Setup the pipeline name
-    strncpy(outPipeline->name, desc->name, FFX_RESOURCE_NAME_SIZE - 1);
-    outPipeline->name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(outPipeline->name, desc->name);
 
     const VkDataGraphPipelineSessionCreateInfoARM sessionCreateInfo = {
         VK_STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM, nullptr, 0, dataGraphPipeline};
@@ -6716,8 +7046,7 @@ FfxErrorCode CreateOpticalFlowPipelineVK(
         outPipeline->srvTextureBindings[idx].slotIndex  = binding;
         outPipeline->srvTextureBindings[idx].arrayIndex = 0;
         outPipeline->srvTextureBindings[idx].bindSet    = set;
-        strncpy(outPipeline->srvTextureBindings[idx].name, srvNames[srvIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->srvTextureBindings[idx].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->srvTextureBindings[idx].name, srvNames[srvIndex]);
 
         // ... Then set up the optical flow connectivity map...
 
@@ -6769,8 +7098,7 @@ FfxErrorCode CreateOpticalFlowPipelineVK(
         outPipeline->uavTextureBindings[idx].slotIndex  = binding;
         outPipeline->uavTextureBindings[idx].arrayIndex = 0;
         outPipeline->uavTextureBindings[idx].bindSet    = set;
-        strncpy(outPipeline->uavTextureBindings[idx].name, uavNames[uavIndex], FFX_RESOURCE_NAME_SIZE - 1);
-        outPipeline->uavTextureBindings[idx].name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+        ffxCopyBoundedString(outPipeline->uavTextureBindings[idx].name, uavNames[uavIndex]);
 
         // ... Then set up the optical flow connectivity map...
 
@@ -6907,8 +7235,7 @@ FfxErrorCode CreateOpticalFlowPipelineVK(
     outPipeline->pipeline = reinterpret_cast<FfxPipeline>(dataGraphPipeline);
 
     // Setup the pipeline name
-    strncpy(outPipeline->name, name, FFX_RESOURCE_NAME_SIZE - 1);
-    outPipeline->name[FFX_RESOURCE_NAME_SIZE - 1] = '\0';
+    ffxCopyBoundedString(outPipeline->name, name);
 
     const VkDataGraphPipelineSessionCreateInfoARM sessionCreateInfo = {VK_STRUCTURE_TYPE_DATA_GRAPH_PIPELINE_SESSION_CREATE_INFO_ARM,
                                                                        nullptr,
@@ -7186,12 +7513,83 @@ FfxErrorCode ScheduleGpuJobVK(FfxInterface* backendInterface, const FfxGpuJobDes
     return FFX_OK;
 }
 
+// Uploads pass constant buffers via the registered custom allocator (invoked unlocked) or
+// FallbackConstantAllocator, validating handles and minUniformBufferOffsetAlignment before binding.
+static FfxErrorCode allocateConstantBufferDescriptorsVK(BackendContext_VK*       backendContext,
+                                                        uint32_t                 constCount,
+                                                        const FfxConstantBuffer* constantBuffers,
+                                                        VkDescriptorBufferInfo (&outBufferInfos)[FFX_MAX_NUM_CONST_BUFFERS])
+{
+    if (constCount > FFX_MAX_NUM_CONST_BUFFERS)
+    {
+        return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "constant buffer count exceeds FFX_MAX_NUM_CONST_BUFFERS");
+    }
+
+    FfxConstantBufferAllocator customAllocator = nullptr;
+    if (constCount > 0)
+    {
+        std::lock_guard<std::mutex> cbLock{backendContext->uniformBufferMutex};
+        customAllocator = backendContext->fpConstantAllocator;
+    }
+
+    for (uint32_t i = 0; i < constCount; ++i)
+    {
+        const FfxConstantBuffer& constantBuffer = constantBuffers[i];
+        if (constantBuffer.data == nullptr || constantBuffer.num32BitEntries == 0)
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "constant buffer data must be non-null and non-empty");
+        }
+
+        const uint64_t     dataSize64 = static_cast<uint64_t>(constantBuffer.num32BitEntries) * sizeof(uint32_t);
+        const VkDeviceSize dataSize   = static_cast<VkDeviceSize>(dataSize64);
+        if (backendContext->uniformBufferMaxRange > 0 && dataSize > backendContext->uniformBufferMaxRange)
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ARGUMENT, "constant buffer size exceeds maxUniformBufferRange");
+        }
+
+        FfxErrorCode                fallbackError = FFX_OK;
+        const FfxConstantAllocation allocation    = customAllocator ? customAllocator(constantBuffer.data, dataSize64)
+                                                                 : backendContext->FallbackConstantAllocator(constantBuffer.data, dataSize64, &fallbackError);
+
+        const VkBuffer     buffer = static_cast<VkBuffer>(allocation.resource.resource);
+        const VkDeviceSize offset = static_cast<VkDeviceSize>(allocation.handle);
+
+        if (buffer == VK_NULL_HANDLE)
+        {
+            if (!customAllocator && fallbackError == FFX_ERROR_BACKEND_API_ERROR)
+            {
+                return ffxLogError(FFX_ERROR_BACKEND_API_ERROR, "vkFlushMappedMemoryRanges failed for constant buffer");
+            }
+            if (!customAllocator && fallbackError != FFX_OK)
+            {
+                return ffxLogError(fallbackError, "failed to allocate uniform buffer memory for constant buffer");
+            }
+            return ffxLogError(FFX_ERROR_INSUFFICIENT_MEMORY, "failed to allocate uniform buffer memory for constant buffer");
+        }
+
+        if (backendContext->minUniformBufferOffsetAlignment > 0 && (offset % backendContext->minUniformBufferOffsetAlignment) != 0)
+        {
+            return ffxLogError(FFX_ERROR_INVALID_ALIGNMENT, "constant buffer allocation offset violates minUniformBufferOffsetAlignment");
+        }
+
+        outBufferInfos[i].buffer = buffer;
+        outBufferInfos[i].offset = offset;
+        outBufferInfos[i].range  = dataSize;
+    }
+
+    return FFX_OK;
+}
+
 static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
                                          FfxGpuJobDescription* job,
                                          VkCommandBuffer       vkCommandBuffer,
                                          FfxUInt32             effectContextId)
 {
     BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job->computeJobDescriptor.pipeline.rootSignature);
+
+    VkDescriptorBufferInfo constantBufferInfos[FFX_MAX_NUM_CONST_BUFFERS] = {};
+    FFX_VALIDATE(
+        allocateConstantBufferDescriptorsVK(backendContext, job->computeJobDescriptor.pipeline.constCount, job->computeJobDescriptor.cbs, constantBufferInfos));
 
     // bind texture & buffer UAVs (note the binding order here MUST match the root signature mapping order from CreatePipeline!)
     uint32_t             descriptorWriteIndex = 0;
@@ -7458,15 +7856,6 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
     // update uniform buffers
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < job->computeJobDescriptor.pipeline.constCount; ++currentRootConstantIndex)
     {
-        uint32_t dataSize = job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t);
-
-        // If we have a constant buffer allocator, use that, otherwise use the default backend allocator
-        FfxConstantAllocation allocation;
-        if (s_fpConstantAllocator)
-            allocation = s_fpConstantAllocator(job->computeJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
-        else
-            allocation = backendContext->FallbackConstantAllocator(job->computeJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
-
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
@@ -7476,9 +7865,7 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_VK*    backendContext,
         writeDescriptorSets[descriptorWriteIndex].dstBinding = job->computeJobDescriptor.pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
         writeDescriptorSets[descriptorWriteIndex].dstArrayElement = 0;
 
-        bufferDescriptorInfos[bufferDescriptorIndex].buffer = static_cast<VkBuffer>(allocation.resource.resource);
-        bufferDescriptorInfos[bufferDescriptorIndex].offset = static_cast<VkDeviceSize>(allocation.handle);
-        bufferDescriptorInfos[bufferDescriptorIndex].range  = dataSize;
+        bufferDescriptorInfos[bufferDescriptorIndex] = constantBufferInfos[currentRootConstantIndex];
 
         bufferDescriptorIndex++;
         descriptorWriteIndex++;
@@ -7581,6 +7968,10 @@ static FfxErrorCode executeGpuJobFragment(BackendContext_VK*    backendContext,
                                           FfxLogMessageCallback callback)
 {
     BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job->fragmentJobDescriptor.pipeline.rootSignature);
+
+    VkDescriptorBufferInfo constantBufferInfos[FFX_MAX_NUM_CONST_BUFFERS] = {};
+    FFX_VALIDATE(allocateConstantBufferDescriptorsVK(
+        backendContext, job->fragmentJobDescriptor.pipeline.constCount, job->fragmentJobDescriptor.cbs, constantBufferInfos));
 
     // bind texture & buffer UAVs (note the binding order here MUST match the root signature mapping order from CreatePipeline!)
     uint32_t             descriptorWriteIndex = 0;
@@ -7847,15 +8238,6 @@ static FfxErrorCode executeGpuJobFragment(BackendContext_VK*    backendContext,
     // update uniform buffers
     for (uint32_t currentRootConstantIndex = 0; currentRootConstantIndex < job->fragmentJobDescriptor.pipeline.constCount; ++currentRootConstantIndex)
     {
-        uint32_t dataSize = job->fragmentJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t);
-
-        // If we have a constant buffer allocator, use that, otherwise use the default backend allocator
-        FfxConstantAllocation allocation;
-        if (s_fpConstantAllocator)
-            allocation = s_fpConstantAllocator(job->fragmentJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
-        else
-            allocation = backendContext->FallbackConstantAllocator(job->fragmentJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
-
         writeDescriptorSets[descriptorWriteIndex]                 = {};
         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
@@ -7865,9 +8247,7 @@ static FfxErrorCode executeGpuJobFragment(BackendContext_VK*    backendContext,
         writeDescriptorSets[descriptorWriteIndex].dstBinding = job->fragmentJobDescriptor.pipeline.constantBufferBindings[currentRootConstantIndex].slotIndex;
         writeDescriptorSets[descriptorWriteIndex].dstArrayElement = 0;
 
-        bufferDescriptorInfos[bufferDescriptorIndex].buffer = static_cast<VkBuffer>(allocation.resource.resource);
-        bufferDescriptorInfos[bufferDescriptorIndex].offset = static_cast<VkDeviceSize>(allocation.handle);
-        bufferDescriptorInfos[bufferDescriptorIndex].range  = dataSize;
+        bufferDescriptorInfos[bufferDescriptorIndex] = constantBufferInfos[currentRootConstantIndex];
 
         bufferDescriptorIndex++;
         descriptorWriteIndex++;
@@ -8224,10 +8604,10 @@ static FfxErrorCode prepareGpuJobCopyVK(BackendContext_VK* backendContext, FfxGp
 
             VkImageCopy& copyRegion              = copyParameters.imageCopies[mip];
             copyRegion                           = {};
-            copyRegion.srcSubresource.aspectMask = getImageAspect(ffxResourceSrc.resourceDescription.usage);
+            copyRegion.srcSubresource.aspectMask = getImageViewAspect(ffxResourceSrc.resourceDescription.usage);
             copyRegion.srcSubresource.layerCount = region.srcLayerCount;
             copyRegion.srcSubresource.mipLevel   = mip;
-            copyRegion.dstSubresource.aspectMask = getImageAspect(ffxResourceDst.resourceDescription.usage);
+            copyRegion.dstSubresource.aspectMask = getImageViewAspect(ffxResourceDst.resourceDescription.usage);
             copyRegion.dstSubresource.layerCount = region.dstLayerCount;
             copyRegion.dstSubresource.mipLevel   = mip;
             copyRegion.extent                    = region.extent;
@@ -8271,7 +8651,7 @@ static FfxErrorCode executeGpuJobCopy(BackendContext_VK* backendContext, FfxGpuJ
 
         VkImageSubresourceLayers subresourceLayers = {};
 
-        subresourceLayers.aspectMask     = getImageAspect(ffxResourceDst.resourceDescription.usage);
+        subresourceLayers.aspectMask     = getImageViewAspect(ffxResourceDst.resourceDescription.usage);
         subresourceLayers.baseArrayLayer = 0;
         subresourceLayers.layerCount     = copyParameters.bufferImageRegion.layerCount;
         subresourceLayers.mipLevel       = 0;
@@ -8548,9 +8928,16 @@ FfxErrorCode ExecuteGpuJobsVK(FfxInterface* backendInterface, FfxCommandList com
     return FFX_OK;
 }
 
-void RegisterConstantBufferAllocatorVK(FfxInterface*, FfxConstantBufferAllocator fpConstantAllocator)
+void RegisterConstantBufferAllocatorVK(FfxInterface* backendInterface, FfxConstantBufferAllocator fpConstantAllocator)
 {
-    s_fpConstantAllocator = fpConstantAllocator;
+    if (!backendInterface || !backendInterface->scratchBuffer)
+    {
+        return;
+    }
+
+    BackendContext_VK*          backendContext = reinterpret_cast<BackendContext_VK*>(backendInterface->scratchBuffer);
+    std::lock_guard<std::mutex> cbLock{backendContext->uniformBufferMutex};
+    backendContext->fpConstantAllocator = fpConstantAllocator;
 }
 
 FfxCommandQueue ffxGetCommandQueueVK(VkQueue commandQueue)

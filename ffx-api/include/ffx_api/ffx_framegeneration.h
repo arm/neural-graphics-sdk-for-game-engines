@@ -69,6 +69,8 @@ enum FfxApiCreateContextFramegenerationFlags
     FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS       = (1 << 19),  ///< A bit indicating that optical flow motion vector hints are enabled
     FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH = (1 << 17),  ///< A bit indicating that the SDK manages the previous depth internally.
     FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR = (1 << 18),  ///< A bit indicating that the SDK manages the previous color internally.
+    FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT =
+        (1 << 20),  ///< Disable 16-bit Frame Interpolation shader permutations and use FP32. When unset, FP16 is used when supported.
 };
 
 /// @ingroup ffxFrameGeneration
@@ -79,7 +81,6 @@ enum FfxApiDispatchFramegenerationFlags
     FFX_API_FG_DISPATCH_FLAG_DRAW_DEBUG_VIEW = (1 << 0),
     FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY =
         (1 << 1),  ///< A bit indicating that the context should only run frame interpolation and not modify the swapchain.
-    FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME  = (1 << 2),  ///< A bit indicating that the generated frame will be dumped to disk.
     FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING = (1 << 3),  ///< Enables verbose per-frame NFRU diagnostics. Required validation remains active when unset.
 };
 
@@ -99,6 +100,28 @@ struct ffxApiCreateContextDescFrameGeneration
     ffxApiMessage     fpMessage;              ///< A pointer to a function that can receive messages from the runtime. May be null.
     struct FfxApiDimensions2D
         mvDepthSize;  ///< Shared input depth/motion-vector resolution. {0, 0} defaults to renderSize. Dimensions must fit the signed 32-bit shader range and have the same aspect ratio as renderSize. Recreate the context when this changes.
+};
+
+/// @ingroup ffxFrameGeneration
+// NOLINTNEXTLINE(performance-enum-size): Preserve the public C API enum ABI.
+enum FfxApiFrameGenerationColorEncoding
+{
+    FFX_API_FG_COLOR_ENCODING_LINEAR    = 0,
+    FFX_API_FG_COLOR_ENCODING_PQ_ST2084 = 1,
+};
+
+/// @ingroup ffxFrameGeneration
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HDR 0x0002000Au
+
+/// Optional create-chain extension. Requires ENABLE_HIGH_DYNAMIC_RANGE.
+/// Encoding is validated during creation; the descriptor is not retained.
+/// This extension does not by itself enable HDR format conversion.
+/// @ingroup ffxFrameGeneration
+struct ffxApiCreateContextDescFrameGenerationHdr
+{
+    ffxCreateContextDescHeader header;
+    uint32_t                   colorEncoding;       ///< LINEAR or full-range PQ_ST2084 with Rec.2020 primaries. Absent extension defaults to LINEAR.
+    float                      referenceWhiteNits;  ///< Required finite positive reference white for PQ; e.g. 203.0. Ignored for LINEAR.
 };
 
 /// @ingroup ffxFrameGeneration
@@ -134,8 +157,8 @@ struct ffxApiDispatchDescFrameGeneration
         frameID;  ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
 };
 
-typedef ffxReturnCode_t (*FfxApiCallbackFrameGenerationPresentFunc)(ffxApiCallbackDescFrameGenerationPresent* params, void* pUserCtx);
-typedef ffxReturnCode_t (*FfxApiDispatchFrameGenerationFunc)(ffxApiDispatchDescFrameGeneration* params, void* pUserCtx);
+typedef ffxReturnCode_t (*FfxApiCallbackFrameGenerationPresentFunc)(struct ffxApiCallbackDescFrameGenerationPresent* params, void* pUserCtx);
+typedef ffxReturnCode_t (*FfxApiDispatchFrameGenerationFunc)(struct ffxApiDispatchDescFrameGeneration* params, void* pUserCtx);
 
 /// @ingroup ffxFrameGeneration
 #define FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION 0x00020002u
@@ -154,8 +177,7 @@ struct ffxApiConfigureDescFrameGeneration
     uint32_t flags;                 ///< Zero or combination of flags from FfxApiDispatchFrameGenerationFlags.
     bool     onlyPresentGenerated;  ///< Set to true to only present generated frames.
     uint64_t
-                frameID;  ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
-    const char* dumpGeneratedFramePath;  ///< Path to dump generated frames if the corresponding flag is set.
+        frameID;  ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
 };
 
 /// @ingroup ffxFrameGeneration
@@ -188,6 +210,18 @@ struct ffxApiDispatchDescFrameGenerationPrepare
         colorTm1;  ///< The rendered output from the previous frame. Required when FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR is not set; ignored otherwise.
 
     FfxApiFloat32x4x4 viewProjection;  ///< This frame's unjittered ViewProjection matrix in column-major storage for column-vector math and Vulkan NDC.
+};
+
+/// @ingroup ffxFrameGeneration
+#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_HDR 0x0002000Bu
+
+/// Optional prepare-chain extension. Requires ENABLE_HIGH_DYNAMIC_RANGE.
+/// The scalar is copied for the root prepare's frameID, not retained by pointer.
+/// @ingroup ffxFrameGeneration
+struct ffxApiDispatchDescFrameGenerationPrepareHdr
+{
+    ffxDispatchDescHeader header;
+    float                 exposure;  ///< NSS positive linear multiplier, not EV. Missing/non-positive values use exp(2) with a warning.
 };
 
 /// @ingroup ffxFrameGeneration
@@ -224,6 +258,19 @@ struct ffxApiQueryDescFrameGenerationGetCPUMemoryUsage
     ffxQueryDescHeader                 header;
     struct FfxApiEffectCpuMemoryUsage* cpuMemoryUsageFrameGeneration;
 };
+
+/// @ingroup ffxFrameGeneration
+#define FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES 0x0002000Cu
+
+/// Context-independent NFRU baseline prerequisite query; pass with <c>context == NULL</c> (non-null returns <c>FFX_API_RETURN_ERROR_PARAMETER</c>)
+/// and a single backend prerequisite descriptor in <c>header.pNext</c>.
+/// <c>pOutResult</c> must be non-null; descriptors and handles are not retained, and concurrent calls are thread-safe.
+/// @ingroup ffxFrameGeneration
+typedef struct ffxApiQueryDescFrameGenerationPrerequisites
+{
+    ffxQueryDescHeader        header;      ///< Header descriptor, use type FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES.
+    FfxApiPrerequisiteResult* pOutResult;  ///< Non-null output storage for prerequisite support status and reason flags.
+} ffxApiQueryDescFrameGenerationPrerequisites;
 
 #if defined(__cplusplus)
 }  // extern "C"

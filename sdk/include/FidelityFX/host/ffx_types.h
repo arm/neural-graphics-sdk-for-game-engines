@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include "ffx_resource_types.h"
 #include <cstddef>
 #include <stdint.h>
 #include <cwchar>  // for the wide-character string functions
@@ -116,11 +117,6 @@
 
 /// Maximum size of bound constant buffers.
 #define FFX_MAX_CONST_SIZE 256
-
-/// Maximum number of characters in a resource name
-///
-/// @ingroup Defines
-#define FFX_RESOURCE_NAME_SIZE 64
 
 /// Maximum number of queued frames in the backend
 ///
@@ -294,112 +290,11 @@ typedef int32_t FfxInt32x4[4];
 ///
 /// @ingroup ffxHost
 
-/// An enumeration of surface formats. Needs to match enum FfxApiSurfaceFormat
-///
-/// @ingroup SDKTypes
-typedef enum FfxSurfaceFormat
-{
-
-    FFX_SURFACE_FORMAT_UNKNOWN,                ///< Unknown format
-    FFX_SURFACE_FORMAT_R32G32B32A32_TYPELESS,  ///< 32 bit per channel, 4 channel typeless format
-    FFX_SURFACE_FORMAT_R32G32B32A32_UINT,      ///< 32 bit per channel, 4 channel uint format
-    FFX_SURFACE_FORMAT_R32G32B32A32_FLOAT,     ///< 32 bit per channel, 4 channel float format
-    FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT,     ///< 16 bit per channel, 4 channel float format
-    FFX_SURFACE_FORMAT_R32G32B32_FLOAT,        ///< 32 bit per channel, 3 channel float format
-    FFX_SURFACE_FORMAT_R32G32_FLOAT,           ///< 32 bit per channel, 2 channel float format
-    FFX_SURFACE_FORMAT_R8_UINT,                ///< 8 bit per channel, 1 channel float format
-    FFX_SURFACE_FORMAT_R8_SINT,                ///< 8 bit per channel, 1 channel float format
-    FFX_SURFACE_FORMAT_R32_UINT,               ///< 32 bit per channel, 1 channel float format
-    FFX_SURFACE_FORMAT_R8G8B8A8_TYPELESS,      ///<  8 bit per channel, 4 channel typeless format
-    FFX_SURFACE_FORMAT_R8G8B8A8_UNORM,         ///<  8 bit per channel, 4 channel unsigned normalized format
-    FFX_SURFACE_FORMAT_R8G8B8A8_SNORM,         ///<  8 bit per channel, 4 channel signed normalized format
-    FFX_SURFACE_FORMAT_R8G8B8A8_SRGB,          ///<  8 bit per channel, 4 channel srgb normalized
-    FFX_SURFACE_FORMAT_B8G8R8A8_TYPELESS,      ///<  8 bit per channel, 4 channel typeless format
-    FFX_SURFACE_FORMAT_B8G8R8A8_UNORM,         ///<  8 bit per channel, 4 channel unsigned normalized format
-    FFX_SURFACE_FORMAT_B8G8R8A8_SRGB,          ///<  8 bit per channel, 4 channel srgb normalized
-    FFX_SURFACE_FORMAT_R11G11B10_FLOAT,        ///< 32 bit 3 channel float format
-    FFX_SURFACE_FORMAT_R10G10B10A2_UNORM,      ///< 10 bit per 3 channel, 2 bit for 1 channel normalized format
-    FFX_SURFACE_FORMAT_R16G16_FLOAT,           ///< 16 bit per channel, 2 channel float format
-    FFX_SURFACE_FORMAT_R16G16_UINT,            ///< 16 bit per channel, 2 channel unsigned int format
-    FFX_SURFACE_FORMAT_R16G16_SINT,            ///< 16 bit per channel, 2 channel signed int format
-    FFX_SURFACE_FORMAT_R16_FLOAT,              ///< 16 bit per channel, 1 channel float format
-    FFX_SURFACE_FORMAT_R16_UINT,               ///< 16 bit per channel, 1 channel unsigned int format
-    FFX_SURFACE_FORMAT_R16_UNORM,              ///< 16 bit per channel, 1 channel unsigned normalized format
-    FFX_SURFACE_FORMAT_R16_SNORM,              ///< 16 bit per channel, 1 channel signed normalized format
-    FFX_SURFACE_FORMAT_R8_UNORM,               ///<  8 bit per channel, 1 channel unsigned normalized format
-    FFX_SURFACE_FORMAT_R8_SNORM,               ///<  8 bit per channel, 1 channel signed normalized format
-    FFX_SURFACE_FORMAT_R8G8_UNORM,             ///<  8 bit per channel, 2 channel unsigned normalized format
-    FFX_SURFACE_FORMAT_R8G8_UINT,              ///<  8 bit per channel, 2 channel unsigned integer format
-    FFX_SURFACE_FORMAT_R8G8_SINT,              ///<  8 bit per channel, 2 channel signed integer format
-    FFX_SURFACE_FORMAT_R32_FLOAT,              ///< 32 bit per channel, 1 channel float format
-    FFX_SURFACE_FORMAT_R9G9B9E5_SHAREDEXP,     ///<  9 bit per channel, 5 bit exponent format
-
-    FFX_SURFACE_FORMAT_R16G16B16A16_TYPELESS,  ///< 16 bit per channel, 4 channel typeless format
-    FFX_SURFACE_FORMAT_R32G32_TYPELESS,        ///< 32 bit per channel, 2 channel typeless format
-    FFX_SURFACE_FORMAT_R10G10B10A2_TYPELESS,   ///< 10 bit per 3 channel, 2 bit for 1 channel typeless format
-    FFX_SURFACE_FORMAT_R16G16_TYPELESS,        ///< 16 bit per channel, 2 channel typeless format
-    FFX_SURFACE_FORMAT_R16_TYPELESS,           ///< 16 bit per channel, 1 channel typeless format
-    FFX_SURFACE_FORMAT_R8_TYPELESS,            ///<  8 bit per channel, 1 channel typeless format
-    FFX_SURFACE_FORMAT_R8G8_TYPELESS,          ///<  8 bit per channel, 2 channel typeless format
-    FFX_SURFACE_FORMAT_R32_TYPELESS,           ///< 32 bit per channel, 1 channel typeless format
-    FFX_SURFACE_FORMAT_B10G10R10A2_UNORM,      ///< Packed A[31:30] R[29:20] G[19:10] B[9:0] unsigned normalized format
-} FfxSurfaceFormat;
-
 typedef enum FfxIndexFormat
 {
     FFX_INDEX_TYPE_UINT32,
     FFX_INDEX_TYPE_UINT16
 } FfxIndexFormat;
-
-/// An enumeration of resource usage.
-///
-/// @ingroup SDKTypes
-typedef enum FfxResourceUsage
-{
-
-    FFX_RESOURCE_USAGE_READ_ONLY        = 0,          ///< No usage flags indicate a resource is read only.
-    FFX_RESOURCE_USAGE_RENDERTARGET     = (1 << 0),   ///< Indicates a resource will be used as render target.
-    FFX_RESOURCE_USAGE_UAV              = (1 << 1),   ///< Indicates a resource will be used as UAV.
-    FFX_RESOURCE_USAGE_DEPTHTARGET      = (1 << 2),   ///< Indicates a resource will be used as depth target.
-    FFX_RESOURCE_USAGE_INDIRECT         = (1 << 3),   ///< Indicates a resource will be used as indirect argument buffer
-    FFX_RESOURCE_USAGE_ARRAYVIEW        = (1 << 4),   ///< Indicates a resource that will generate array views. Works on 2D and cubemap textures
-    FFX_RESOURCE_USAGE_STENCILTARGET    = (1 << 5),   ///< Indicates a resource will be used as stencil target.
-    FFX_RESOURCE_USAGE_DCC_RENDERTARGET = (1 << 15),  ///< Indicates a resource that should specify optimal render target memory access flags (for console use)
-} FfxResourceUsage;
-
-/// An enumeration of resource states. These are exclusive states and should not be combined.
-///
-/// @ingroup SDKTypes
-typedef enum FfxResourceStates
-{
-
-    FFX_RESOURCE_STATE_COMMON       = (1 << 0),
-    FFX_RESOURCE_STATE_COMPUTE_UAV  = (1 << 1),  ///< Indicates a resource is in the state to be used as UAV in compute shaders.
-    FFX_RESOURCE_STATE_PIXEL_UAV    = (1 << 2),  ///< Indicates a resource is in the state to be used as UAV in pixel shaders.
-    FFX_RESOURCE_STATE_GENERIC_UAV  = (FFX_RESOURCE_STATE_COMPUTE_UAV |
-                                      FFX_RESOURCE_STATE_PIXEL_UAV),  ///< Indicates a resource is in the state to be used as UAV in compute or pixel shaders.
-    FFX_RESOURCE_STATE_COMPUTE_READ = (1 << 3),                        ///< Indicates a resource is in the state to be read by compute shaders.
-    FFX_RESOURCE_STATE_PIXEL_READ   = (1 << 4),                        ///< Indicates a resource is in the state to be read by pixel shaders.
-    FFX_RESOURCE_STATE_PIXEL_COMPUTE_READ =
-        (FFX_RESOURCE_STATE_PIXEL_READ | FFX_RESOURCE_STATE_COMPUTE_READ),  ///< Indicates a resource is in the state to be read by pixel or compute shaders.
-    FFX_RESOURCE_STATE_COPY_SRC  = (1 << 5),                                ///< Indicates a resource is in the state to be used as source in a copy command.
-    FFX_RESOURCE_STATE_COPY_DEST = (1 << 6),  ///< Indicates a resource is in the state to be used as destination in a copy command.
-    FFX_RESOURCE_STATE_GENERIC_READ =
-        (FFX_RESOURCE_STATE_COPY_SRC | FFX_RESOURCE_STATE_COMPUTE_READ),  ///< Indicates a resource is in generic (slow) read state.
-    FFX_RESOURCE_STATE_INDIRECT_ARGUMENT = (1 << 7),                      ///< Indicates a resource is in the state to be used as an indirect command argument
-    FFX_RESOURCE_STATE_PRESENT           = (1 << 8),                      ///< Indicates a resource is in the state to be used to present to the swap chain
-    FFX_RESOURCE_STATE_RENDER_TARGET     = (1 << 9),                      ///< Indicates a resource is in the state to be used as render target
-    FFX_RESOURCE_STATE_DATA_GRAPH_READ   = (1 << 10),                     ///< Indicates a resource is in the state to be read by data graph
-    FFX_RESOURCE_STATE_DATA_GRAPH_WRITE  = (1 << 11),                     ///< Indicates a resource is in the state to be written by data graph
-    // used by FrameInterpolationSwapchain
-    FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT = (1 << 12),  ///< Indicates a resource is in the state to be used as depth attachment
-    // Data graph access to plain (non-tensor) textures. Unlike FFX_RESOURCE_STATE_DATA_GRAPH_READ/WRITE, which target
-    // tensor-aliased images and therefore use VK_IMAGE_LAYOUT_TENSOR_ALIASING_ARM, these keep the ordinary
-    // shader-read / general image layouts that the data graph pipeline and descriptors actually declare for textures.
-    FFX_RESOURCE_STATE_DATA_GRAPH_TEXTURE_READ  = (1 << 13),  ///< Indicates a plain texture is in the state to be read by data graph
-    FFX_RESOURCE_STATE_DATA_GRAPH_TEXTURE_WRITE = (1 << 14),  ///< Indicates a plain texture is in the state to be written by data graph
-
-} FfxResourceStates;
 
 /// An enumeration of surface dimensions.
 ///
@@ -423,19 +318,6 @@ typedef enum FfxResourceViewDimension
     FFX_RESOURCE_VIEW_DIMENSION_TEXTURE_2D_ARRAY,  ///< A resource view on two dimensional array.
     FFX_RESOURCE_VIEW_DIMENSION_TEXTURE_3D,        ///< A resource view on three dimensions.
 } FfxResourceViewDimension;
-
-/// An enumeration of surface dimensions.
-///
-/// @ingroup SDKTypes
-typedef enum FfxResourceFlags
-{
-
-    FFX_RESOURCE_FLAGS_NONE           = 0,         ///< No flags.
-    FFX_RESOURCE_FLAGS_ALIASABLE      = (1 << 0),  ///< A bit indicating a resource does not need to persist across frames.
-    FFX_RESOURCE_FLAGS_IMAGE_ALIASED  = (1 << 1),  ///< A bit indicating a resource's (tensor or buffer) memory will be aliased to an image
-    FFX_RESOURCE_FLAGS_BUFFER_ALIASED = (1 << 2),  ///< A bit indicating a resource creates an aliased buffer
-    FFX_RESOURCE_FLAGS_UNDEFINED      = (1 << 3),  ///< Special case flag used internally when importing resources that require additional setup
-} FfxResourceFlags;
 
 /// An enumeration of all resource view types.
 ///
@@ -487,20 +369,6 @@ typedef enum FfxShaderModel
     FFX_SHADER_MODEL_6_6,  ///< Shader model 6.6.
     FFX_SHADER_MODEL_6_7,  ///< Shader model 6.7.
 } FfxShaderModel;
-
-// An enumeration for different resource types
-///
-/// @ingroup SDKTypes
-typedef enum FfxResourceType
-{
-
-    FFX_RESOURCE_TYPE_BUFFER,        ///< The resource is a buffer.
-    FFX_RESOURCE_TYPE_TEXTURE1D,     ///< The resource is a 1-dimensional texture.
-    FFX_RESOURCE_TYPE_TEXTURE2D,     ///< The resource is a 2-dimensional texture.
-    FFX_RESOURCE_TYPE_TEXTURE_CUBE,  ///< The resource is a cube map.
-    FFX_RESOURCE_TYPE_TEXTURE3D,     ///< The resource is a 3-dimensional texture.
-    FFX_RESOURCE_TYPE_TENSOR,        ///< The resource is a tensor.
-} FfxResourceType;
 
 //TODO: check if there is a better place for these optical flow enums
 // An enumeration for different optical flow connection types
@@ -790,6 +658,44 @@ typedef struct FfxDeviceCapabilities
     uint32_t       dataGraphOFMaxHeight;                        ///< The maximum height for the data graph optical flow.
 } FfxDeviceCapabilities;
 
+/// Physical-device capability summary populated without requiring a logical device.
+///
+/// @ingroup SDKTypes
+typedef struct FfxPhysicalDeviceCapabilities
+{
+    uint32_t vendorId;             ///< Physical device vendor ID.
+    bool     apiVersionSupported;  ///< Standard API variant with physical-device feature2/properties2 support.
+
+    bool fp16Supported;                         ///< Supports shaderFloat16 and 16-bit buffer storage.
+    bool shaderInt16Supported;                  ///< Supports shaderInt16.
+    bool shaderInt8Supported;                   ///< Supports shaderInt8.
+    bool storageBuffer8BitAccessSupported;      ///< Supports storageBuffer8BitAccess.
+    bool extendedSynchronizationSupported;      ///< Supports synchronization2.
+    bool vulkanMemoryModelSupported;            ///< Supports vulkanMemoryModel and vulkanMemoryModelDeviceScope.
+    bool fragmentStoresAndAtomicsSupported;     ///< Supports fragmentStoresAndAtomics.
+    bool extendedStorageImageFormatsSupported;  ///< Supports shaderStorageImageExtendedFormats.
+    bool r11g11b10StorageImageSupported;        ///< Supports optimal-tiling R11G11B10 storage images with extended formats.
+
+    bool tensorSupported;                      ///< Tensor extension and tensors feature are supported.
+    bool fragmentSupportTensor;                ///< Native shaderTensorAccess is supported in the fragment stage.
+    bool computeSupportTensor;                 ///< Native shaderTensorAccess is supported in the compute stage.
+    bool dataGraphSupported;                   ///< Data-graph extension plus dataGraph and dataGraphShaderModule features are supported.
+    bool dataGraphQueueSupported;              ///< A single queue family supports graphics, compute, data-graph, and TOSA operations.
+    bool shaderReplicatedCompositesSupported;  ///< VK_EXT_shader_replicated_composites extension and feature are supported.
+    bool deferredHostOperationsSupported;      ///< VK_KHR_deferred_host_operations extension is advertised.
+
+    bool     dataGraphOFSupported;       ///< Optical-flow extension and dataGraphOpticalFlow feature are supported.
+    bool     opticalFlowQueueSupported;  ///< A neural-capable queue family also supports compatible OpticalFlow operations.
+    bool     opticalFlowCostSupported;   ///< Optical-flow cost map output is supported.
+    bool     opticalFlowHintSupported;   ///< Optical-flow motion-vector hint input is supported.
+    uint32_t supportedOutputGridSizes;   ///< Supported optical-flow output grid sizes bitmask.
+    uint32_t supportedHintGridSizes;     ///< Supported optical-flow hint grid sizes bitmask.
+    uint32_t dataGraphOFMinWidth;        ///< Minimum width for data-graph optical flow.
+    uint32_t dataGraphOFMinHeight;       ///< Minimum height for data-graph optical flow.
+    uint32_t dataGraphOFMaxWidth;        ///< Maximum width for data-graph optical flow.
+    uint32_t dataGraphOFMaxHeight;       ///< Maximum height for data-graph optical flow.
+} FfxPhysicalDeviceCapabilities;
+
 /// A structure encapsulating a 2-dimensional point, using 32bit unsigned integers.
 ///
 /// @ingroup SDKTypes
@@ -839,52 +745,6 @@ typedef struct FfxFloatCoords2D
     float y;  ///< The y coordinate of a 2-dimensional point.
 } FfxFloatCoords2D;
 
-/// A structure describing a resource.
-///
-/// @ingroup SDKTypes
-typedef struct FfxResourceDescription
-{
-    FfxResourceType  type;    ///< The type of the resource.
-    FfxSurfaceFormat format;  ///< The surface format.
-    union
-    {
-        uint32_t width;  ///< The width of the texture resource.
-        uint32_t size;   ///< The size of the buffer resource.
-    };
-
-    union
-    {
-        uint32_t height;  ///< The height of the texture/tensor resource.
-        uint32_t stride;  ///< The stride of the buffer resource.
-    };
-
-    union
-    {
-        uint32_t depth;      ///< Array-layer count for 1D/2D textures, exactly six layers for square cube textures, or spatial depth for 3D textures.
-        uint32_t alignment;  ///< The alignment of the buffer resource.
-        uint32_t channel;    ///< The channel count of the tensor resource.
-    };
-
-    uint32_t         mipCount;  ///< Number of mips, or 0 for a full chain derived only from the texture's spatial dimensions.
-    FfxResourceFlags flags;     ///< A set of <c><i>FfxResourceFlags</i></c> flags.
-    FfxResourceUsage usage;     ///< Resource usage flags.
-
-    uint32_t batchSize;  ///< Only used by tensor resource.
-    uint32_t shapeSize;  ///< Only used by tensor resource.
-
-} FfxResourceDescription;
-
-/// An outward facing structure containing a resource
-///
-/// @ingroup SDKTypes
-typedef struct FfxResource
-{
-    void*                  resource;  ///< pointer to the resource.
-    FfxResourceDescription description;
-    FfxResourceStates      state;
-    char                   name[FFX_RESOURCE_NAME_SIZE];  ///< (optional) Resource name.
-} FfxResource;
-
 /// A structure describing a static resource.
 ///
 /// @ingroup SDKTypes
@@ -906,21 +766,33 @@ typedef struct FfxStaticResourceDescription
 
 /// A structure describing a constant buffer allocation.
 ///
+/// In the Vulkan backend:
+/// - <c><i>resource.resource</i></c> stores a <c><i>VkBuffer</i></c> handle (or <c><i>VK_NULL_HANDLE</i></c> on allocation failure).
+/// - <c><i>handle</i></c> stores the byte offset within that buffer, which must be aligned to
+///   <c><i>VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment</i></c>.
+///
 /// @ingroup SDKTypes
 typedef struct FfxConstantAllocation
 {
     FfxResource resource;  ///< The resource representing the constant buffer resource.
-    FfxUInt64   handle;    ///< The binding handle for the constant buffer
+    FfxUInt64   handle;    ///< The binding handle (byte offset in Vulkan) for the constant buffer.
 
 } FfxRootConstantAllocation;
 
-/// A function definition for a constant buffer allocation callback
+/// A function definition for a constant buffer allocation callback.
 ///
-/// Used to provide a constant buffer allocator to the calling backend
+/// Used to provide a custom constant buffer allocator to the backend.
+/// The callback must copy <c><i>dataSize</i></c> bytes from <c><i>data</i></c> into a GPU-visible uniform buffer
+/// allocation, ensure host-to-GPU memory visibility (including any required non-coherent memory flush), and keep
+/// the returned buffer allocation valid until all submitted GPU work referencing it has completed.
+///
+/// In the Vulkan backend, the backend validates that <c><i>dataSize</i></c> does not exceed
+/// <c><i>VkPhysicalDeviceLimits::maxUniformBufferRange</i></c> before invoking the callback, binds the returned
+/// <c><i>VkBuffer</i></c> at byte offset <c><i>handle</i></c> with range <c><i>dataSize</i></c>, and rejects
+/// unaligned offsets or <c><i>VK_NULL_HANDLE</i></c>.
 ///
 /// @param [in] data                       The constant buffer data.
-/// @param [in] dataSize                   The size of the constant buffer data.
-///
+/// @param [in] dataSize                   The size of the constant buffer data in bytes.
 ///
 /// @ingroup SDKTypes
 typedef FfxConstantAllocation (*FfxConstantBufferAllocator)(void* data, const FfxUInt64 dataSize);
@@ -1583,6 +1455,11 @@ typedef struct FfxOpticalFlowDescription
 /// A structure describing the parameters passed from the
 /// presentation thread to the ui composition callback function.
 ///
+/// Resources use host FfxResource, not FfxApiResource; their layouts differ.
+/// Never reinterpret_cast or byte-copy between them. Mixed host/ffx-api integrations
+/// should include \c ffx_api/ffx_api_resource_convert.h and use ffxApiFromResource()
+/// or ffxApiToResource(). Pure ffx-api callbacks already receive FfxApiResource.
+///
 /// @ingroup SDKTypes
 typedef struct FfxPresentCallbackDescription
 {
@@ -1597,6 +1474,13 @@ typedef struct FfxPresentCallbackDescription
 } FfxPresentCallbackDescription;
 
 /// A structure describing the parameters to pass to frame generation passes.
+///
+/// Resources use host FfxResource, not FfxApiResource; their layouts differ.
+/// Never reinterpret_cast or byte-copy between them. Before forwarding host callback
+/// resources to ffxDispatch(), include \c ffx_api/ffx_api_resource_convert.h and use
+/// ffxApiFromResource(); use ffxApiToResource() for the reverse direction.
+/// Callbacks configured through ffxApiConfigureDescFrameGeneration already receive
+/// FfxApiResource and do not require conversion.
 ///
 /// @ingroup SDKTypes
 typedef struct FfxFrameGenerationDispatchDescription
@@ -1623,12 +1507,11 @@ typedef struct FfxEffectMemoryUsage
 //struct definition matches FfxApiSwapchainFramePacingTuning
 typedef struct FfxSwapchainFramePacingTuning
 {
-    float safetyMarginInMs;  // in Millisecond
-    float varianceFactor;    // valid range [0.0,1.0]
-    bool  allowHybridSpin;   //Allows pacing spinlock to sleep.
-    uint32_t
-         hybridSpinTime;  //How long to spin when hybridSpin is enabled. Measured in timer resolution units. Not recommended to go below 2. Will result in frequent overshoots.
-    bool allowWaitForSingleObjectOnFence;  //Allows to call WaitForSingleObject() instead of spinning for fence value.
+    float    safetyMarginInMs;                 // in Millisecond; Android/Linux Vulkan accepts finite values in [0, 50].
+    float    varianceFactor;                   // valid range [0.0,1.0]
+    bool     allowHybridSpin;                  //Android/Linux Vulkan: enable a bounded spin tail after sleeping; false blocks. Unused on Windows Vulkan.
+    uint32_t hybridSpinTime;                   //Android/Linux Vulkan: 1 ms units, capped at 2 ms; zero disables the spin tail. Unused on Windows Vulkan.
+    bool     allowWaitForSingleObjectOnFence;  //Win32 fence option; Vulkan always blocks using vkWaitSemaphores instead.
 } FfxSwapchainFramePacingTuning;
 
 #ifdef __cplusplus

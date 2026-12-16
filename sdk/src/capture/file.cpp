@@ -17,6 +17,7 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <share.h>
 #else
 #include <sys/stat.h>
 #endif
@@ -47,7 +48,8 @@ namespace arm::capture
 #endif
                 return true;
 
-            ARM_CAPTURE_LOG_ERROR("CAPTURE", "failed to create directory %s: %s", path, std::strerror(errno));
+            const int errorNumber = errno;
+            ARM_CAPTURE_LOG_ERROR("CAPTURE", "failed to create directory %s: %s", path, std::generic_category().message(errorNumber).c_str());
             return false;
         }
     }  // namespace
@@ -109,9 +111,16 @@ namespace arm::capture
         if (!mode || !EnsureParentDirectory(filePath))
             return nullptr;
 
+#ifdef _WIN32
+        FILE* file = _fsopen(filePath.c_str(), mode, _SH_DENYNO);
+#else
         FILE* file = std::fopen(filePath.c_str(), mode);
+#endif
         if (!file)
-            ARM_CAPTURE_LOG_ERROR("CAPTURE", "failed to open %s: %s", filePath.c_str(), std::strerror(errno));
+        {
+            const int errorNumber = errno;
+            ARM_CAPTURE_LOG_ERROR("CAPTURE", "failed to open %s: %s", filePath.c_str(), std::generic_category().message(errorNumber).c_str());
+        }
         return file;
     }
 

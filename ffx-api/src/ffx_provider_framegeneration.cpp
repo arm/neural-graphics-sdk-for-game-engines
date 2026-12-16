@@ -32,6 +32,7 @@
 #include <FidelityFX/host/ffx_frameinterpolation.h>
 #include <FidelityFX/host/ffx_frameinterpolation_resolution.h>
 #include "ffx_frameinterpolation_trace.h"
+#include "ffx_frameinterpolation_hdr.h"
 #include <ffx_heap_tracker.hpp>
 #include <FidelityFX/host/ffx_opticalflow.h>
 #include "ffx_opticalflow_trace.h"
@@ -41,6 +42,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cassert>
 #include <memory>
@@ -65,10 +67,33 @@ struct NfruRuntimeState
 
 struct PreparedFrame
 {
-    ffxApiDispatchDescFrameGenerationPrepare description;
-    double                                   cpuPrepareUs;
-    bool                                     valid;
+    ffxApiDispatchDescFrameGenerationPrepare   description;
+    FfxFrameInterpolationHdrPrepareDescription hdr;
+    double                                     cpuPrepareUs;
+    bool                                       valid;
 };
+
+template <typename T>
+static const char* FindHdrExtension(const ffxApiHeader* header, const T*& extension, bool allowed = true)
+{
+    extension = nullptr;
+    for (const ffxApiHeader* next = header->pNext; next; next = next->pNext)
+    {
+        if (next->type == ffx::struct_type<T>::value)
+        {
+            if (!allowed)
+                return "HDR descriptor is not valid for this operation";
+            if (extension)
+                return "only one HDR descriptor is allowed per call";
+            extension = reinterpret_cast<const T*>(next);
+        }
+        else if (next->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HDR || next->type == FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_HDR)
+        {
+            return "HDR descriptor is not valid for this operation";
+        }
+    }
+    return nullptr;
+}
 
 static uint32_t ConvertContextFlagsFI(const uint32_t apiFlags)
 {
@@ -120,6 +145,10 @@ static uint32_t ConvertContextFlagsFI(const uint32_t apiFlags)
     if (apiFlags & FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR)
     {
         outFlags |= FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR;
+    }
+    if (apiFlags & FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT)
+    {
+        outFlags |= FFX_FG_CONTEXT_FLAG_DISABLE_16BIT;
     }
     return outFlags;
 }
@@ -205,6 +234,7 @@ struct InternalFgContext
     FfxResourceInternal          sharedResources[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT];
     uint32_t                     effectContextIdShared, effectContextIdFi;
     uint32_t                     flags;
+    uint32_t                     backBufferFormat;
     float                        deltaTime;
 
     bool             frameGenEnabled;
@@ -222,9 +252,6 @@ struct InternalFgContext
     } callbacks[MAX_QUEUED_FRAMES];
 
     uint64_t lastConfigureFrameID;
-
-    bool        dumpGeneratedFrame;
-    const char* dumpGeneratedFramePath;
 
     FfxNfruResolutionPlan resolutionPlan;
     bool                  usesInternalDepthHistory;
@@ -462,6 +489,7 @@ static FfxErrorCode DestroyPartialFgContext(InternalFgContext* internal_context,
 
 static ffxReturnCode_t CreateFgContextResources(InternalFgContext*                            internal_context,
                                                 const ffxApiCreateContextDescFrameGeneration* desc,
+                                                const FfxFrameInterpolationHdrDescription*    hdr,
                                                 const FfxDimensions2D                         mvDepthSize,
                                                 uint32_t                                      fiFlags,
                                                 uint32_t                                      ofFlags,
@@ -563,7 +591,9 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
     ofDescription.gridSize         = ofGridSize;
     ofDescription.performanceLevel = FFX_OPTICAL_FLOW_PERFORMANCE_LEVEL_MEDIUM;
     ofDescription.backBufferFormat = ConvertEnum<FfxSurfaceFormat>(desc->backBufferFormat);
-    ofDescription.flags            = ofFlags;
+    if (desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE)
+        ofDescription.backBufferFormat = FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    ofDescription.flags = ofFlags;
 
     const FfxErrorCode ofCreateResult = callWithoutNestedLogging([&]() {
         return ffxOpticalFlowContextCreateForFrameGenerationWithDepthInput(
@@ -657,6 +687,9 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
 
     if (sdkManagesPrevColor)
     {
+        ofResourceDescs.colorTm1.resourceDescription.format = hdr && hdr->colorEncoding == FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084
+                                                                  ? FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT
+                                                                  : ConvertEnum<FfxSurfaceFormat>(desc->backBufferFormat);
         const bool         bindColorTm1AsRenderTarget = (fiFlags & FFX_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE) == 0;
         const FfxErrorCode colorHistoryResult         = CreateColorTm1Resources(internal_context, &ofResourceDescs.colorTm1, bindColorTm1AsRenderTarget);
         if (colorHistoryResult != FFX_OK)
@@ -685,7 +718,7 @@ static ffxReturnCode_t CreateFgContextResources(InternalFgContext*              
     memcpy(fiDescription.initialViewProjection, desc->initialViewProjection, sizeof(fiDescription.initialViewProjection));
 
     const FfxErrorCode frameInterpolationResult =
-        callWithoutNestedLogging([&]() { return ffxFrameInterpolationContextCreateForFrameGeneration(&internal_context->armFiContext, &fiDescription); });
+        callWithoutNestedLogging([&]() { return ffxFrameInterpolationContextCreateForFrameGeneration(&internal_context->armFiContext, &fiDescription, hdr); });
     if (frameInterpolationResult != FFX_OK)
     {
         return internal_context->diagnostics.LogContextCreationError("frame_interpolation",
@@ -704,8 +737,37 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
 {
     if (auto desc = ffx::DynamicCast<ffxApiCreateContextDescFrameGeneration>(header))
     {
+        const ffxApiCreateContextDescFrameGenerationHdr* hdrDesc   = nullptr;
+        const char*                                      hdrReason = FindHdrExtension(header, hdrDesc);
+        FfxFrameInterpolationHdrDescription              hdrDescription{};
+        if (hdrDesc)
+        {
+            hdrDescription.colorEncoding      = hdrDesc->colorEncoding;
+            hdrDescription.referenceWhiteNits = hdrDesc->referenceWhiteNits;
+        }
+        if (!hdrReason)
+            hdrReason =
+                ffxFrameInterpolationValidateHdr((desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) != 0, hdrDesc ? &hdrDescription : nullptr);
+        if (hdrReason)
+        {
+            return NfruDiagnostics::Create(desc->fpMessage)
+                .LogContextCreationError(
+                    "provider", "hdr_validation", FFX_ERROR_INVALID_ARGUMENT, "invalid_hdr_configuration", hdrReason, FFX_API_RETURN_ERROR_PARAMETER);
+        }
         const uint32_t fiFlags = ConvertContextFlagsFI(desc->flags);
         const uint32_t ofFlags = ConvertContextFlagsOF(desc->flags);
+        if ((desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) &&
+            (desc->flags &
+             (FFX_API_FG_CONTEXT_FLAG_POSTPROCESS_COMPUTE | (FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW ? FFX_API_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE : 0u))))
+        {
+            return NfruDiagnostics::Create(desc->fpMessage)
+                .LogContextCreationError("frame_interpolation",
+                                         "hdr_validation",
+                                         FFX_ERROR_INVALID_ARGUMENT,
+                                         "unsupported_hdr_output_stage",
+                                         "HDR currently requires fragment postprocess and debug output",
+                                         FFX_API_RETURN_ERROR_PARAMETER);
+        }
         if (const char* reason =
                 ffxValidateFrameInterpolationComputeStages(fiFlags, FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES, FRAMEINTERPOLATION_ENABLE_DEBUG_VIEW))
         {
@@ -734,9 +796,11 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
 
         // Reject unsupported backbuffer formats before allocating anything, so the early return
         // doesn't leak the context/backends created below.
-        if (!IsBackBufferFormatSupportedByOpticalFlow(desc->backBufferFormat))
+        const bool hdrEnabled = (desc->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) != 0;
+        if (hdrEnabled ? !ffxFrameInterpolationIsSupportedHdrFormat(ConvertEnum<FfxSurfaceFormat>(desc->backBufferFormat))
+                       : !IsBackBufferFormatSupportedByOpticalFlow(desc->backBufferFormat))
         {
-            NfruDiagnostics::LogUnsupportedBackBufferFormat(desc->fpMessage);
+            NfruDiagnostics::LogUnsupportedBackBufferFormat(desc->fpMessage, hdrEnabled);
             return FFX_API_RETURN_ERROR_PARAMETER;
         }
 
@@ -752,14 +816,16 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
 #else
         Allocator& trackedAlloc = alloc;
 #endif
-        internal_context->header.provider = this;
-        internal_context->diagnostics     = NfruDiagnostics::Create(desc->fpMessage);
+        internal_context->header.provider  = this;
+        internal_context->diagnostics      = NfruDiagnostics::Create(desc->fpMessage);
+        internal_context->backBufferFormat = desc->backBufferFormat;
 
         FgOwnership owned{};
         auto        rollback = [&](InternalFgContext* partial) { (void)DestroyPartialFgContext(partial, alloc, owned); };
         std::unique_ptr<InternalFgContext, decltype(rollback)> owner(internal_context, rollback);
 
-        const ffxReturnCode_t resourceResult = CreateFgContextResources(internal_context, desc, mvDepthSize, fiFlags, ofFlags, header, trackedAlloc, owned);
+        const ffxReturnCode_t resourceResult =
+            CreateFgContextResources(internal_context, desc, hdrDesc ? &hdrDescription : nullptr, mvDepthSize, fiFlags, ofFlags, header, trackedAlloc, owned);
         if (resourceResult != FFX_API_RETURN_OK)
         {
             if (!internal_context->diagnostics.HasError())
@@ -777,7 +843,8 @@ ffxReturnCode_t ffxProvider_FrameGeneration::CreateContext(ffxContext* context, 
 #if FFX_CAPTURE_ENABLED
         internal_context->controller = arm::capture::MakeCaptureController<CaptureController>(
             trackedAlloc,
-            arm::capture::framegenerations::CreateDesc{internal_context->backendInterfaceShared.device, desc->flags},
+            arm::capture::framegenerations::CreateDesc{
+                internal_context->backendInterfaceShared.device, desc->flags, hdrDescription.colorEncoding, hdrDescription.referenceWhiteNits},
             arm::capture::framegenerations::Context{
                 &internal_context->backendInterfaceShared, internal_context->sharedResources, &internal_context->armFiContext});
         if (!internal_context->controller)
@@ -830,7 +897,10 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
     VERIFY(*context, FFX_API_RETURN_ERROR_PARAMETER);
     VERIFY(header, FFX_API_RETURN_ERROR_PARAMETER);
 
-    InternalFgContext* internal_context = reinterpret_cast<InternalFgContext*>(*context);
+    InternalFgContext*                                 internal_context = reinterpret_cast<InternalFgContext*>(*context);
+    const ffxApiDispatchDescFrameGenerationPrepareHdr* misplacedHdr     = nullptr;
+    if (FindHdrExtension(header, misplacedHdr, false))
+        return internal_context->diagnostics.LogHdrDescriptorMisuse("configure");
     if (auto captureDesc = ffx::DynamicCast<ffxApiConfigureDescCapture>(header))
     {
 #if !FFX_CAPTURE_ENABLED
@@ -943,12 +1013,6 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
         }
 #endif
 
-        if (configureFlags & FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME)
-        {
-            config.dumpGeneratedFrame     = true;
-            config.dumpGeneratedFramePath = desc->dumpGeneratedFramePath;
-        }
-
         if (!(configureFlags & FFX_API_FG_DISPATCH_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY))
         {
             // When the frame ID is not incrementing by 1 we could end up overwriting a pointer that is in-use, so reset the swap-chain state
@@ -994,8 +1058,6 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Configure(ffxContext* context, cons
         const bool stateChanged                     = internal_context->runtimeState.enabled != desc->frameGenerationEnabled;
         internal_context->frameGenFlags             = configureFlags;
         internal_context->frameGenEnabled           = desc->frameGenerationEnabled;
-        internal_context->dumpGeneratedFrame        = config.dumpGeneratedFrame;
-        internal_context->dumpGeneratedFramePath    = config.dumpGeneratedFramePath;
         internal_context->runtimeState.enabled      = desc->frameGenerationEnabled;
         internal_context->diagnostics.ClearError();
         if (stateChanged)
@@ -1026,7 +1088,10 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Query(ffxContext* context, ffxQuery
 {
     VERIFY(header, FFX_API_RETURN_ERROR_PARAMETER);
 
-    InternalFgContext* internal_context = context && *context ? reinterpret_cast<InternalFgContext*>(*context) : nullptr;
+    InternalFgContext*                                 internal_context = context && *context ? reinterpret_cast<InternalFgContext*>(*context) : nullptr;
+    const ffxApiDispatchDescFrameGenerationPrepareHdr* misplacedHdr     = nullptr;
+    if (FindHdrExtension(header, misplacedHdr, false))
+        return (internal_context ? internal_context->diagnostics : NfruDiagnostics::Create(nullptr)).LogHdrDescriptorMisuse("query");
     switch (header->type)
     {
     case FFX_API_QUERY_DESC_TYPE_CAPTURESTATUS:
@@ -1083,6 +1148,38 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Query(ffxContext* context, ffxQuery
         break;
     }
 #endif
+    case FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES:
+    {
+        VERIFY(context == nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+        auto* desc = reinterpret_cast<ffxApiQueryDescFrameGenerationPrerequisites*>(header);
+        VERIFY(desc->pOutResult != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+        *desc->pOutResult = {};
+
+        FfxPhysicalDeviceCapabilities caps{};
+        TRY(GetBackendPhysicalDeviceCapabilities(header, &caps));
+
+        const bool fragmentViable = caps.fragmentStoresAndAtomicsSupported && (caps.fragmentSupportTensor || caps.storageBuffer8BitAccessSupported);
+#if FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES
+        const bool computeViable = caps.extendedStorageImageFormatsSupported && (caps.computeSupportTensor || caps.storageBuffer8BitAccessSupported);
+#else
+        const bool     computeViable     = false;
+#endif
+
+        const FfxOpticalFlowGridSize defaultGrid = SelectDefaultOpticalFlowGrid(caps.supportedOutputGridSizes);
+        const bool validOfGrid = ffxNfruSupportsOpticalFlowGrid(defaultGrid) && caps.dataGraphOFMaxWidth > 0u && caps.dataGraphOFMaxHeight > 0u &&
+                                 caps.dataGraphOFMinWidth <= caps.dataGraphOFMaxWidth && caps.dataGraphOFMinHeight <= caps.dataGraphOFMaxHeight;
+
+        *desc->pOutResult = EvaluateNeuralPrerequisites({
+            "NFRU",
+            ffxLogComponentName(),
+            &caps,
+            fragmentViable,
+            computeViable,
+            true,
+            validOfGrid,
+        });
+        break;
+    }
     default:
         ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "unsupported frame-generation query descriptor");
         return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
@@ -1104,7 +1201,20 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
     const bool         sdkManagesPrevColor = (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) != 0;
     if (auto desc = ffx::DynamicCast<ffxApiDispatchDescFrameGeneration>(header))
     {
-        const bool verbose = (internal_context->frameGenFlags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0;
+        const bool                                         verbose = (internal_context->frameGenFlags & FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING) != 0;
+        const ffxApiDispatchDescFrameGenerationPrepareHdr* misplacedHdr = nullptr;
+        if (const char* reason = FindHdrExtension(header, misplacedHdr); reason || misplacedHdr)
+        {
+            return internal_context->diagnostics.LogRuntimeError(desc->frameID,
+                                                                 "dispatch",
+                                                                 "provider",
+                                                                 "hdr_validation",
+                                                                 FFX_ERROR_INVALID_ARGUMENT,
+                                                                 "invalid_hdr_descriptor",
+                                                                 reason ? reason : "HDR exposure belongs to prepare, not dispatch",
+                                                                 verbose,
+                                                                 FFX_API_RETURN_ERROR_PARAMETER);
+        }
         if (internal_context->runtimeState.requiresRecreation)
         {
             return internal_context->diagnostics.LogRuntimeError(desc->frameID,
@@ -1172,6 +1282,25 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
 
         const auto& presentColorDescription = desc->presentColor.description;
         const auto& outputDescription       = desc->outputs[0].description;
+        if ((internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) &&
+            (presentColorDescription.format != internal_context->backBufferFormat || outputDescription.format != internal_context->backBufferFormat ||
+             !desc->outputs[0].resource || outputDescription.type != FFX_API_RESOURCE_TYPE_TEXTURE2D ||
+             outputDescription.width != internal_context->resolutionPlan.fullResColour.width ||
+             outputDescription.height != internal_context->resolutionPlan.fullResColour.height ||
+             (ffxFrameInterpolationIsPackedHdrFormat(ConvertEnum<FfxSurfaceFormat>(internal_context->backBufferFormat)) &&
+              !(outputDescription.usage & FFX_API_RESOURCE_USAGE_RENDERTARGET))))
+        {
+            return internal_context->diagnostics.LogRuntimeError(
+                desc->frameID,
+                "dispatch",
+                "provider",
+                "hdr_validation",
+                FFX_ERROR_INVALID_ARGUMENT,
+                "hdr_output_mismatch",
+                "HDR input/output formats and output dimensions must match the context; packed output requires render-target usage",
+                verbose,
+                FFX_API_RETURN_ERROR_PARAMETER);
+        }
         if (desc->numGeneratedFrames > 0 &&
             (presentColorDescription.width != outputDescription.width || presentColorDescription.height != outputDescription.height))
         {
@@ -1187,6 +1316,8 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
         if (verbose)
         {
             internal_context->diagnostics.LogDispatchBegin(*desc, GetLogContextInfo(internal_context), effectiveReset, resetReason);
+            if (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE)
+                internal_context->diagnostics.LogHdrExposure(desc->frameID, preparedFrame.hdr.exposure);
         }
 
         NfruCpuClock::time_point dispatchStart{};
@@ -1199,7 +1330,11 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
         double cpuFiDispatchUs  = 0.0;
 
 #if FFX_CAPTURE_ENABLED
-        const bool captureActive     = internal_context->controller->BeginDispatchCapture(*desc, *prepDesc, effectiveReset);
+        const bool captureActive = internal_context->controller->BeginDispatchCapture(
+            *desc,
+            *prepDesc,
+            effectiveReset,
+            (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? preparedFrame.hdr.exposure : 1.0f);
         const bool forceHistoryReset = captureActive && internal_context->controller->ShouldResetHistoryForDispatch();
         ARM_LOG_DISPATCH_TIMESTAMP_IF_ENABLED("NFRU-PERF", captureActive);
 #else
@@ -1210,7 +1345,7 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
         // Optical flow
         {
             FfxResource opticalFlowColour = Convert(desc->presentColor);
-            if (internal_context->resolutionPlan.needsOfColourDownsample)
+            if (internal_context->resolutionPlan.needsOfColourDownsample || (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
             {
                 NfruCpuClock::time_point ofColourStart{};
                 if (verbose)
@@ -1218,6 +1353,9 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
                     ofColourStart = NfruCpuClock::now();
                 }
                 const FfxErrorCode downsampleResult = callWithoutNestedLogging([&]() {
+                    if (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE)
+                        return ffxFrameInterpolationDispatchPrepareHdrOfColour(
+                            &internal_context->armFiContext, desc->commandList, opticalFlowColour, effectiveReset || forceHistoryReset);
                     return ffxFrameInterpolationDispatchDownsampleOfColourForFrameGeneration(
                         &internal_context->armFiContext, desc->commandList, opticalFlowColour);
                 });
@@ -1268,7 +1406,8 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
                     ofDispatchDesc.commandList = desc->commandList;
 
                     ofDispatchDesc.color = opticalFlowColour;
-                    if (internal_context->resolutionPlan.needsOfColourDownsample)
+                    if (internal_context->resolutionPlan.needsOfColourDownsample ||
+                        (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE))
                     {
                         const FfxErrorCode queryResult =
                             ffxFrameInterpolationGetDownsampledOfColourM1(&internal_context->armFiContext, &ofDispatchDesc.colorTm1);
@@ -1464,6 +1603,31 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
                                                                      FFX_API_RETURN_ERROR_PARAMETER);
             }
         }
+        const ffxApiDispatchDescFrameGenerationPrepareHdr* hdrDesc   = nullptr;
+        const char*                                        hdrReason = FindHdrExtension(header, hdrDesc);
+        FfxFrameInterpolationHdrPrepareDescription         hdrPrepare{};
+        if (hdrDesc)
+            hdrPrepare.exposure = hdrDesc->exposure;
+        FfxFrameInterpolationHdrExposure hdrExposure{};
+        bool                             usedDefaultExposure = false;
+        if (!hdrReason)
+            hdrReason = ffxFrameInterpolationResolveHdrExposure((internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) != 0,
+                                                                hdrDesc ? &hdrPrepare : nullptr,
+                                                                hdrExposure,
+                                                                usedDefaultExposure);
+        if (hdrReason)
+        {
+            return internal_context->diagnostics.LogRuntimeError(desc->frameID,
+                                                                 "prepare",
+                                                                 "provider",
+                                                                 "hdr_validation",
+                                                                 FFX_ERROR_INVALID_ARGUMENT,
+                                                                 "invalid_hdr_exposure",
+                                                                 hdrReason,
+                                                                 verbose,
+                                                                 FFX_API_RETURN_ERROR_PARAMETER);
+        }
+        hdrPrepare.exposure          = hdrExposure.exposure;
         PreparedFrame& preparedFrame = internal_context->preparedFrames[desc->frameID % MAX_QUEUED_FRAMES];
         preparedFrame.valid          = false;
         if (verbose)
@@ -1563,28 +1727,43 @@ ffxReturnCode_t ffxProvider_FrameGeneration::Dispatch(ffxContext* context, const
         }
         // Copy View Projection
         memcpy(dispatchDesc.viewProjection, desc->viewProjection, sizeof(desc->viewProjection));
-        const FfxErrorCode prepareResult =
-            callWithoutNestedLogging([&]() { return ffxFrameInterpolationPrepareForFrameGeneration(&internal_context->armFiContext, &dispatchDesc); });
+        const FfxErrorCode prepareResult = callWithoutNestedLogging([&]() {
+            return ffxFrameInterpolationPrepareWithHdrForFrameGeneration(
+                &internal_context->armFiContext,
+                &dispatchDesc,
+                (internal_context->flags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? &hdrPrepare : nullptr);
+        });
         if (prepareResult != FFX_OK)
         {
+            char reason[256];
+            std::snprintf(reason,
+                          sizeof(reason),
+                          "frame interpolation prepare failed: mvDepth=%ux%u depth=%ux%u motion=%ux%u history=%ux%u lane=%ux%u",
+                          internal_context->resolutionPlan.mvDepthInput.width,
+                          internal_context->resolutionPlan.mvDepthInput.height,
+                          dispatchDesc.depth.description.width,
+                          dispatchDesc.depth.description.height,
+                          dispatchDesc.motionVectors.description.width,
+                          dispatchDesc.motionVectors.description.height,
+                          dispatchDesc.depthTm1.description.width,
+                          dispatchDesc.depthTm1.description.height,
+                          internal_context->resolutionPlan.mvDepthLane.width,
+                          internal_context->resolutionPlan.mvDepthLane.height);
             const ffxReturnCode_t returnCode = (prepareResult == FFX_ERROR_INVALID_ARGUMENT || prepareResult == FFX_ERROR_INVALID_POINTER)
                                                    ? FFX_API_RETURN_ERROR_PARAMETER
                                                    : FFX_API_RETURN_ERROR_RUNTIME_ERROR;
-            return internal_context->diagnostics.LogRuntimeError(desc->frameID,
-                                                                 "prepare",
-                                                                 "frame_interpolation",
-                                                                 "prepare",
-                                                                 prepareResult,
-                                                                 "frame_interpolation_prepare_failed",
-                                                                 "frame interpolation prepare failed",
-                                                                 verbose,
-                                                                 returnCode);
+            return internal_context->diagnostics.LogRuntimeError(
+                desc->frameID, "prepare", "frame_interpolation", "prepare", prepareResult, "frame_interpolation_prepare_failed", reason, verbose, returnCode);
         }
 
-        preparedFrame.description  = *desc;
-        preparedFrame.cpuPrepareUs = verbose ? elapsedMicroseconds(prepareStart, NfruCpuClock::now()) : 0.0;
-        preparedFrame.valid        = true;
+        preparedFrame.description              = *desc;
+        preparedFrame.description.header.pNext = nullptr;
+        preparedFrame.hdr                      = hdrPrepare;
+        preparedFrame.cpuPrepareUs             = verbose ? elapsedMicroseconds(prepareStart, NfruCpuClock::now()) : 0.0;
+        preparedFrame.valid                    = true;
         internal_context->diagnostics.ClearError();
+        if (usedDefaultExposure)
+            internal_context->diagnostics.LogHdrExposureDefault(desc->frameID, hdrDesc == nullptr);
         if (verbose)
         {
             internal_context->diagnostics.LogPrepareCompleted(desc->frameID, preparedFrame.cpuPrepareUs);

@@ -1,10 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
+ * SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
  * SPDX-License-Identifier: MIT
  */
 
 #include "decoder.h"
 #include "types.hpp"
+
+#include <cstdint>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -374,6 +376,7 @@ namespace arm
 
         std::string varName = fileName + std::to_string(moduleIdx);
 
+        fprintf(fp, "#include <stdint.h>\n\n");
         fprintf(fp, "static const char g_%s_entry_point[] = \"%s\";\n\n", varName.c_str(), entryPoint.c_str());
 
         std::vector<const ResourceInfo*> inputs;
@@ -443,7 +446,15 @@ namespace arm
                 fprintf(fp, "static const int64_t g_%s_%s_tensor_dims_%d[] = { ", varName.c_str(), category, i);
                 for (int j = 0; j < categorizedResourceInfos[i]->dims.size; j++)
                 {
-                    fprintf(fp, " static_cast<int64_t>(%lldULL),", categorizedResourceInfos[i]->dims.data[j]);
+                    const int64_t dim = categorizedResourceInfos[i]->dims.data[j];
+                    if (dim == INT64_MIN)
+                    {
+                        fprintf(fp, " INT64_MIN,");
+                    }
+                    else
+                    {
+                        fprintf(fp, " %lldLL,", static_cast<long long>(dim));
+                    }
                 }
                 fprintf(fp, " };\n\n");
             }

@@ -55,7 +55,24 @@ namespace
 
     spdlog::level::level_enum getLogLevel()
     {
-        const char* configuredLevel = std::getenv(SDK_LOG_LEVEL_ENV_VARIABLE);
+        const char* configuredLevel = nullptr;
+#ifdef _WIN32
+        char   envLevel[32] = {};
+        size_t requiredSize = 0;
+        if (getenv_s(&requiredSize, nullptr, 0, SDK_LOG_LEVEL_ENV_VARIABLE) == 0 && requiredSize > 0)
+        {
+            if (requiredSize <= sizeof(envLevel) && getenv_s(&requiredSize, envLevel, sizeof(envLevel), SDK_LOG_LEVEL_ENV_VARIABLE) == 0)
+            {
+                configuredLevel = envLevel;
+            }
+            else
+            {
+                configuredLevel = "";
+            }
+        }
+#else
+        configuredLevel = std::getenv(SDK_LOG_LEVEL_ENV_VARIABLE);
+#endif
 #ifdef __ANDROID__
         char androidPropertyLevel[PROP_VALUE_MAX] = {};
         if (__system_property_get("debug.arm.logging.level", androidPropertyLevel) > 0)

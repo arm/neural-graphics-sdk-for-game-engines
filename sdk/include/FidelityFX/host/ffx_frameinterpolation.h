@@ -94,6 +94,7 @@ typedef enum FfxFrameInterpolationPass
     FFX_FRAMEINTERPOLATION_PASS_INPAINT,                  // 50_inpaint (inpaint resolver)
     FFX_FRAMEINTERPOLATION_PASS_POSTPROCESS,              // 50_postprocess
     FFX_FRAMEINTERPOLATION_PASS_DEBUG_VIEW,
+    FFX_FRAMEINTERPOLATION_PASS_PREPARE_HDR_OF_COLOUR,
     FFX_FRAMEINTERPOLATION_PASS_COUNT  ///< The number of passes performed by FrameInterpolation.
 } FfxFrameInterpolationPass;
 
@@ -109,7 +110,6 @@ struct FfxFrameInterpolationContext;
 /// @ingroup ffxFrameGeneration
 typedef enum FfxFrameInterpolationInitializationFlagBits
 {
-
     FFX_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED = (1 << 0),  ///< A bit indicating that the input depth buffer data provided is inverted [1..0].
     FFX_FG_CONTEXT_FLAG_ENABLE_DEPTH_INFINITE = (1 << 1),  ///< A bit indicating that the input depth buffer data provided is using an infinite far plane.
     FFX_ARM_FRAMEINTERPOLATION_ENABLE_TEXTURE1D_USAGE             = (1 << 2),  ///< A bit indicating that the backend should use 1D textures.
@@ -130,6 +130,8 @@ typedef enum FfxFrameInterpolationInitializationFlagBits
                                              FFX_FG_CONTEXT_FLAG_DEBUG_VIEW_COMPUTE,  ///< Convenience: set all selectable stages to compute.
     FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_DEPTH = (1 << 15),                            ///< A bit indicating that the SDK manages the previous depth internally.
     FFX_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR = (1 << 16),                            ///< A bit indicating that the SDK manages the previous color internally.
+    FFX_FG_CONTEXT_FLAG_DISABLE_16BIT =
+        (1 << 17),  ///< Disable 16-bit Frame Interpolation shader permutations and use FP32. When unset, FP16 is used when supported.
 } FfxFrameInterpolationInitializationFlagBits;
 
 /// Pass a string message
@@ -161,6 +163,22 @@ typedef struct FfxFrameInterpolationContextDescription
     FfxDimensions2D
         mvDepthSize;  ///< Shared input depth/motion-vector resolution. {0, 0} defaults to maxRenderSize. Dimensions must fit the signed 32-bit shader range and have the same aspect ratio as maxRenderSize.
 } FfxFrameInterpolationContextDescription;
+
+/// HDR encoding is validated at creation; the description is not retained.
+/// These parameters do not by themselves enable HDR format conversion.
+/// @ingroup ffxFrameGeneration
+// NOLINTNEXTLINE(performance-enum-size): Preserve the public C API enum ABI.
+typedef enum FfxFrameInterpolationColorEncoding
+{
+    FFX_FRAMEINTERPOLATION_COLOR_ENCODING_LINEAR    = 0,
+    FFX_FRAMEINTERPOLATION_COLOR_ENCODING_PQ_ST2084 = 1,
+} FfxFrameInterpolationColorEncoding;
+
+typedef struct FfxFrameInterpolationHdrDescription
+{
+    uint32_t colorEncoding;       ///< LINEAR or full-range PQ_ST2084 with Rec.2020 primaries.
+    float    referenceWhiteNits;  ///< Required finite positive reference white for PQ; e.g. 203.0. Ignored for LINEAR.
+} FfxFrameInterpolationHdrDescription;
 
 /// A structure encapsulating the FidelityFX Super Resolution 2 context.
 ///
@@ -225,6 +243,12 @@ typedef struct FfxFrameInterpolationContext
 /// @ingroup ffxFrameGeneration
 FFX_API FfxErrorCode ffxFrameInterpolationContextCreate(FfxFrameInterpolationContext* context, FfxFrameInterpolationContextDescription* contextDescription);
 
+/// HDR configuration with an explicit reference white for PQ. The description is copied during creation.
+/// A null hdr selects LINEAR; an explicit hdr requires FFX_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE.
+FFX_API FfxErrorCode ffxFrameInterpolationContextCreateWithHdr(FfxFrameInterpolationContext*              context,
+                                                               FfxFrameInterpolationContextDescription*   contextDescription,
+                                                               const FfxFrameInterpolationHdrDescription* hdr);
+
 FFX_API FfxErrorCode ffxFrameInterpolationContextGetGpuMemoryUsage(FfxFrameInterpolationContext* pContext, FfxEffectMemoryUsage* vramUsage);
 
 typedef struct FfxFrameInterpolationPrepareDescription
@@ -255,6 +279,16 @@ typedef struct FfxFrameInterpolationPrepareDescription
 } FfxFrameInterpolationPrepareDescription;
 
 FFX_API FfxErrorCode ffxFrameInterpolationPrepare(FfxFrameInterpolationContext* context, const FfxFrameInterpolationPrepareDescription* params);
+
+typedef struct FfxFrameInterpolationHdrPrepareDescription
+{
+    float exposure;  ///< NSS linear multiplier. Missing/non-positive uses exp(2); non-finite or non-reciprocal values are errors.
+} FfxFrameInterpolationHdrPrepareDescription;
+
+/// Copies HDR exposure into the prepared frame's constants. A null hdr uses the default.
+FFX_API FfxErrorCode ffxFrameInterpolationPrepareWithHdr(FfxFrameInterpolationContext*                     context,
+                                                         const FfxFrameInterpolationPrepareDescription*    params,
+                                                         const FfxFrameInterpolationHdrPrepareDescription* hdr);
 
 typedef enum FfxFrameInterpolationDispatchFlags
 {
@@ -303,6 +337,11 @@ FFX_API FfxErrorCode ffxFrameInterpolationDispatch(FfxFrameInterpolationContext*
 FFX_API FfxErrorCode ffxFrameInterpolationDispatchDownsampleOfColour(FfxFrameInterpolationContext* context,
                                                                      FfxCommandList                commandList,
                                                                      FfxResource                   currentColour);
+
+FFX_API FfxErrorCode ffxFrameInterpolationDispatchPrepareHdrOfColour(FfxFrameInterpolationContext* context,
+                                                                     FfxCommandList                commandList,
+                                                                     FfxResource                   currentColour,
+                                                                     bool                          reset);
 
 /// Get whether the context requires colour downsampling before OF (displaySize.height > 1080).
 ///

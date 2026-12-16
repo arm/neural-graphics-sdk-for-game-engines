@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import re
 import sys
 from typing import Sequence
 
@@ -22,11 +21,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "Orchestrate NSS or NFRU dataset integration debugging: by default runs "
             "Stage 1 (spec-check) and Stage 2 (offline resource analyses + variant-plan), "
             "then generates the interactive index.html report. Pass --replay when end-to-end "
-            "variant replay and MP4 video generation are explicitly requested."
+            "variant replay and MP4 video generation are explicitly requested. Configure "
+            "single-variant overrides via <dataset>/config.json or multi-variant runs via --batch-config."
         ),
-    )
-    parser._negative_number_matcher = re.compile(
-        r"^-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?(?:,-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)*$"
     )
     parser.add_argument(
         "dataset_paths",
@@ -72,46 +69,6 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("auto", "karis", "reinhard", "none"),
         default="auto",
         help="EXR tonemapping mode for variant MP4 videos (default: auto).",
-    )
-    parser.add_argument(
-        "--jitter-scale",
-        nargs="*",
-        help="Optional explicit JitterScale override(s); no values sweeps +/-1 signs.",
-    )
-    parser.add_argument(
-        "--mv-scale",
-        nargs="*",
-        help="Optional explicit MotionVectorScale override(s); no values sweeps +/-1 signs.",
-    )
-    parser.add_argument(
-        "--reverse-z",
-        nargs="*",
-        help="Optional explicit ReverseZ depth-convention state override(s); no values sweeps false/true.",
-    )
-    parser.add_argument(
-        "--flip-depth",
-        nargs="*",
-        help="Optional explicit FlipDepth pixel-transform override(s); no values sweeps false/true.",
-    )
-    parser.add_argument(
-        "--mv-jitter-cancellation",
-        nargs="*",
-        help="Optional MotionVectorsJitterCancellation override(s).",
-    )
-    parser.add_argument(
-        "--transpose-view-projection",
-        nargs="*",
-        help="Optional NFRU TransposeViewProjectionOnLoad override(s).",
-    )
-    parser.add_argument(
-        "--exposure",
-        nargs="+",
-        help="Optional positive Exposure float override(s).",
-    )
-    parser.add_argument(
-        "--tonemap",
-        nargs="+",
-        help="Optional NFRU Tonemap boolean override(s) when --replay is enabled.",
     )
     parser.add_argument(
         "--batch-config",
@@ -209,14 +166,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_video=not args.no_video,
         dry_run_replay=args.dry_run_replay,
         batch_config_path=args.batch_config,
-        jitter_scales=args.jitter_scale,
-        mv_scales=args.mv_scale,
-        reverse_z_values=args.reverse_z,
-        flip_depth_values=args.flip_depth,
-        exposures=args.exposure,
-        tonemap_values=args.tonemap,
-        mv_jitter_cancellation_values=args.mv_jitter_cancellation,
-        transpose_view_projection_values=args.transpose_view_projection,
     )
 
     try:
@@ -229,6 +178,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{result['skill']} ({result['status']}): "
         f"workspace={result['workspace']}  html={result['html_report']}"
     )
+    unreplayable_entries = (
+        [d for d in (result.get("datasets") or []) if isinstance(d, dict) and d.get("replayable") is False]
+        if result.get("mode") == "batch"
+        else ([result] if result.get("replayable") is False else [])
+    )
+    for entry in unreplayable_entries:
+        ds_label = Path(str(entry.get("dataset") or entry.get("workspace") or "")).name
+        prefix = f"[{ds_label}] " if result.get("mode") == "batch" and ds_label else ""
+        print(f"  {prefix}replayable=false (blocking spec-check errors):")
+        blocking = entry.get("blocking_findings") or []
+        if blocking:
+            for item in blocking:
+                if not isinstance(item, dict):
+                    continue
+                cid = item.get("check_id") or "unknown"
+                msg = item.get("message") or ""
+                rem = item.get("remediation") or ""
+                print(f"    - {cid}: {msg}")
+                if rem:
+                    print(f"      Remediation: {rem}")
+        else:
+            print("    - See reports/spec-check.md for blocking dataset errors.")
     return 0 if result["status"] == "PASS" else 1
 
 

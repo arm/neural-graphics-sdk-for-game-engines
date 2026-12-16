@@ -62,6 +62,7 @@ typedef enum FfxErrorCodes
     FFX_ERROR_BACKEND_API_ERROR    = 0x8000000d,  ///< The operation failed because the backend API returned an error code.
     FFX_ERROR_INSUFFICIENT_MEMORY  = 0x8000000e,  ///< The operation failed because there was not enough memory.
     FFX_ERROR_INVALID_VERSION      = 0x8000000f,  ///< The operation failed because the wrong backend was linked.
+    FFX_ERROR_RESOURCE_BUSY        = 0x80000010,  ///< The resource is still in use; the caller may retry or use its fallback path.
 
 } FfxErrorCodes;
 
@@ -104,6 +105,8 @@ static inline const char* ffxGetErrorCodeName(int32_t errorCode)
         return "FFX_ERROR_INSUFFICIENT_MEMORY";
     case (uint32_t)FFX_ERROR_INVALID_VERSION:
         return "FFX_ERROR_INVALID_VERSION";
+    case (uint32_t)FFX_ERROR_RESOURCE_BUSY:
+        return "FFX_ERROR_RESOURCE_BUSY";
     default:
         return "Invalid Error Code!";
     }

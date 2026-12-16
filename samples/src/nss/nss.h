@@ -183,6 +183,7 @@ class NSSSample : public vkb::VulkanSampleC
 	bool                       has_nss_flags_override{false};
 	uint32_t                   nss_context_flags{0};
 	bool                       nss_manage_history{false};
+	bool                       nss_compact_inputs{false};
 	float                      nss_scale_factor{2.0f};
 	VkFormat                   nss_input_color_format{VK_FORMAT_B10G11R11_UFLOAT_PACK32};
 	VkFormat                   nss_color_format{VK_FORMAT_B10G11R11_UFLOAT_PACK32};

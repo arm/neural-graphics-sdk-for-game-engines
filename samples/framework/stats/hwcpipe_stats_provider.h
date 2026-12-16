@@ -55,7 +55,14 @@ class HWCPipeStatsProvider : public StatsProvider
 
   public:
 	/**
-	 * @brief Constructs a HWCPipeStateProvider
+	 * @brief Checks if any requested stat is handled by HWCPipe
+	 * @param requested_stats Set of requested stats
+	 * @return True if at least one requested stat is supported by HWCPipe
+	 */
+	static bool has_supported_stats(const std::set<StatIndex> &requested_stats);
+
+	/**
+	 * @brief Constructs a HWCPipeStatsProvider
 	 * @param requested_stats Set of stats to be collected. Supported stats will be removed from the set.
 	 */
 	HWCPipeStatsProvider(std::set<StatIndex> &requested_stats);
@@ -91,6 +98,8 @@ class HWCPipeStatsProvider : public StatsProvider
 	Counters continuous_sample(float delta_time) override;
 
   private:
+	static const StatDataMap &supported_stats();
+
 	std::unique_ptr<hwcpipe::sampler<>> sampler;
 
 	size_t stat_data_count{0};

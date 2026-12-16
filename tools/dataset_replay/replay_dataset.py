@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -51,6 +50,7 @@ from dataset_replay import (  # noqa: E402
     ReplayRequest,
     build_variants,
     detect_dataset_sample,
+    read_dataset_config,
     run_replay,
 )
 from dataset_replay.runner import _select_scale, load_validation_report  # noqa: E402
@@ -58,10 +58,10 @@ from dataset_replay.runner import _select_scale, load_validation_report  # noqa:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run single or batch parameter-variant NSS/NFRU dataset replay without modifying the source dataset.",
-    )
-    parser._negative_number_matcher = re.compile(
-        r"^-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?(?:,-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)*$"
+        description=(
+            "Run single or batch parameter-variant NSS/NFRU dataset replay without modifying the source dataset. "
+            "Configure single-variant overrides in <dataset>/config.json or multi-variant sweeps via --batch-config / --variant-plan."
+        ),
     )
     parser.add_argument("dataset_path", type=Path, help="Read-only source dataset root directory.")
     parser.add_argument(
@@ -83,46 +83,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--frames",
         type=int,
         help="Optional source-step limit; default: all frames (NFRU consumes even source frames).",
-    )
-    parser.add_argument(
-        "--jitter-scale",
-        nargs="*",
-        help="Jitter pairs; no values explicitly sweeps four +/-1 directions.",
-    )
-    parser.add_argument(
-        "--mv-scale",
-        nargs="*",
-        help="MV pairs; no values sweeps all four +/-1 directions. Other amplitudes must be explicit.",
-    )
-    parser.add_argument(
-        "--reverse-z",
-        nargs="*",
-        help="Optional ReverseZ depth-convention state override(s); no values sweeps false/true.",
-    )
-    parser.add_argument(
-        "--flip-depth",
-        nargs="*",
-        help="FlipDepth pixel-transform values (uploads 1.0 - depth when true); no values sweeps false/true.",
-    )
-    parser.add_argument(
-        "--mv-jitter-cancellation",
-        nargs="*",
-        help="MotionVectorsJitterCancellation overrides; no values compares false/true.",
-    )
-    parser.add_argument(
-        "--transpose-view-projection",
-        nargs="*",
-        help="TransposeViewProjectionOnLoad overrides for NFRU; no values compares false/true.",
-    )
-    parser.add_argument(
-        "--exposure",
-        nargs="+",
-        help="One or more positive Exposure float overrides.",
-    )
-    parser.add_argument(
-        "--tonemap",
-        nargs="+",
-        help="Optional NFRU Tonemap boolean overrides (true or false).",
     )
     parser.add_argument(
         "--batch-config",
@@ -249,6 +209,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stopping before replay.",
             file=sys.stderr,
         )
+        for item in (pre_dict or {}).get("blocking_findings") or []:
+            if isinstance(item, dict) and item.get("check_id"):
+                print(
+                    f"  - [{item['check_id']}] {item.get('message', '')}"
+                    + (f" | Remediation: {item['remediation']}" if item.get("remediation") else ""),
+                    file=sys.stderr,
+                )
         return 1
     if pre_dict is not None and pre_dict.get("status") == "FAIL":
         print(
@@ -266,17 +233,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             and not is_unreplayable
         ):
             raise ReplayError(f"Validation report has no replay recommendation for sequence {args.sequence}")
+        dataset_config, _ = read_dataset_config(dataset_root, sample=sample)
         variants = build_variants(
-            jitter_scales=args.jitter_scale,
-            mv_scales=args.mv_scale,
-            reverse_z_values=args.reverse_z,
-            flip_depth_values=args.flip_depth,
-            exposures=args.exposure,
-            tonemap_values=args.tonemap,
-            mv_jitter_cancellation_values=args.mv_jitter_cancellation,
-            transpose_view_projection_values=args.transpose_view_projection,
             batch_config_path=args.batch_config,
             validation_recommendation=recommendation,
+            dataset_config=dataset_config,
         )
     except (ReplayError, KeyError) as error:
         print(f"ERROR: Invalid replay recommendation or variants: {error}", file=sys.stderr)
@@ -298,6 +259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         timeout_seconds=args.timeout,
         dry_run=args.dry_run,
         validation_report_path=validation_report_path.expanduser().resolve() if validation_report_path else None,
+        dataset_config_merged=True,
     )
 
     try:

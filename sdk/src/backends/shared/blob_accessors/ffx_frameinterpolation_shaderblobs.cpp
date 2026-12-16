@@ -37,6 +37,7 @@
 // Normal permutations
 #include <ffx_frameinterpolation_00_init_warp_pass_permutations.h>
 #include <ffx_frameinterpolation_01_downsample_of_colour_pass_fs_permutations.h>
+#include <ffx_frameinterpolation_14_prepare_hdr_of_colour_pass_fs_permutations.h>
 #include <ffx_frameinterpolation_02_downsample_all_input_pass_fs_permutations.h>
 #include <ffx_frameinterpolation_03_downsample_colour_pass_fs_permutations.h>
 #include <ffx_frameinterpolation_10_warp_flow_pass_fs_permutations.h>
@@ -521,6 +522,16 @@ FfxErrorCode frameInterpolationGetPermutationBlobByIndex(
     case FFX_FRAMEINTERPOLATION_PASS_DOWNSAMPLE_OF_COLOUR:
     {
         FfxShaderBlob blob = armFrameInterpolationGetDownsampleOfColourPassPermutationBlobByIndex(permutationOptions, is16bit);
+        memcpy(outBlob, &blob, sizeof(FfxShaderBlob));
+        return FFX_OK;
+    }
+
+    case FFX_FRAMEINTERPOLATION_PASS_PREPARE_HDR_OF_COLOUR:
+    {
+        ffx_frameinterpolation_14_prepare_hdr_of_colour_pass_fs_PermutationKey key;
+        POPULATE_PERMUTATION_KEY(permutationOptions, key);
+        const uint32_t tableIndex = g_ffx_frameinterpolation_14_prepare_hdr_of_colour_pass_fs_IndirectionTable[key.index];
+        FfxShaderBlob  blob       = POPULATE_SHADER_BLOB_FFX(g_ffx_frameinterpolation_14_prepare_hdr_of_colour_pass_fs_PermutationInfo, tableIndex);
         memcpy(outBlob, &blob, sizeof(FfxShaderBlob));
         return FFX_OK;
     }

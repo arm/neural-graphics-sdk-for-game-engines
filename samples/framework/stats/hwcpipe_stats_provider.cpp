@@ -40,11 +40,11 @@ const char *get_product_family_name(hwcpipe::device::gpu_family f)
 
 namespace vkb
 {
-HWCPipeStatsProvider::HWCPipeStatsProvider(std::set<StatIndex> &requested_stats)
+const HWCPipeStatsProvider::StatDataMap &HWCPipeStatsProvider::supported_stats()
 {
 	// Mapping of stats to their hwcpipe availability
 	// clang-format off
-	StatDataMap hwcpipe_stats = {
+	static const StatDataMap hwcpipe_stats = {
 	    {StatIndex::gpu_cycles,            {hwcpipe_counter::MaliGPUActiveCy}},
 	    {StatIndex::gpu_vertex_cycles,     {hwcpipe_counter::MaliNonFragQueueActiveCy, {MaliNonFragActiveCy, MaliBinningQueueActiveCy} }},
 	    {StatIndex::gpu_load_store_cycles, {hwcpipe_counter::MaliLSIssueCy}},
@@ -61,6 +61,32 @@ HWCPipeStatsProvider::HWCPipeStatsProvider(std::set<StatIndex> &requested_stats)
 	    {StatIndex::gpu_tex_cycles,        {hwcpipe_counter::MaliTexIssueCy}}};
 	// clang-format on
 
+	return hwcpipe_stats;
+}
+
+bool HWCPipeStatsProvider::has_supported_stats(const std::set<StatIndex> &requested_stats)
+{
+	const auto &hwcpipe_stats = supported_stats();
+	for (const auto &stat : requested_stats)
+	{
+		if (hwcpipe_stats.find(stat) != hwcpipe_stats.end())
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+HWCPipeStatsProvider::HWCPipeStatsProvider(std::set<StatIndex> &requested_stats)
+{
+	if (!has_supported_stats(requested_stats))
+	{
+		return;
+	}
+
+	StatDataMap hwcpipe_stats = supported_stats();
+
 	// Detect all GPUs & print some info
 	for (const auto &gpu : hwcpipe::find_gpus())
 	{
@@ -76,7 +102,8 @@ HWCPipeStatsProvider::HWCPipeStatsProvider(std::set<StatIndex> &requested_stats)
 	auto gpu = hwcpipe::gpu(0);
 	if (!gpu)
 	{
-		LOGE("HWCPipe: Mali GPU device 0 is missing");
+		LOGW("HWCPipe: Mali GPU device 0 is unavailable; skipping Mali hardware counter stats");
+		return;
 	}
 
 	auto config     = hwcpipe::sampler_config(gpu);
@@ -140,11 +167,10 @@ HWCPipeStatsProvider::HWCPipeStatsProvider(std::set<StatIndex> &requested_stats)
 
 	stat_data_count = stat_data.size();
 
-	sampler = std::make_unique<hwcpipe::sampler<>>(config);
-
 	if (stat_data_count > 0)
 	{
-		ec = sampler->start_sampling();
+		sampler = std::make_unique<hwcpipe::sampler<>>(config);
+		ec      = sampler->start_sampling();
 		if (ec)
 		{
 			LOGE("HWCPipe: {}", ec.message());
@@ -156,7 +182,7 @@ HWCPipeStatsProvider::~HWCPipeStatsProvider()
 {
 	std::error_code ec;
 
-	if (stat_data_count > 0)
+	if (stat_data_count > 0 && sampler)
 	{
 		ec = sampler->stop_sampling();
 		if (ec)
@@ -204,7 +230,7 @@ StatsProvider::Counters HWCPipeStatsProvider::sample(float delta_time)
 {
 	Counters res;
 
-	if (stat_data_count < 1)
+	if (stat_data_count < 1 || !sampler)
 	{
 		return res;
 	}

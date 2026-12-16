@@ -7,9 +7,119 @@
 
 # Migration from release 1.1.1
 
+## NFRU changes since 1.1.1
+
+- **Legacy swapchain frame dump removed:** Removed `FFX_API_FG_DISPATCH_FLAG_DUMP_GENERATED_FRAME` (`FFX_API_FG_DISPATCH_FLAG_ENABLE_DEBUG_CHECKING` keeps its `1 << 3` value), `ffxApiConfigureDescFrameGeneration::dumpGeneratedFramePath`, and `FfxFrameGenerationConfig::{dumpGeneratedFrame, dumpGeneratedFramePath}`. Recompile applications and custom backends for the updated descriptor layouts, and use [Dataset Capture](Capture/Capture.md) to record frames.
+
+- **NFRU HDR (LINEAR/PQ, fragment output):** Added the
+  `ffxApiCreateContextDescFrameGenerationHdr` and
+  `ffxApiDispatchDescFrameGenerationPrepareHdr` chain extensions, their C++
+  initialization helpers, and host HDR entry points without changing
+  previously released public struct layouts or flag values. The API create
+  descriptor selects `FFX_API_FG_COLOR_ENCODING_LINEAR` or full-range
+  `FFX_API_FG_COLOR_ENCODING_PQ_ST2084`. PQ requires finite positive
+  `referenceWhiteNits` with `10000 / referenceWhiteNits <= 65504`; LINEAR
+  ignores this field. Host callers use `ffxFrameInterpolationContextCreateWithHdr`
+  with `FfxFrameInterpolationHdrDescription` for both LINEAR and PQ.
+  These HDR descriptors and entry points are new since release 1.1.1.
+  `ffxFrameInterpolationPrepareWithHdr` and the API prepare extension copy and
+  validate the scalar exposure for its `frameID`, rejecting
+  non-finite values, non-finite or subnormal FP32 reciprocals, duplicate
+  extensions and extensions conflicting with a disabled HDR flag. Missing or
+  non-positive HDR exposure uses the NSS scalar default `exp(2)` with one
+  warning per context. With the HDR flag, `R16G16B16A16_FLOAT`,
+  `B10G10R10A2_UNORM` and `R10G10B10A2_UNORM`
+  input/output are accepted; format and transfer encoding are independent.
+  The development-branch `R11G11B10_FLOAT` HDR extension has been withdrawn;
+  use `R16G16B16A16_FLOAT` for floating-point HDR. Existing non-HDR R11
+  optical-flow and history paths, format enums and mappings are unchanged.
+  Packed LINEAR UNORM remains limited to `[0, 1]`. Optical flow uses a
+  separately prepared RGBA8 color pair mapped with the current frame's
+  exposure. External PQ is decoded before filtering; reconstruction maps and
+  blends in FP32, then inversely maps, removes exposure and encodes the output.
+  Managed history remains unexposed linear color; external history must retain
+  the context's original format and encoding. HDR and PQ use specialization
+  IDs 1 and 2, without a new precompiled encoding permutation dimension.
+  HDR still requires fragment postprocess/debug output; `POSTPROCESS_COMPUTE`
+  and `DEBUG_VIEW_COMPUTE` remain unsupported and return errors.
+  The sample's explicit `NFRU_HDR=1` dataset mode accepts
+  `NFRU_HDR_FORMAT=RGBA16F|B10G10R10A2|R10G10B10A2`,
+  `NFRU_HDR_ENCODING=LINEAR|PQ`, and `NFRU_REFERENCE_WHITE_NITS` for PQ.
+  It bypasses loader tonemapping and writes unexposed linear HDR EXRs,
+  including decoded PQ and non-startup reset-copy outputs.
+  Separate SDR display tonemapping is enabled by default; disable it with
+  `NFRU_HDR_DISPLAY_TONEMAP=0` without changing saved EXRs. Applications remain
+  responsible for color primaries, engine pre-exposure and HDR swapchain metadata.
+
+- **FP32 Frame Interpolation option (`FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT`):** Added `FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT` without changing existing flag values or ABI. Set this flag at context creation to disable 16-bit Frame Interpolation shader permutations and select FP32 instead. When unset, NFRU continues to use FP16 by default on devices where `fp16Supported` is true and fall back to FP32 otherwise.
+
 ## Common changes since 1.1.1
 
-- **Distinct packed 10-bit surface formats:** `FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM` and `FFX_SURFACE_FORMAT_B10G10R10A2_UNORM` are appended without changing existing enum values or ABI. They map to `VK_FORMAT_A2R10G10B10_UNORM_PACK32`, which previously returned `UNKNOWN`; the existing `R10G10B10A2_UNORM` continues to map to `VK_FORMAT_A2B10G10R10_UNORM_PACK32`. Vulkan image-view/UAV mappings, dataset capture, and packed 10-bit swapchain EXR dumps preserve the distinct R/B bit positions. Both formats occupy four bytes per pixel and are non-sRGB UNORM formats. This addition does not enable packed 10-bit NFRU/Optical Flow inputs or perform HDR tone mapping; applications remain responsible for the color domain, transfer encoding, and color space.
+- **Public `tinyexr` headers and `ffx_tinyexr` archive removed:** `tinyexr` headers are no longer exposed under `sdk/include/tinyexr/` (relocated to `sdk/third_party/tinyexr/include/tinyexr/` for internal capture and sample builds), and static SDK builds no longer produce a separate `ffx_tinyexr` archive. Remove `ffx_tinyexr` from custom static link lists and vendor `tinyexr` directly if your application includes `<tinyexr/tinyexr.h>`. Building with `-DFFX_CAPTURE_ENABLED=OFF` now omits `tinyexr` entirely from the SDK; static SDK builds with `FFX_CAPTURE_ENABLED=ON` still embed unprefixed `tinyexr`/`miniz` symbols in `arm_capture_<platform>`, so static consumers vendoring their own `tinyexr` or `miniz` should build with `-DFFX_CAPTURE_ENABLED=OFF`.
+
+- **Depth/stencil read state alignment and Vulkan barrier aspect mask (`FFX_RESOURCE_STATE_DEPTH_STENCIL_READ` / `FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT`):**
+  The host enum `FfxResourceStates` now defines `FFX_RESOURCE_STATE_DEPTH_STENCIL_READ` at `(1 << 12)` so it matches public `FFX_API_RESOURCE_STATE_DEPTH_STENCIL_READ = (1 << 12)` 1:1 without remapping, and moves host-only `FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT` from `(1 << 12)` to `(1 << 15)`.
+  In the Vulkan backend, `FFX_RESOURCE_STATE_DEPTH_STENCIL_READ` maps to `VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL` (with read-only depth/stencil and shader-read access/stage masks and matching static SRV descriptor layout), while `FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT` continues to map to writable `VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL`.
+  Public `ffx-api` ABI values are unchanged; host-API callers or custom backends that use `FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT` or persist numeric `FfxResourceStates` values must rebuild against the updated headers and update any hardcoded `1 << 12` attachment constants.
+  Vulkan image barriers now also select `VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT` for combined depth/stencil resources and `VK_IMAGE_ASPECT_STENCIL_BIT` for stencil-only resources, while SRV/UAV image views and single-aspect copies retain a single aspect.
+
+- **Safe host/ffx-api resource conversion:** Mixed integrations that receive
+  `FfxResource` from the host swapchain callbacks and forward resources to
+  `ffxDispatch` should explicitly include `<ffx_api/ffx_api_resource_convert.h>`
+  and use `ffxApiFromResource(hostResource)` / `ffxApiToResource(apiResource)`.
+  The header supports C11 and C++ with the public `ffx-api/include` and
+  `sdk/include` directories; no private headers or additional library symbols
+  are required. Pure ffx-api consumers retain their existing include dependencies,
+  and callbacks configured through `ffxApiConfigureDescFrameGeneration` already
+  receive `FfxApiResource`.
+  Both conversion helpers are stateless and thread-safe; calls may overlap.
+
+  `FfxResource` and `FfxApiResource` are not layout compatible: never use
+  `reinterpret_cast`, `bit_cast`, or a whole-structure `memcpy` between them.
+  On Windows x64, their descriptions are 40/32 bytes and their `state` offsets
+  are 48/40 bytes. Host-only `batchSize`, `shapeSize`, and `name` remain absent
+  from the API representation; conversion to host zero-initializes them.
+  A full host tensor description therefore cannot round-trip. Handles and numeric
+  states are preserved without transferring ownership or validating backend
+  usability, including when the handle is null.
+
+  These are value-projection helpers for well-formed SDK descriptions, not
+  descriptor validators. Type and format must use their declared enum values,
+  and state must be zero or a valid host-state encoding; validate untrusted
+  descriptors before conversion. Numeric state preservation aligns API and host
+  `DEPTH_STENCIL_READ` at bit 12, while host-only `DEPTH_ATTACHEMENT` uses
+  bit 15.
+
+  The helpers and internal providers now map `ALIASABLE` and `UNDEFINED`
+  semantically: API `UNDEFINED` is bit 1, but host `UNDEFINED` is bit 3, not
+  host `IMAGE_ALIASED` (bit 1). The six shared resource-usage bits are explicitly
+  mapped. Unlike the previous internal raw casts, conversion drops host-only
+  `IMAGE_ALIASED` / `BUFFER_ALIASED` flags, host-only `DCC_RENDERTARGET` usage,
+  API-only `DATA_GRAPH` usage, and other non-representable flags/usages.
+  Existing struct layouts, enum values and callback signatures are unchanged;
+  host resource definitions are now shared through the C-compatible
+  `<FidelityFX/host/ffx_resource_types.h>`, still included by `ffx_types.h`.
+
+  For example, when constructing an API dispatch from a host frame-generation callback:
+
+  ```cpp
+  #include <ffx_api/ffx_framegeneration.h>
+  #include <ffx_api/ffx_api_resource_convert.h>
+
+  // hostDesc is the FfxFrameGenerationDispatchDescription supplied by the host callback.
+  ffxApiDispatchDescFrameGeneration dispatch = {};
+  dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION;
+  dispatch.commandList = hostDesc->commandList;
+  dispatch.presentColor = ffxApiFromResource(hostDesc->presentColor);
+  dispatch.numGeneratedFrames = hostDesc->numInterpolatedFrames;
+  for (uint32_t i = 0; i < dispatch.numGeneratedFrames; ++i)
+      dispatch.outputs[i] = ffxApiFromResource(hostDesc->outputs[i]);
+  dispatch.reset = hostDesc->reset;
+  dispatch.frameID = hostDesc->frameID;
+  // Dispatch this descriptor through the existing frame-generation context.
+  ```
+
+- **Distinct packed 10-bit surface formats:** `FFX_API_SURFACE_FORMAT_B10G10R10A2_UNORM` and `FFX_SURFACE_FORMAT_B10G10R10A2_UNORM` are appended without changing existing enum values or ABI. They map to `VK_FORMAT_A2R10G10B10_UNORM_PACK32`, which previously returned `UNKNOWN`; the existing `R10G10B10A2_UNORM` continues to map to `VK_FORMAT_A2B10G10R10_UNORM_PACK32`. Vulkan image-view/UAV mappings and dataset capture preserve the distinct R/B bit positions. Both formats occupy four bytes per pixel and are non-sRGB UNORM formats. NFRU accepts both through the opt-in HDR path above; standalone Optical Flow format support is unchanged. Selecting a packed format does not implicitly enable PQ; applications remain responsible for the color domain, transfer encoding, and color space.
 
 - **Optional compute shader stages:** SDK libraries previously included both
   variants of selectable stages. Now the default build and prebuilt libraries
@@ -46,7 +156,7 @@
 
 - **Optional SDK logging sink:** `FFX_ENABLE_SPDLOG` defaults to `ON`, preserving stderr and Android Logcat output. With `-DFFX_ENABLE_SPDLOG=OFF`, the SDK neither builds nor links its bundled spdlog and fmt. Hosts must install a message callback to receive diagnostics on that channel; messages without a callback are not redirected. `FFX_SDK_LOG_LEVEL` and the Android `debug.arm.logging.level` property affect only the built-in sink and have no effect when it is disabled. When replacing prebuilt archives for standalone samples, keep the `ffx_logging` archive and its `.spdlog` marker together, then reconfigure the sample build.
 
-- **Precompiled Vulkan shader specialization:** NSS jitter, LDR and exposure
+- **Vulkan shader specialization:** NSS jitter, LDR and exposure
   texture selection, and frame-interpolation motion-vector jitter cancellation,
   are no longer separate entries in the shared shader-blob permutation tables.
   Their SPIR-V specialization constants default to zero. Custom Vulkan backends
@@ -58,6 +168,10 @@
   `NSS_SHADER_PERMUTATION_EXPOSURE_TEXTURE` (bit 6), respectively. For
   `ARM_EFFECT_FRAMEINTERPOLATION`, SpecId 0 corresponds to
   `FRAMEINTERPOLATION_SHADER_PERMUTATION_JITTER_MOTION_VECTORS` (bit 1).
+  FI SpecId 1 corresponds to `FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_ENABLED`
+  (bit 16), enabling the HDR shader path. FI SpecId 2 corresponds to
+  `FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_PQ_ENABLED` (bit 17), selecting
+  PQ transfer encoding when HDR is enabled.
   These IDs are independent per effect. The source release provides the
   authoritative `(SpecId, permutation flag)` arrays in
   `sdk/src/components/nss/ffx_nss_shader_specialization_bindings.h` and
@@ -66,16 +180,17 @@
   Apply the values to compute and fragment pipelines; the built-in Vulkan
   backend already does so. NSS pre/post-process shaders retain their exposure
   descriptor in scalar mode, where the component binds the already-registered
-  input color image to the unused descriptor. Custom shader builds may instead
-  define the original shader macros explicitly to retain compile-time variants.
+  input color image to the unused descriptor.
 
 - **Dataset replay workflow:** Validation-driven replay locks confirmed motion,
   depth/matrix and jitter settings instead of adding an unconditional jitter
   sweep. Update scripts to read `results/replay-manifest.json` and the
   `reports/spec-check.json`, `reports/variant-plan.json`, and
   `reports/post-validation.json` reports within a shared dataset workspace;
-  videos remain in `videos/`. An explicit `--jitter-scale` without values still
-  requests all four signs. Both samples accept an explicit `ReverseZ` config
+  videos remain in `videos/`. Single-variant overrides are configured via
+  `<dataset>/config.json` (merged automatically for parameters not planned by
+  `variant-plan.json` such as `Exposure`, or when running without a variant
+  plan) and multi-variant sweeps via `--batch-config` or `--variant-plan`. Both samples accept an explicit `ReverseZ` config
   override for the effective SDK depth-inverted state, independently of
   `FlipDepth`, which applies `1.0 - depth` to uploaded pixels. Without that
   override, the legacy `sequence.ReverseZ XOR FlipDepth` behavior is preserved.
@@ -89,6 +204,8 @@
   `--offscreen` instead of a desktop window. Linux replay no longer requires
   X11/`DISPLAY` or `VK_EXT_headless_surface`; the default D2D sample build is
   sufficient. Rebuild older sample binaries to pick up `--offscreen` support.
+
+- **Vulkan Layer frame pacing:** `VK_LAYER_ARM_NG` now adds opt-in Android NFRU frame pacing (disabled by default) and requires the shared SDK library (`FFX_BUILD_AS_DLL=ON`); see the [NFRU Vulkan Layer integration guide](NFRU/NFRU_Vulkan_Layer_Integration.md) for setup and configuration. On the Vulkan frame-interpolation `FfxSwapchain`, non-interpolated presents (such as when `frameGenerationEnabled` is `false`) now present the application backbuffer directly via passthrough without invoking `presentCallback`, separate UI composition, or debug pacing lines.
 
 # Migration from release 1.1.0
 

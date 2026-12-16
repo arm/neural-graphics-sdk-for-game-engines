@@ -29,6 +29,7 @@
 #include <FidelityFX/host/ffx_types.h>
 #include "ffx_logging.h"
 #include <ffx_api/ffx_api.hpp>
+#include <ffx_api/ffx_api_resource_convert.h>
 #include <ffx_api/ffx_api_types.h>
 #ifdef FFX_ENABLE_CPU_HEAP_TRACKING
 #include <ffx_heap_tracker.hpp>
@@ -217,41 +218,184 @@ static inline T ConvertEnum(uint32_t enumVal)
     return static_cast<T>(enumVal);
 }
 
-template <typename T>
-static inline uint32_t ReverseConvertEnum(T enumVal)
-{
-    return static_cast<T>(enumVal);
-}
-
 static inline FfxResource Convert(const FfxApiResource& inRes)
 {
-    FfxResource outRes{};
-    memset(outRes.name, 0, sizeof(outRes.name));
-    outRes.resource             = inRes.resource;
-    outRes.state                = ConvertEnum<FfxResourceStates>(inRes.state);
-    outRes.description.type     = ConvertEnum<FfxResourceType>(inRes.description.type);
-    outRes.description.format   = ConvertEnum<FfxSurfaceFormat>(inRes.description.format);
-    outRes.description.width    = inRes.description.width;
-    outRes.description.height   = inRes.description.height;
-    outRes.description.depth    = inRes.description.depth;
-    outRes.description.mipCount = inRes.description.mipCount;
-    outRes.description.flags    = ConvertEnum<FfxResourceFlags>(inRes.description.flags);
-    outRes.description.usage    = ConvertEnum<FfxResourceUsage>(inRes.description.usage);
-    return outRes;
+    return ffxApiToResource(inRes);
 }
 
 static inline FfxApiResource Convert(const FfxResource& inRes)
 {
-    FfxApiResource outRes{};
-    outRes.resource             = inRes.resource;
-    outRes.state                = ReverseConvertEnum<FfxResourceStates>(inRes.state);
-    outRes.description.type     = ReverseConvertEnum<FfxResourceType>(inRes.description.type);
-    outRes.description.format   = ReverseConvertEnum<FfxSurfaceFormat>(inRes.description.format);
-    outRes.description.width    = inRes.description.width;
-    outRes.description.height   = inRes.description.height;
-    outRes.description.depth    = inRes.description.depth;
-    outRes.description.mipCount = inRes.description.mipCount;
-    outRes.description.flags    = ReverseConvertEnum<FfxResourceFlags>(inRes.description.flags);
-    outRes.description.usage    = ReverseConvertEnum<FfxResourceUsage>(inRes.description.usage);
-    return outRes;
+    return ffxApiFromResource(inRes);
+}
+
+struct NeuralPrerequisiteEvalInput
+{
+    const char*                          effectName           = nullptr;
+    const char*                          logComponent         = nullptr;
+    const FfxPhysicalDeviceCapabilities* caps                 = nullptr;
+    bool                                 fragmentViable       = false;
+    bool                                 computeViable        = false;
+    bool                                 requiresOpticalFlow  = false;
+    bool                                 validOpticalFlowGrid = false;
+};
+
+/// Evaluates physical-device capabilities into a 3-state prerequisite result and logs detailed diagnostics.
+inline FfxApiPrerequisiteResult EvaluateNeuralPrerequisites(const NeuralPrerequisiteEvalInput& input) noexcept
+{
+    const FfxPhysicalDeviceCapabilities& caps = *input.caps;
+    char                                 msg[512]{};
+
+    if (!caps.apiVersionSupported)
+    {
+        constexpr uint32_t reasons = static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_API_VERSION);
+        snprintf(msg,
+                 sizeof(msg),
+                 "%s prerequisites unsupported (vendorId=0x%04x, reasons=0x%02x): physical device requires Vulkan 1.3+, instance requires Vulkan 1.1+, and "
+                 "standard API variant",
+                 input.effectName,
+                 caps.vendorId,
+                 reasons);
+        ffxLogMessage(input.logComponent, FFX_MESSAGE_TYPE_WARNING, msg);
+        return {static_cast<uint32_t>(FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED), reasons};
+    }
+
+    char   details[384]{};
+    size_t detailsLen   = 0u;
+    auto   appendDetail = [&details, &detailsLen](const char* item) noexcept {
+        if (detailsLen >= sizeof(details) - 1u)
+        {
+            return;
+        }
+        const int written = snprintf(details + detailsLen, sizeof(details) - detailsLen, "%s%s", (detailsLen > 0u) ? "; " : "", item);
+        if (written > 0)
+        {
+            const size_t added = static_cast<size_t>(written);
+            detailsLen         = (detailsLen + added < sizeof(details)) ? (detailsLen + added) : (sizeof(details) - 1u);
+        }
+    };
+
+    constexpr uint32_t kQualcommVendorId = 0x5143u;
+    uint32_t           reasons           = 0u;
+    if (caps.vendorId == kQualcommVendorId)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_DEVICE_UNSUPPORTED);
+        appendDetail("unsupported GPU vendor (0x5143)");
+    }
+    if (!caps.tensorSupported)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_TENSOR);
+        appendDetail("missing VK_ARM_tensors or tensors feature");
+    }
+    if (!caps.dataGraphSupported)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_DATA_GRAPH);
+        appendDetail("missing VK_ARM_data_graph or dataGraph/dataGraphShaderModule features");
+    }
+    if (input.requiresOpticalFlow)
+    {
+        if (!caps.dataGraphOFSupported)
+        {
+            reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_OPTICAL_FLOW);
+            appendDetail("missing VK_ARM_data_graph_optical_flow or dataGraphOpticalFlow feature");
+        }
+        else if (caps.dataGraphSupported && caps.dataGraphQueueSupported && !input.validOpticalFlowGrid)
+        {
+            reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_OPTICAL_FLOW);
+            appendDetail("no compatible optical-flow output grid or valid resolution limits");
+        }
+    }
+
+    const bool viableShaderPath = input.fragmentViable || input.computeViable;
+    if (!caps.extendedSynchronizationSupported || !caps.shaderInt16Supported || !caps.shaderInt8Supported || !caps.vulkanMemoryModelSupported ||
+        !viableShaderPath)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_SHADER_FEATURES);
+        if (!caps.extendedSynchronizationSupported)
+        {
+            appendDetail("missing synchronization2");
+        }
+        if (!caps.shaderInt16Supported)
+        {
+            appendDetail("missing shaderInt16");
+        }
+        if (!caps.shaderInt8Supported)
+        {
+            appendDetail("missing shaderInt8");
+        }
+        if (!caps.vulkanMemoryModelSupported)
+        {
+            appendDetail("missing vulkanMemoryModel/vulkanMemoryModelDeviceScope");
+        }
+        if (!viableShaderPath)
+        {
+            appendDetail("no viable shader path (missing fragmentStoresAndAtomics or tensor/8-bit storage access)");
+        }
+    }
+
+    if (caps.dataGraphSupported && !caps.dataGraphQueueSupported)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_QUEUE_FAMILY);
+        appendDetail("no single queue family supports graphics, compute, data-graph, and neural operations");
+    }
+    else if (input.requiresOpticalFlow && caps.dataGraphSupported && caps.dataGraphOFSupported && input.validOpticalFlowGrid && !caps.opticalFlowQueueSupported)
+    {
+        reasons |= static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_QUEUE_FAMILY);
+        appendDetail("neural queue family does not support compatible optical-flow operations");
+    }
+
+    auto logAuxDataGraphDeps = [&]() noexcept {
+        if (caps.dataGraphSupported && (!caps.shaderReplicatedCompositesSupported || !caps.deferredHostOperationsSupported))
+        {
+            char infoMsg[256]{};
+            snprintf(infoMsg,
+                     sizeof(infoMsg),
+                     "%s prerequisite diagnostic (replicatedComposites=%u, deferredHostOps=%u)",
+                     input.effectName,
+                     caps.shaderReplicatedCompositesSupported ? 1u : 0u,
+                     caps.deferredHostOperationsSupported ? 1u : 0u);
+            ffxLogMessage(input.logComponent, FFX_MESSAGE_TYPE_INFO, infoMsg);
+        }
+    };
+
+    if (reasons != 0u)
+    {
+        snprintf(msg, sizeof(msg), "%s prerequisites unsupported (vendorId=0x%04x, reasons=0x%02x): %s", input.effectName, caps.vendorId, reasons, details);
+        ffxLogMessage(input.logComponent, FFX_MESSAGE_TYPE_WARNING, msg);
+        logAuxDataGraphDeps();
+        return {static_cast<uint32_t>(FFX_API_PREREQUISITE_SUPPORT_UNSUPPORTED), reasons};
+    }
+
+    if (!caps.fp16Supported)
+    {
+        appendDetail("FP16 unavailable (falls back to FP32)");
+    }
+    if (!input.fragmentViable && input.computeViable)
+    {
+        appendDetail("default fragment path unavailable (requires explicit compute stage flags)");
+    }
+    if (detailsLen > 0u)
+    {
+        constexpr uint32_t partialReasons = static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_SHADER_FEATURES);
+        snprintf(msg,
+                 sizeof(msg),
+                 "%s prerequisites partially supported (vendorId=0x%04x, reasons=0x%02x): %s",
+                 input.effectName,
+                 caps.vendorId,
+                 partialReasons,
+                 details);
+        ffxLogMessage(input.logComponent, FFX_MESSAGE_TYPE_WARNING, msg);
+        logAuxDataGraphDeps();
+        return {static_cast<uint32_t>(FFX_API_PREREQUISITE_SUPPORT_PARTIAL), partialReasons};
+    }
+
+    snprintf(msg,
+             sizeof(msg),
+             "%s prerequisites supported (vendorId=0x%04x, nativeFragmentTensor=%u, replicatedComposites=%u, deferredHostOps=%u)",
+             input.effectName,
+             caps.vendorId,
+             caps.fragmentSupportTensor ? 1u : 0u,
+             caps.shaderReplicatedCompositesSupported ? 1u : 0u,
+             caps.deferredHostOperationsSupported ? 1u : 0u);
+    ffxLogMessage(input.logComponent, FFX_MESSAGE_TYPE_INFO, msg);
+    return {static_cast<uint32_t>(FFX_API_PREREQUISITE_SUPPORT_SUPPORTED), static_cast<uint32_t>(FFX_API_PREREQUISITE_REASON_NONE)};
 }

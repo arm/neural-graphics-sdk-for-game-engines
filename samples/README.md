@@ -20,6 +20,7 @@ The sample code is derived from the [Khronos Vulkan Samples](https://github.com/
     - [Windows](#windows-1)
     - [Linux](#linux)
     - [Android](#android-1)
+  - [First-Launch Verification](#first-launch-verification)
   - [Command Line Options](#command-line-options)
     - [General options](#general-options)
     - [NSS-specific arguments (via `--app-arg`)](#nss-specific-arguments-via---app-arg)
@@ -93,6 +94,26 @@ assets. Omit this option when preparing to run the samples.
 
 After fetching the sample dependencies, build the SDK and the samples together using the `build.py` script at the repository root with `--build-samples`.
 
+Check readiness first without configuring, building, cleaning, or downloading:
+
+```bash
+python build.py --check-env -b vk_windows_x64 --build-samples
+python build.py --check-env -b vk_android_arm --build-samples
+```
+
+Use the backend you intend to build. Normal builds run the same preflight
+automatically. It checks CMake, Ninja where required, fetched sample dependency
+directories and their required sparse-checkout paths, and SDK Git LFS payloads;
+Android samples also check the NDK
+toolchain and Java/javac (JDK 21 or later) under `JAVA_HOME`. Error messages show
+the matching PowerShell or Bash setup/fetch commands. SDK-only builds do not
+check sample dependencies or Java.
+
+For a prepared Docker image, add `--docker --check-env` to check the container
+instead of host tools. This mounts the checkout read-only and does not build or
+pull an image. See [Environment preflight](../docs/user_guide.md#environment-preflight)
+for the check scope and remaining build/runtime prerequisites.
+
 The samples use fragment stages by default. For `NSS_USE_COMPUTE=1` or an
 `NSS_FLAGS` override containing compute flags, build with
 `-DNSS_ENABLE_COMPUTE_JOB_STAGES=ON`. For `NFRU_USE_FRAGMENT=0`, use
@@ -101,6 +122,11 @@ enabled, add `-DOPTICALFLOW_ENABLE_COMPUTE_JOB_STAGES=ON`. Pass the required
 options via `--cmake-args` as shown in the [SDK guide](../docs/user_guide.md#optional-shader-stages).
 Replay and integration-debug tools that accept `--use-compute` use the same
 sample binary and require the corresponding compute-enabled build.
+
+`--app-arg NSS_COMPACT_INPUTS=1` opts into fused fragment preparation/scatter for
+NSS Mid/Low quality; it is disabled by default. See the [NSS compact-input
+requirements](../docs/NSS/NSS.md) before enabling it. An explicit `NSS_FLAGS`
+override takes precedence over this switch.
 
 ### Windows
 
@@ -147,7 +173,7 @@ python build.py --docker -t Release -b vk_android_arm --android-api 33 --build-s
 
 ## Vulkan Emulation Layer Setup
 
-The SDK requires Arm Vulkan ML extensions (`VK_ARM_tensors`, `VK_ARM_data_graph`). On desktop machines without Arm Neural Engine hardware, you must enable the [Vulkan ML Emulation Layer](https://github.com/arm/ai-ml-sdk-for-vulkan) before running any sample.
+The SDK requires Arm Vulkan ML extensions (`VK_ARM_tensors`, `VK_ARM_data_graph`). On desktop machines without Arm Neural Accelerator hardware, you must enable the [Vulkan ML Emulation Layer](https://github.com/arm/ai-ml-sdk-for-vulkan) before running any sample.
 
 The samples request Vulkan 1.4, and NFRU additionally requests
 `VK_ARM_data_graph_optical_flow`. Check the selected device, enabled features,
@@ -219,6 +245,60 @@ adb shell am start-activity \
     -n com.khronos.vulkan_samples/com.khronos.vulkan_samples.SampleLauncherActivity \
     -e sample nss
 ```
+
+---
+
+## First-Launch Verification
+
+Use the references below to confirm your first NSS sample run succeeded.
+
+### Reference Screenshots
+
+**Expected NSS Sponza output** (`1280x720`, 2x upscale from `640x360`, captured with `--offscreen --hideui --screenshot 10`):
+
+![Expected NSS Sponza output](../docs/images/nss_sample_sponza_output.jpg)
+
+**Expected NSS Debug View 4x4 overview** (captured with `--app-arg NSS_DEBUG_VIEW_MODE=0`, requires `NSS_ENABLE_DEBUG_VIEW=ON`):
+
+![Expected NSS Debug View 4x4 overview](../docs/images/nss_sample_debug_overview.jpg)
+
+> *Attribution:* The screenshots above are rendered NSS sample outputs of the Sponza scene from [KhronosGroup/Vulkan-Samples-Assets](https://github.com/KhronosGroup/Vulkan-Samples-Assets) (originally from Morgan McGuire's [Computer Graphics Archive](https://casual-effects.com/data), converted to glTF with ASTC `.ktx` textures), licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
+### Healthy Startup and Shutdown Console Log
+
+Run with `FFX_SDK_LOG_LEVEL=info` to see SDK version and context-creation diagnostics alongside sample logs. A healthy offscreen run on desktop with the ML Emulation Layer produces output similar to:
+
+```text
+[info] Logger initialized
+[info] Initializing Vulkan sample
+...
+[NG][I] Negotiated loader-layer interface version=2
+[info] Found GPU: NVIDIA GeForce RTX 4070
+[info] Selected GPU: NVIDIA GeForce RTX 4070
+...
+[info] === Resolution Configuration ===
+[info]   Display (high-res): 1280x720
+[info]   Render (low-res):   640x360
+[info]   Scale factor:       2.00x
+[info]   Mipmap LOD bias:    -1.00
+[info] NSS context: motionVectorsJitterCancellation=false, depthInverted=true
+[FFX][SDK] info: event=versions sdk_version=1.1.1
+[FFX][NSS] info: event=versions nss_version=1.0.1
+[FFX][NSS] info: ctx_id=1 dispatch_id=0 event=context_create render=640x360 upscale=1280x720 display=1280x720 scale=2.0000x2.0000 quality=Balanced context_flags=0x00000005 pipeline_flags=0x00001423 preprocess=fragment postprocess=fragment history=external depth_scatter=160x90 data_graph=320x184 dynamic_lut=0 lut=0x0 disocclusion_mask=1 compute_tensor=1 fragment_tensor=0
+[info] NSS Context created successfully!
+[info] NSS_VRAM_USAGE(bytes) event=context_created total_usage=7261696 texture_usage=925696 buffer_usage=153600 tensor_usage=1000960 data_graph_usage=5181440 aliasable_usage=0
+[info] NSS_VRAM_USAGE(bytes) event=first_dispatch total_usage=7261696 texture_usage=925696 buffer_usage=153600 tensor_usage=1000960 data_graph_usage=5181440 aliasable_usage=0
+...
+[info] GPU work completed, safe to destroy resources
+[FFX][NSS] info: ctx_id=1 dispatch_id=16 event=context_destroy
+[info] NSS Context destroyed
+[info] Total device memory leaked: 0 bytes.
+```
+
+Key indicators of a healthy run:
+- `NSS Context created successfully!` appears with no `[error]` or `VK_ERROR_*` lines.
+- `event=context_create` confirms the expected `render`, `upscale`, `scale`, and `quality` settings.
+- Clean exit logs `GPU work completed, safe to destroy resources`, `NSS Context destroyed`, and `Total device memory leaked: 0 bytes.`.
 
 ---
 
@@ -300,6 +380,13 @@ explicit indices:
 | NFRU argument | Description | Default | Usage |
 |---|---|---|---|
 | `NFRU_DATASET_DIR` | Dataset root directory. Providing this argument enables dataset mode. | Not set | `--app-arg NFRU_DATASET_DIR=path\to\dataset` |
+| `NFRU_HDR` | HDR dataset replay with fragment stages. Bypasses loader tonemapping and submits scalar exposure to the SDK. Source metadata must declare `GTColorSpace=Linear` or `PQ_ST2084` (with `ReferenceWhiteNits`). Saved EXRs are unexposed linear values, including decoded PQ output. | `0` | `--app-arg NFRU_HDR=1` |
+| `NFRU_HDR_FORMAT` | HDR image format: `RGBA16F`, `B10G10R10A2` (`VK_FORMAT_A2R10G10B10_UNORM_PACK32`) or `R10G10B10A2` (`VK_FORMAT_A2B10G10R10_UNORM_PACK32`). The withdrawn HDR-only `R11G11B10F` option is rejected. | `RGBA16F` | `--app-arg NFRU_HDR_FORMAT=B10G10R10A2` |
+| `NFRU_HDR_ENCODING` | Image transfer encoding: `LINEAR` or `PQ`. Linear source EXRs are PQ-encoded on upload when requested; source PQ EXRs are first decoded using their metadata. No gamut conversion is applied. | `LINEAR` | `--app-arg NFRU_HDR_ENCODING=PQ` |
+| `NFRU_REFERENCE_WHITE_NITS` | Finite positive PQ reference white in nits; must keep `10000 / referenceWhiteNits <= 65504`. | `203` | `--app-arg NFRU_REFERENCE_WHITE_NITS=203` |
+| `NFRU_HDR_DISPLAY_TONEMAP` | HDR display presentation transform (`NFRU_HDR=1` only): `1`=decode PQ when needed, then apply per-frame exposure and Reinhard tonemapping for the SDR swapchain; `0`=passthrough raw stored values, including PQ code values. Display conversion does not modify saved EXRs and is automatically bypassed when `NFRU_DEBUG_VIEW=1`. | `1` | `--app-arg NFRU_HDR_DISPLAY_TONEMAP=0` |
+| `NFRU_EXPOSURE` | Optional positive finite float exposure multiplier override for dataset replay. Overrides `config.json` and sequence JSON `Exposure` without editing dataset files. | Not set | `--app-arg NFRU_EXPOSURE=2.0` |
+| `NFRU_EXPOSURE_ALT` | Optional positive finite float alternating exposure used on odd dataset replay steps (steps 1, 3, 5, ...) to test inter-frame exposure changes without resets. | Not set | `--app-arg NFRU_EXPOSURE_ALT=14.778` |
 | `NFRU_DATASET_SEQUENCE` | Dataset sequence identifier. | `0000` | `--app-arg NFRU_DATASET_SEQUENCE=0000` |
 | `NFRU_SCALE_FACTOR` | Dataset-mode scale factor in `[1.0, 3.0]`. | `2.0` or first dataset ratio | `--app-arg NFRU_SCALE_FACTOR=1.5` |
 | `NFRU_CONFIG_PATH` | Optional dataset `config.json` path override. Relative paths resolve from the current working directory or `NFRU_DATASET_DIR`; absolute paths are used directly. Fails if explicitly set and missing. | `<NFRU_DATASET_DIR>/config.json` | `--app-arg NFRU_CONFIG_PATH=path\to\config.json` |
@@ -319,14 +406,6 @@ Multiple arguments can be combined with commas:
 ```
 
 ## Dataset Replay Config
-
-Native sample builds also register the GPU-independent `dataset_metadata`
-CTest regression for config parsing, explicit frame aliases, reset mapping and
-overflow rejection. Run it from the SDK root after building samples:
-
-```bash
-ctest --test-dir build_linux_x64/Release -C Release -R '^dataset_metadata$' --output-on-failure
-```
 
 Per-frame `Frame` and `FrameNumber` are equivalent explicit indices; when both
 are present they must agree. Metadata array order does not change frame
@@ -355,7 +434,14 @@ explicitly specified in `config.json`, it directly sets the SDK depth-inverted
 context flag (`depthInverted`) regardless of `FlipDepth`, while `FlipDepth=true`
 uploads `1.0 - depth`. When `ReverseZ` is omitted from `config.json`, legacy
 configs setting `FlipDepth=true` retain `depthInverted = sequence.ReverseZ XOR
-FlipDepth` for backward compatibility.
+FlipDepth` for backward compatibility. Both NSS and NFRU loaders also honor the
+optional sequence-level `DepthInfinite` boolean in `<sequence>.json`: `true`
+enables the SDK infinite-depth flag (`FFX_API_NSS_CONTEXT_FLAG_DEPTH_INFINITE`
+/ `FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INFINITE`) regardless of
+`CameraFarPlane`/`FarPlane` values, `false` requires a positive finite
+`CameraFarPlane`/`FarPlane`, and omission retains the legacy convention
+(`-1`—or any negative legacy value accepted by the loader—enables infinite
+depth, while `0` is rejected).
 
 ### NSS Config
 
@@ -404,8 +490,8 @@ For NFRU, the supported fields are:
 }
 ```
 
-- `Tonemap`: If `true`, the sample applies Reinhard tonemapping to the color EXR before converting it to `R8G8B8A8_UNORM`. The default is `true`. The tonemap multiplies the color by `Exposure`. If `false`, the sample skips this tonemapping step and `Exposure` has no effect.
-- `Exposure`: The exposure multiplier used by the tonemap. The value must be finite and greater than zero.
+- `Tonemap`: In SDR mode (`NFRU_HDR=0`), if `true` (default), the sample applies Reinhard tonemapping (`c * Exposure / (1 + c * Exposure)`) to the color EXR before converting it to `R8G8B8A8_UNORM`; if `false`, the loader skips tonemapping and `Exposure` is unused by the loader. In HDR mode (`NFRU_HDR=1`), loader tonemapping is always bypassed so linear FP16 values are uploaded directly, while `Exposure` is still active and submitted to NFRU via `ffx::DispatchDescFrameGenerationPrepareHdr`.
+- `Exposure`: Positive finite linear exposure multiplier override (NSS convention). In SDR mode (`NFRU_HDR=0`), used by loader tonemapping when `Tonemap=true`. In HDR mode (`NFRU_HDR=1`), submitted to NFRU per frame and also applied by the separate swapchain display pass when `NFRU_HDR_DISPLAY_TONEMAP=1`. Can also be overridden from the command line with `NFRU_EXPOSURE` (and alternated across steps with `NFRU_EXPOSURE_ALT`).
 - `ReverseZ`: Optional boolean override of the effective SDK depth-inverted state (`FFX_API_FG_CONTEXT_FLAG_ENABLE_DEPTH_INVERTED`). When explicitly set, `depthInverted` is decoupled from `FlipDepth`. When omitted, falls back to `sequence.ReverseZ XOR FlipDepth`.
 - `FlipDepth`: Optional boolean depth-pixel transform action. When `true`, uploads `1.0 - depth`. Does not modify `depthInverted` when `ReverseZ` is explicitly set in `config.json` (when `ReverseZ` is omitted, preserves legacy `sequence.ReverseZ XOR FlipDepth`). The default is `false`.
 - `MotionVectorsJitterCancellation`: Optional boolean override of the same top-level sequence field (legacy default `false`). Both config `true` and `false` override the sequence value. The effective setting is logged and selects `FFX_API_FG_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION`.
@@ -465,9 +551,26 @@ To keep replay output outside the dataset, provide an absolute output root:
 # Save generated and reference frames in realtime mode:
 .\build\samples\app\bin\debug\AMD64\vulkan_samples.exe sample nfru --app-arg NFRU_SAVE_EXR=1
 
-# Dataset replay:
+# Dataset replay (SDR):
 .\build\samples\app\bin\debug\AMD64\vulkan_samples.exe sample nfru --always-render --app-arg "NFRU_DATASET_DIR=path\to\dataset,NFRU_DATASET_SEQUENCE=0000"
+
+# Dataset replay (Linear FP16 HDR, saves unexposed linear FP16 EXRs while presenting tonemapped SDR preview):
+.\build\samples\app\bin\debug\AMD64\vulkan_samples.exe sample nfru --always-render --app-arg "NFRU_DATASET_DIR=path\to\dataset,NFRU_DATASET_SEQUENCE=0000,NFRU_HDR=1,NFRU_SAVE_EXR=1"
+
+# Dataset replay (Linear FP16 HDR with custom / alternating inter-frame exposure):
+.\build\samples\app\bin\debug\AMD64\vulkan_samples.exe sample nfru --always-render --app-arg "NFRU_DATASET_DIR=path\to\dataset,NFRU_DATASET_SEQUENCE=0000,NFRU_HDR=1,NFRU_EXPOSURE=2.0,NFRU_EXPOSURE_ALT=14.778,NFRU_SAVE_EXR=1"
+
+# Packed 10-bit PQ (change B10G10R10A2 to R10G10B10A2 to exercise the other channel order):
+.\build\samples\app\bin\release\AMD64\vulkan_samples.exe sample nfru --offscreen --always-render --stop-after-frame 8 --app-arg "NFRU_DATASET_DIR=path\to\dataset,NFRU_DATASET_SEQUENCE=0000,NFRU_HDR=1,NFRU_HDR_FORMAT=B10G10R10A2,NFRU_HDR_ENCODING=PQ,NFRU_REFERENCE_WHITE_NITS=203,NFRU_EXPOSURE=0.25,NFRU_EXPOSURE_ALT=4,NFRU_SAVE_EXR=1"
 ```
+
+The PQ display pass decodes to linear before exposure and Reinhard SDR preview
+mapping, without changing the NFRU output image. `NFRU_HDR_DISPLAY_TONEMAP=0`
+shows raw encoded output instead. Saved EXRs are decoded linear values relative
+to reference white, not PQ code values. This preview is not an HDR10 swapchain
+or a Rec.2020-to-SDR gamut conversion.
+Debug-view EXRs retain raw visualization values; reset-copy frames retain
+decoded linear color.
 
 **Android - hide UI:**
 
@@ -575,11 +678,12 @@ The sample supports two modes, selected automatically at startup:
 
 1. Load dataset parameters from `<NFRU_DATASET_DIR>/<NFRU_DATASET_SEQUENCE>.json`.
 2. For each step, load three EXR files from disk:
-   - **Color** - tonemapped and converted to R8G8B8A8_UNORM.
+   - **Color** - in SDR mode (`NFRU_HDR=0`), tonemapped and converted to `R8G8B8A8_UNORM`. HDR dataset replay (`NFRU_HDR=1`, `NFRU_USE_FRAGMENT=1`) accepts `GTColorSpace=Linear`, or `GTColorSpace=PQ_ST2084` with `ReferenceWhiteNits`. It converts into the requested `NFRU_HDR_FORMAT` and `NFRU_HDR_ENCODING` without loader tonemapping. The default is unexposed linear `R16G16B16A16_SFLOAT`; packed `B10G10R10A2` and `R10G10B10A2` also support PQ with `NFRU_REFERENCE_WHITE_NITS`. Values beyond the target range are clipped with a warning; packed LINEAR is limited to `[0,1]`, while PQ is limited to 10,000 nits.
    - **Depth** - loaded as R32F.
    - **Motion vectors** - converted to R16G16_SFLOAT.
-3. Copy the data to GPU images, then call NFRU dispatch using the dataset camera parameters.
-4. When `NFRU_SAVE_EXR=1`, interpolated frames are written to `<NFRU_DATASET_DIR>/result/nfru_<ratio>/<NFRU_DATASET_SEQUENCE>/`.
+3. Copy the data to GPU images, then call NFRU dispatch using the dataset camera parameters (and in HDR mode, submit the per-frame scalar `Exposure` via `ffx::DispatchDescFrameGenerationPrepareHdr`).
+4. When `NFRU_SAVE_EXR=1`, interpolated frames are read back directly from NFRU's output image (before the display pass) and written to `<NFRU_DATASET_DIR>/result/nfru_<ratio>/<NFRU_DATASET_SEQUENCE>/`. HDR readback is decoded to unexposed linear EXR, including when the actual output image stores PQ.
+5. For on-screen presentation in HDR mode, a separate display pass (`display_hdr.frag`) decodes PQ when needed, then applies the frame's exposure and Reinhard tonemapping (`NFRU_HDR_DISPLAY_TONEMAP=1`, bypassed in debug view). This previews HDR on an SDR swapchain without altering the NFRU output image or saved EXR artifacts. Disabling display tonemapping shows the raw stored output.
 
 
 ### NFRU sample UI panel
@@ -588,22 +692,30 @@ The sample supports two modes, selected automatically at startup:
 |---|---|
 | Mode | Displays `Realtime` or `Dataset`. |
 | Path | Displays the selected execution path: `Fragment` or `Compute`. |
+| Color path | HDR mode only (`NFRU_HDR=1`). Displays the selected encoding and format, such as `HDR (LINEAR RGBA16F)`, `HDR (PQ_ST2084 B10G10R10A2)` or `HDR (PQ_ST2084 R10G10B10A2)`. |
+| Exposure | HDR mode only (`NFRU_HDR=1`). Active per-frame linear exposure multiplier submitted to NFRU and the display pass. |
 | Frame | Realtime: current frame number. Dataset: `current / total` frames. |
 | Completed | Dataset mode only. Shown when all replay frames have been dispatched. |
 | Frame Generated by NFRU | Shown in green when the displayed frame was produced by NFRU; yellow (`Original`) otherwise. |
 | Output | Shown when EXR saving is enabled. Displays the interpolated-output directory. Realtime saving is disabled on Android. |
 | GT | Shown when EXR saving is enabled in Realtime mode. Displays the ground-truth directory. Realtime saving is disabled on Android. |
 | NFRU Debug View | Enables the NFRU debug visualization. |
+| HDR Display Tonemap | HDR mode only (`NFRU_HDR=1`). Toggles exposure + Reinhard tonemapping on the swapchain display pass (does not affect NFRU output or saved EXRs). |
 | Orbit speed (deg/frame) | Realtime mode only. Slider (`0`-`10`) controlling `NFRU_ORBIT_SPEED`. |
 
 ---
 
 ## RenderDoc Capture
 
-Because NSS and NFRU use Arm Vulkan ML extensions (`VK_ARM_tensors` and
-`VK_ARM_data_graph`), use
+Because NSS and NFRU use Arm Vulkan ML extensions (`VK_ARM_tensors`,
+`VK_ARM_data_graph`, and `VK_ARM_data_graph_optical_flow`), use the recommended
+version of
 [RenderDoc for Arm GPUs](../docs/compatibility_matrix.md#external-tools) when
 capturing and replaying sample frames.
+
+> **Warning:** Do **not** use upstream `renderdoc.org` builds. Upstream RenderDoc
+> lacks support for `VK_ARM_tensors`, `VK_ARM_data_graph`, and
+> `VK_ARM_data_graph_optical_flow`, which disables NSS and NFRU when attached.
 
 ### Windows and Linux
 
@@ -612,9 +724,19 @@ On desktop platforms, the optional `-DVKB_RENDERDOC=ON` CMake flag enables the
 without keyboard input (including in `--offscreen` or `--headless-surface`
 runs).
 
-> On desktop GPUs without Arm Neural Engine hardware, keep the
-> [Vulkan Emulation Layer](#vulkan-emulation-layer-setup) configured in the
-> environment during both capture and replay.
+> On desktop GPUs without Arm Neural Accelerator hardware, keep the
+> [Vulkan Emulation Layer](#vulkan-emulation-layer-setup) environment variables
+> active during both capture and replay.
+>
+> On Windows, if upstream RenderDoc (`renderdoc.org`) is also installed, set
+> `VK_IMPLICIT_LAYER_PATH` to point to your RenderDoc for Arm GPUs installation
+> directory (or disable/uninstall the upstream implicit layer) so the Vulkan
+> loader picks RenderDoc for Arm GPUs instead of the upstream layer.
+>
+> For **NFRU captures**, ensure the swapchain/backbuffer uses an 8-bit format
+> (for example, `r.DefaultBackBufferPixelFormat=0` in Unreal Engine) and
+> capture **2 consecutive frames**, because NFRU performs a dual-present per
+> rendered frame (the original frame and the interpolated frame).
 
 **Step 1 - Build the samples with RenderDoc support:**
 

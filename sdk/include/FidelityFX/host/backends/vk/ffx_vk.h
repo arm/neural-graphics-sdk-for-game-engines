@@ -109,6 +109,31 @@ typedef struct VkDeviceContext
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;  /// The instance's function address table
 } VkDeviceContext;
 
+/// Convenience structure to hold Vulkan physical-device information for capability queries.
+typedef struct VkPhysicalDeviceContext
+{
+    VkPhysicalDevice          vkPhysicalDevice;       ///< Non-null Vulkan physical device.
+    VkInstance                vkInstance;             ///< Non-null Vulkan instance.
+    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;  ///< Non-null instance function address resolver.
+    uint32_t
+        instanceApiVersion;  ///< Application instance Vulkan version (pass VK_API_VERSION_1_0 if VkApplicationInfo::apiVersion was 0), or 0 when unavailable to use physical-device apiVersion.
+} VkPhysicalDeviceContext;
+
+/// Query physical-device capabilities without requiring a logical device.
+/// Input pointers and Vulkan handles are not retained after this call returns, and concurrent calls are thread-safe.
+///
+/// @param [in]  vkPhysicalDeviceContext    Non-null physical-device context with valid instance, physical device, and proc-addr resolver.
+/// @param [out] outCapabilities            Non-null output capability summary structure.
+///
+/// @retval FFX_OK                          The query completed; inspect <c><i>outCapabilities</i></c> for individual feature flags.
+/// @retval FFX_ERROR_INVALID_POINTER       <c><i>outCapabilities</i></c> was <c><i>NULL</i></c>.
+/// @retval FFX_ERROR_INVALID_ARGUMENT      <c><i>vkPhysicalDeviceContext</i></c> or a required handle/callback was <c><i>NULL</i></c>.
+/// @retval FFX_ERROR_OUT_OF_MEMORY         Host or device memory allocation failed during Vulkan property enumeration.
+/// @retval FFX_ERROR_BACKEND_API_ERROR     A required Vulkan query entry point could not be resolved or failed.
+///
+/// @ingroup VKBackend
+FFX_API FfxErrorCode ffxGetPhysicalDeviceCapabilitiesVK(const VkPhysicalDeviceContext* vkPhysicalDeviceContext, FfxPhysicalDeviceCapabilities* outCapabilities);
+
 /// Query how much memory is required for the Vulkan backend's scratch buffer.
 ///
 /// @param [in] physicalDevice              A pointer to the VkPhysicalDevice device.
@@ -285,6 +310,15 @@ FFX_API FfxErrorCode ffxReplaceSwapchainForFrameinterpolationVK(FfxCommandQueue 
 FFX_API FfxErrorCode ffxWaitForPresents(FfxSwapchain gameSwapChain);
 
 /// Registers a <c><i>FfxResource</i></c> to use for UI with the provided <c><i>FfxSwapchain</i></c>.
+///
+/// FFX_UI_COMPOSITION_FLAG_REAL_FRAME_HAS_UI suppresses additional UI on real
+/// frames by passing an empty currentUI to their present callback. The default
+/// callback then copies the real frame; generated frames still receive the
+/// registered UI. Without this flag, both frame types receive the UI when
+/// frame interpolation is active. When frame generation is disabled, swapchain
+/// presentation uses passthrough of the real frame without separate UI
+/// composition. The policy is captured with each scheduled frame entry. Custom
+/// callbacks must honor currentUI to implement the same behavior.
 ///
 /// @param [in] gameSwapChain           The <c><i>FfxSwapchain</i></c> to to register the UI resource with.
 /// @param [in] uiResource              The <c><i>FfxResource</i></c> representing the UI resource.

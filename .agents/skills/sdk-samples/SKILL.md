@@ -23,12 +23,16 @@ for dataset validation, dataset tests, and integration debugging use
 
 ## 1. Build `vulkan_samples` and verify assets
 
-Before building `vulkan_samples`, verify sample dependencies (`samples/third_party/*`)
-and runtime assets (`samples/assets/fonts/Roboto-Regular.ttf`) are present. If
-missing, fetch them using the repository script (obtain permission before
-network fetches):
+Before building `vulkan_samples`, run the SDK environment preflight check and
+verify sample dependencies (`samples/third_party/*`) and runtime assets
+(`samples/assets/fonts/Roboto-Regular.ttf`) are present. If dependencies or
+assets are missing, fetch them using the repository script (obtain permission
+before network fetches):
 
 ```bash
+# Preflight environment check (replace <backend> with vk_linux_x64, vk_windows_x64, or vk_android_arm)
+python build.py --check-env -b vk_linux_x64 --build-samples
+
 # Linux
 bash samples/scripts/fetch_sample_dependencies.sh
 
@@ -58,6 +62,9 @@ python build.py -t Release -b vk_windows_x64 --build-samples
    `LD_LIBRARY_PATH` on Linux or `PATH` on Windows), then re-verify with
    `vulkaninfo --summary` that `VK_LAYER_ML_Graph_Emulation` and
    `VK_LAYER_ML_Tensor_Emulation` are enumerated.
+   When setting `VK_INSTANCE_LAYERS` explicitly, **`VK_LAYER_ML_Graph_Emulation`
+   must appear before `VK_LAYER_ML_Tensor_Emulation`** (colon-separated `:` on
+   Linux, semicolon-separated `;` on Windows).
 3. Choose the surface mode deliberately and report it accurately:
    - Desktop window: requires an active display/WSI session.
    - `--headless-surface`: retains a swapchain and requires `VK_EXT_headless_surface`.
@@ -80,7 +87,9 @@ Create `<WORKSPACE>` at `<SDK_ROOT>/agents_output/sdk-samples-<YYYYMMDD-HHMMSS>/
 
 On Android, obtain authorization before installing
 `samples/build/android_gradle/app/build/outputs/apk/release/vulkan_samples-release.apk`
-or staging assets, and capture `adb logcat` for the app.
+or staging assets, and capture `adb logcat` for the app. Use `adb install -r`
+to update the signed APK in place; once authorized, the installed APK can be
+reused across real-time sample runs and dataset replay.
 
 ## 4. Verify runtime log and write report
 
@@ -95,7 +104,7 @@ Read the full runtime log and confirm that the requested sample (`nss` or
   "sample": "nss",
   "surface_mode": "offscreen",
   "device": "NVIDIA RTX ...",
-  "layers": ["VK_LAYER_ML_Tensor_Emulation", "VK_LAYER_ML_Graph_Emulation"],
+  "layers": ["VK_LAYER_ML_Graph_Emulation", "VK_LAYER_ML_Tensor_Emulation"],
   "frames_requested": 10,
   "exit_code": 0,
   "log_path": "logs/nss.log",

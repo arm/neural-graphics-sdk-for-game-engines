@@ -38,6 +38,7 @@ namespace arm::capture::vk
             case FFX_RESOURCE_STATE_DATA_GRAPH_TEXTURE_READ:
             case FFX_RESOURCE_STATE_DATA_GRAPH_TEXTURE_WRITE:
             case FFX_RESOURCE_STATE_DEPTH_ATTACHEMENT:
+            case FFX_RESOURCE_STATE_DEPTH_STENCIL_READ:
                 return true;
             default:
                 return false;
@@ -104,7 +105,8 @@ namespace arm::capture::vk
         // the Vulkan image-handle tag for this backend conversion.
         desc.image         = reinterpret_cast<VkImage>(source.resource);
         desc.currentLayout = getVKImageLayoutFromResourceState(source.state);
-        desc.aspect        = (source.description.usage & FFX_RESOURCE_USAGE_DEPTHTARGET) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        desc.aspect        = getImageViewAspect(source.description.usage);
+        desc.barrierAspect = getImageBarrierAspect(source.description.usage);
         desc.extent        = {source.description.width, source.description.height};
         // A tensor's format describes one element; channel is a separate tensor
         // dimension and must be included in the readback byte count.
@@ -126,7 +128,7 @@ namespace arm::capture::vk
         before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         before.image               = source.image;
-        before.subresourceRange    = {source.aspect, 0, 1, 0, 1};
+        before.subresourceRange    = {source.barrierAspect, 0, 1, 0, 1};
 
         VkDependencyInfo dependency{};
         dependency.sType                   = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;

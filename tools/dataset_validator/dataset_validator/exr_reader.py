@@ -118,25 +118,39 @@ def read_exr(path: Path, *, max_pixels: int | None = None) -> ExrInfo:
         raise ExrReadError(str(error)) from error
 
 
-def _check_image_limit(path: Path, max_pixels: int) -> None:
+def _check_image_limit(path: Path, max_pixels: int, *, strict_rgb: bool = False) -> None:
     with OpenEXR.File(str(path), header_only=True) as image:
+        if strict_rgb:
+            if len(image.parts) != 1 or image.header().get("type") not in (OpenEXR.scanlineimage, OpenEXR.tiledimage):
+                raise ExrReadError("HDR comparison requires a single-part, non-deep EXR")
+            channels = image.header()["channels"]
+            names = {channel.name for channel in channels}
+            if not {"R", "G", "B"} <= names or not names <= {"R", "G", "B", "A"}:
+                raise ExrReadError("HDR comparison requires unlayered RGB with optional A only")
+            if any(channel.xSampling != 1 or channel.ySampling != 1 for channel in channels):
+                raise ExrReadError("HDR comparison requires full-resolution channels")
         width, height = exr_dimensions(image)
         if width > max_pixels // height:
             raise ExrReadError(f"OpenEXR dimensions exceed the pixel limit: {width}x{height}")
 
 
-def read_exr_rgb(path: Path, *, max_pixels: int | None = None) -> np.ndarray:
+def read_exr_rgb(
+    path: Path, *, max_pixels: int | None = None, require_floating: bool = False
+) -> np.ndarray:
     limit = MAX_IMAGE_PIXELS if max_pixels is None else max_pixels
     if limit <= 0:
         raise ValueError("max_pixels must be positive")
     try:
-        _check_image_limit(path, limit)
+        _check_image_limit(path, limit, strict_rgb=require_floating)
         with OpenEXR.File(str(path), separate_channels=True) as image:
             width, height = exr_dimensions(image)
             channels = image.channels()
             if not {"R", "G", "B"} <= channels.keys():
                 raise ExrReadError("Colour comparison requires R, G and B channels")
-            arrays = [np.asarray(channels[name].pixels, dtype=np.float32) for name in ("R", "G", "B")]
+            source_arrays = [np.asarray(channels[name].pixels) for name in ("R", "G", "B")]
+            if require_floating and any(array.dtype not in (np.dtype("float16"), np.dtype("float32")) for array in source_arrays):
+                raise ExrReadError("HDR colour comparison requires HALF or FLOAT RGB channels")
+            arrays = [np.asarray(array, dtype=np.float32) for array in source_arrays]
             if any(array.shape != (height, width) for array in arrays):
                 raise ExrReadError("Colour channel shapes do not match the data window")
             if not all(np.all(np.isfinite(array)) for array in arrays):

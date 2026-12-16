@@ -44,6 +44,15 @@ namespace ffx
     };
 
     template <>
+    struct struct_type<ffxApiCreateContextDescFrameGenerationHdr> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HDR>
+    {
+    };
+
+    struct CreateContextDescFrameGenerationHdr : public InitHelper<ffxApiCreateContextDescFrameGenerationHdr>
+    {
+    };
+
+    template <>
     struct struct_type<ffxApiConfigureDescFrameGeneration> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION>
     {
     };
@@ -71,6 +80,15 @@ namespace ffx
     };
 
     template <>
+    struct struct_type<ffxApiDispatchDescFrameGenerationPrepareHdr> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_HDR>
+    {
+    };
+
+    struct DispatchDescFrameGenerationPrepareHdr : public InitHelper<ffxApiDispatchDescFrameGenerationPrepareHdr>
+    {
+    };
+
+    template <>
     struct struct_type<ffxApiConfigureDescFrameGenerationKeyValue> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_KEYVALUE>
     {
     };
@@ -94,6 +112,15 @@ namespace ffx
     };
 
     struct QueryDescFrameGenerationGetCPUMemoryUsage : public InitHelper<ffxApiQueryDescFrameGenerationGetCPUMemoryUsage>
+    {
+    };
+
+    template <>
+    struct struct_type<ffxApiQueryDescFrameGenerationPrerequisites> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES>
+    {
+    };
+
+    struct QueryDescFrameGenerationPrerequisites : public InitHelper<ffxApiQueryDescFrameGenerationPrerequisites>
     {
     };
 

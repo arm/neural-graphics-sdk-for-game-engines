@@ -388,6 +388,16 @@ if(ANDROID)
     target_link_libraries(spdlog INTERFACE log)
 endif()
 
+# tinyexr
+# use ngsdk's tinyexr to avoid duplications
+set(TINYEXR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/third_party/tinyexr)
+add_library(tinyexr STATIC
+    ${TINYEXR_DIR}/tinyexr.cpp
+    ${TINYEXR_DIR}/include/tinyexr/tinyexr.h
+    ${TINYEXR_DIR}/include/tinyexr/miniz.h)
+target_include_directories(tinyexr SYSTEM PUBLIC ${TINYEXR_DIR}/include)
+set_target_properties(tinyexr PROPERTIES FOLDER "ThirdParty" POSITION_INDEPENDENT_CODE ON)
+
 # Tracy
 if (VKB_PROFILING)
     set(TRACY_ENABLE ${VKB_PROFILING})

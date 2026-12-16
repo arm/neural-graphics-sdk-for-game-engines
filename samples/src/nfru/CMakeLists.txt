@@ -37,4 +37,5 @@ add_sample(
         "temporal/velocity.frag"
         "postprocessing.vert"
         "display.frag"
+        "display_hdr.frag"
 )

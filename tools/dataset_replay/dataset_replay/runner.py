@@ -65,11 +65,15 @@ class VariantSpec:
         self, default_reverse_z: bool | None = None,
         default_cancellation: bool = False, default_transpose: bool | None = None,
         default_exposure: float | None = None,
+        default_tonemap: bool | None = None,
     ) -> dict[str, Any]:
         effective_reverse_z = (
             (bool(default_reverse_z) ^ self.flip_depth)
             if self.reverse_z is None
             else bool(self.reverse_z)
+        )
+        effective_tonemap = (
+            default_tonemap if self.tonemap is None else bool(self.tonemap)
         )
         params: dict[str, Any] = {
             "jitter_scale": [float(self.jitter_scale[0]), float(self.jitter_scale[1])],
@@ -94,8 +98,8 @@ class VariantSpec:
                 else self.transpose_view_projection
             ),
         }
-        if self.tonemap is not None:
-            params["tonemap"] = bool(self.tonemap)
+        if effective_tonemap is not None:
+            params["tonemap"] = effective_tonemap
         return params
 
 
@@ -107,13 +111,14 @@ class ReplayRequest:
     sequence: str = "0000"
     scale: str | None = None
     frames: int | None = None
-    variants: tuple[VariantSpec, ...] = field(default_factory=lambda: build_variants())
+    variants: tuple[VariantSpec, ...] | None = None
     binary_path: Path | None = None
     vk_emul_layer_path: Path | None = None
     use_compute: bool | None = None
     timeout_seconds: float = 600.0
     dry_run: bool = False
     validation_report_path: Path | None = None
+    dataset_config_merged: bool = False
 
 
 def parse_float_pair(token: str | Sequence[ Any ], name: str = "pair") -> tuple[float, float]:
@@ -300,6 +305,84 @@ def load_validation_report(
     return payload
 
 
+def read_dataset_config(
+    dataset_root: Path,
+    *,
+    sample: str | None = None,
+) -> tuple[dict[str, Any], Path | None]:
+    """Read and validate <dataset>/config.json using stdlib only."""
+    resolved_root = dataset_root.expanduser().resolve()
+    candidate = resolved_root / "config.json"
+    if not candidate.exists() and not candidate.is_symlink():
+        return {}, None
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ReplayError(f"Cannot resolve dataset config {candidate}: {error}") from error
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ReplayError(f"Dataset config escapes the dataset root: {candidate}")
+    if not resolved.is_file():
+        raise ReplayError(f"Dataset config is not a regular file: {resolved}")
+    try:
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ReplayError(f"Cannot parse dataset config {resolved}: {error}") from error
+    if not isinstance(raw, dict):
+        raise ReplayError(f"Dataset config {resolved} must be a JSON object")
+
+    parsed: dict[str, Any] = {}
+    for cfg_key, norm_key in (
+        ("JitterScale", "jitter_scale"),
+        ("MotionVectorScale", "motion_vector_scale"),
+    ):
+        if cfg_key in raw:
+            val = raw[cfg_key]
+            if not isinstance(val, list) or len(val) != 2:
+                raise ReplayError(f"Dataset config {cfg_key} must be an array of two finite numbers")
+            parsed[norm_key] = parse_float_pair(val, f"config.json {cfg_key}")
+
+    bool_keys: list[tuple[str, str]] = [
+        ("ReverseZ", "reverse_z"),
+        ("FlipDepth", "flip_depth"),
+        ("MotionVectorsJitterCancellation", "motion_vectors_jitter_cancellation"),
+    ]
+    if sample != "nss":
+        bool_keys.extend([
+            ("Tonemap", "tonemap"),
+            ("TransposeViewProjectionOnLoad", "transpose_view_projection"),
+        ])
+    for cfg_key, norm_key in bool_keys:
+        if cfg_key in raw:
+            val = raw[cfg_key]
+            if not isinstance(val, bool):
+                raise ReplayError(f"Dataset config {cfg_key} must be a boolean")
+            parsed[norm_key] = val
+
+    if "Exposure" in raw:
+        parsed["exposure"] = parse_positive_float(raw["Exposure"], "config.json Exposure")
+
+    known_keys = {
+        "JitterScale",
+        "MotionVectorScale",
+        "ReverseZ",
+        "FlipDepth",
+        "MotionVectorsJitterCancellation",
+        "Exposure",
+        "Tonemap",
+        "TransposeViewProjectionOnLoad",
+    }
+    unknown_keys = sorted(str(k) for k in raw.keys() if k not in known_keys)
+    if unknown_keys:
+        print(
+            f"WARNING: Ignoring unrecognized key(s) in {resolved}: {', '.join(unknown_keys)}. "
+            "Expected PascalCase keys (e.g. Exposure, JitterScale, MotionVectorScale, ReverseZ, "
+            "FlipDepth, MotionVectorsJitterCancellation, Tonemap, TransposeViewProjectionOnLoad).",
+            file=sys.stderr,
+        )
+
+    return parsed, resolved
+
+
 def _recommended_values(
     recommendation: dict[str, Any] | None, name: str, default: list[Any], *, optional: bool = False,
 ) -> list[Any]:
@@ -331,6 +414,13 @@ def _recommended_values(
     return candidates
 
 
+def _has_recommendation_param(recommendation: dict[str, Any] | None, name: str) -> bool:
+    if not isinstance(recommendation, dict):
+        return False
+    parameters = recommendation.get("parameters")
+    return isinstance(parameters, dict) and isinstance(parameters.get(name), dict)
+
+
 def build_variants(
     *,
     jitter_scales: Sequence[str | Sequence[Any]] | None = None,
@@ -343,14 +433,37 @@ def build_variants(
     transpose_view_projection_values: Sequence[str | bool] | None = None,
     batch_config_path: Path | None = None,
     validation_recommendation: dict[str, Any] | None = None,
+    dataset_config: dict[str, Any] | None = None,
 ) -> tuple[VariantSpec, ...]:
+    ds_cfg = dataset_config or {}
+    has_plan_jitter = _has_recommendation_param(validation_recommendation, "jitter_scale")
+    has_plan_mv = _has_recommendation_param(validation_recommendation, "motion_vector_scale")
+    has_plan_revz = _has_recommendation_param(validation_recommendation, "reverse_z")
+    has_plan_flip = _has_recommendation_param(validation_recommendation, "flip_depth")
+    has_plan_exp = _has_recommendation_param(validation_recommendation, "exposure")
+    has_plan_cancel = _has_recommendation_param(validation_recommendation, "motion_vectors_jitter_cancellation")
+    has_plan_vp = _has_recommendation_param(validation_recommendation, "transpose_view_projection")
+    has_plan_tm = _has_recommendation_param(validation_recommendation, "tonemap")
+
     recommended_jitter = _recommended_values(validation_recommendation, "jitter_scale", [(1.0, 1.0)])
     recommended_mv = _recommended_values(validation_recommendation, "motion_vector_scale", [(1.0, 1.0)])
     recommended_reverse_z = _recommended_values(validation_recommendation, "reverse_z", [None], optional=True)
     recommended_flip = _recommended_values(validation_recommendation, "flip_depth", [False])
+    recommended_exposure = _recommended_values(validation_recommendation, "exposure", [None], optional=True)
     recommended_cancellation = _recommended_values(validation_recommendation, "motion_vectors_jitter_cancellation", [None])
     recommended_transpose = _recommended_values(validation_recommendation, "transpose_view_projection", [None])
     recommended_tonemap = _recommended_values(validation_recommendation, "tonemap", [None], optional=True)
+
+    # For parameters not concretely resolved/swept by variant-plan, fall back to <dataset>/config.json.
+    plan_jitter_effective = has_plan_jitter and any(v is not None for v in recommended_jitter)
+    plan_mv_effective = has_plan_mv and any(v is not None for v in recommended_mv)
+    plan_revz_effective = has_plan_revz and any(v is not None for v in recommended_reverse_z)
+    plan_flip_effective = has_plan_flip and any(v is not None for v in recommended_flip)
+    plan_exp_effective = has_plan_exp and any(v is not None for v in recommended_exposure)
+    plan_cancel_effective = has_plan_cancel and any(v is not None for v in recommended_cancellation)
+    plan_vp_effective = has_plan_vp and any(v is not None for v in recommended_transpose)
+    plan_tm_effective = has_plan_tm and any(v is not None for v in recommended_tonemap)
+
     if batch_config_path is not None:
         resolved = batch_config_path.expanduser().resolve()
         if not resolved.is_file():
@@ -367,37 +480,86 @@ def build_variants(
         for idx, item in enumerate(entries):
             if not isinstance(item, dict):
                 raise ReplayError(f"Batch config entry {idx} must be a JSON object")
-            j_scale = (
-                parse_float_pair(item["jitter_scale"], "jitter_scale")
-                if "jitter_scale" in item
-                else parse_float_pair(recommended_jitter[0], "jitter_scale")
-            )
-            m_scale = (
-                parse_float_pair(item["motion_vector_scale"], "motion_vector_scale")
-                if "motion_vector_scale" in item
-                else parse_float_pair(recommended_mv[0], "motion_vector_scale")
-            )
-            raw_rev_z = item.get("reverse_z", item.get("ReverseZ", recommended_reverse_z[0]))
-            rev_z = parse_bool_token(raw_rev_z, "reverse_z") if raw_rev_z is not None else None
-            flip_d = (
-                parse_bool_token(item["flip_depth"], "flip_depth")
-                if "flip_depth" in item
-                else parse_bool_token(recommended_flip[0], "flip_depth")
-            )
-            exp = (
-                parse_positive_float(item["exposure"], "exposure")
-                if "exposure" in item and item["exposure"] is not None
-                else None
-            )
-            tmap = (
-                parse_bool_token(item["tonemap"], "tonemap")
-                if "tonemap" in item and item["tonemap"] is not None
-                else (parse_bool_token(recommended_tonemap[0], "recommended tonemap") if recommended_tonemap[0] is not None else None)
-            )
-            cancellation = item.get("motion_vectors_jitter_cancellation", recommended_cancellation[0])
-            cancellation = parse_bool_token(cancellation, "motion_vectors_jitter_cancellation") if cancellation is not None else None
-            transpose = item.get("transpose_view_projection", recommended_transpose[0])
-            transpose = parse_bool_token(transpose, "transpose_view_projection") if transpose is not None else None
+            if "jitter_scale" in item:
+                j_scale = parse_float_pair(item["jitter_scale"], "jitter_scale")
+            elif plan_jitter_effective:
+                first_jitter = next(v for v in recommended_jitter if v is not None)
+                j_scale = parse_float_pair(first_jitter, "jitter_scale")
+            elif "jitter_scale" in ds_cfg:
+                j_scale = parse_float_pair(ds_cfg["jitter_scale"], "jitter_scale")
+            else:
+                j_scale = (1.0, 1.0)
+
+            if "motion_vector_scale" in item:
+                m_scale = parse_float_pair(item["motion_vector_scale"], "motion_vector_scale")
+            elif plan_mv_effective:
+                first_mv = next(v for v in recommended_mv if v is not None)
+                m_scale = parse_float_pair(first_mv, "motion_vector_scale")
+            elif "motion_vector_scale" in ds_cfg:
+                m_scale = parse_float_pair(ds_cfg["motion_vector_scale"], "motion_vector_scale")
+            else:
+                m_scale = (1.0, 1.0)
+
+            raw_rev_z = item.get("reverse_z", item.get("ReverseZ"))
+            if raw_rev_z is not None:
+                rev_z: bool | None = parse_bool_token(raw_rev_z, "reverse_z")
+            elif plan_revz_effective:
+                rev_z = parse_bool_token(recommended_reverse_z[0], "reverse_z")
+            elif "reverse_z" in ds_cfg:
+                rev_z = bool(ds_cfg["reverse_z"])
+            else:
+                rev_z = None
+
+            if "flip_depth" in item:
+                flip_d = parse_bool_token(item["flip_depth"], "flip_depth")
+            elif plan_flip_effective:
+                first_flip = next(v for v in recommended_flip if v is not None)
+                flip_d = parse_bool_token(first_flip, "flip_depth")
+            elif "flip_depth" in ds_cfg:
+                flip_d = bool(ds_cfg["flip_depth"])
+            else:
+                flip_d = False
+
+            if "exposure" in item and item["exposure"] is not None:
+                exp: float | None = parse_positive_float(item["exposure"], "exposure")
+            elif plan_exp_effective:
+                exp = parse_positive_float(recommended_exposure[0], "exposure")
+            elif "exposure" in ds_cfg:
+                exp = float(ds_cfg["exposure"])
+            else:
+                exp = None
+
+            if "tonemap" in item and item["tonemap"] is not None:
+                tmap: bool | None = parse_bool_token(item["tonemap"], "tonemap")
+            elif plan_tm_effective:
+                tmap = parse_bool_token(recommended_tonemap[0], "recommended tonemap")
+            elif "tonemap" in ds_cfg:
+                tmap = bool(ds_cfg["tonemap"])
+            else:
+                tmap = None
+
+            if "motion_vectors_jitter_cancellation" in item and item["motion_vectors_jitter_cancellation"] is not None:
+                cancellation: bool | None = parse_bool_token(
+                    item["motion_vectors_jitter_cancellation"], "motion_vectors_jitter_cancellation"
+                )
+            elif plan_cancel_effective:
+                cancellation = parse_bool_token(recommended_cancellation[0], "motion_vectors_jitter_cancellation")
+            elif "motion_vectors_jitter_cancellation" in ds_cfg:
+                cancellation = bool(ds_cfg["motion_vectors_jitter_cancellation"])
+            else:
+                cancellation = None
+
+            if "transpose_view_projection" in item and item["transpose_view_projection"] is not None:
+                transpose: bool | None = parse_bool_token(
+                    item["transpose_view_projection"], "transpose_view_projection"
+                )
+            elif plan_vp_effective:
+                transpose = parse_bool_token(recommended_transpose[0], "transpose_view_projection")
+            elif "transpose_view_projection" in ds_cfg:
+                transpose = bool(ds_cfg["transpose_view_projection"])
+            else:
+                transpose = None
+
             raw_id = item.get("variant_id")
             v_id = (
                 str(raw_id).strip()
@@ -424,50 +586,122 @@ def build_variants(
             )
         return tuple(variants)
 
-    parsed_jitter = (
-        [parse_float_pair(token, "--jitter-scale") for token in jitter_scales]
-        if jitter_scales
-        else list(SIGN_PAIRS) if jitter_scales is not None
-        else [parse_float_pair(pair, "recommended jitter_scale") for pair in recommended_jitter]
-    )
-    parsed_mv = (
-        [parse_float_pair(token, "--mv-scale") for token in mv_scales]
-        if mv_scales
-        else list(SIGN_PAIRS) if mv_scales is not None
-        else [parse_float_pair(pair, "recommended motion_vector_scale") for pair in recommended_mv]
-    )
-    parsed_reverse_z: list[bool | None] = (
-        [parse_bool_token(token, "--reverse-z") for token in reverse_z_values]
-        if reverse_z_values
-        else [False, True] if reverse_z_values is not None
-        else [parse_bool_token(value, "recommended reverse_z") if value is not None else None for value in recommended_reverse_z]
-    )
-    parsed_flip_d = (
-        [parse_bool_token(token, "--flip-depth") for token in flip_depth_values]
-        if flip_depth_values
-        else [False, True] if flip_depth_values is not None
-        else [parse_bool_token(value, "recommended flip_depth") for value in recommended_flip]
-    )
-    parsed_exp: list[float | None] = (
-        [parse_positive_float(token, "--exposure") for token in exposures]
-        if exposures
-        else [None]
-    )
-    parsed_tonemap: list[bool | None] = (
-        [parse_bool_token(token, "--tonemap") for token in tonemap_values]
-        if tonemap_values
-        else [parse_bool_token(value, "recommended tonemap") if value is not None else None for value in recommended_tonemap]
-    )
-    parsed_cancellation = (
-        [parse_bool_token(value, "--mv-jitter-cancellation") for value in mv_jitter_cancellation_values]
-        if mv_jitter_cancellation_values else [False, True] if mv_jitter_cancellation_values is not None
-        else [parse_bool_token(value, "recommended cancellation") if value is not None else None for value in recommended_cancellation]
-    )
-    parsed_transpose = (
-        [parse_bool_token(value, "--transpose-view-projection") for value in transpose_view_projection_values]
-        if transpose_view_projection_values else [False, True] if transpose_view_projection_values is not None
-        else [parse_bool_token(value, "recommended transpose") if value is not None else None for value in recommended_transpose]
-    )
+    if jitter_scales:
+        parsed_jitter = [parse_float_pair(token, "jitter_scale") for token in jitter_scales]
+    elif jitter_scales is not None:
+        parsed_jitter = list(SIGN_PAIRS)
+    elif plan_jitter_effective:
+        parsed_jitter = [
+            parse_float_pair(pair, "recommended jitter_scale")
+            for pair in recommended_jitter
+            if pair is not None
+        ]
+    elif "jitter_scale" in ds_cfg:
+        parsed_jitter = [parse_float_pair(ds_cfg["jitter_scale"], "jitter_scale")]
+    else:
+        parsed_jitter = [(1.0, 1.0)]
+
+    if mv_scales:
+        parsed_mv = [parse_float_pair(token, "motion_vector_scale") for token in mv_scales]
+    elif mv_scales is not None:
+        parsed_mv = list(SIGN_PAIRS)
+    elif plan_mv_effective:
+        parsed_mv = [
+            parse_float_pair(pair, "recommended motion_vector_scale")
+            for pair in recommended_mv
+            if pair is not None
+        ]
+    elif "motion_vector_scale" in ds_cfg:
+        parsed_mv = [parse_float_pair(ds_cfg["motion_vector_scale"], "motion_vector_scale")]
+    else:
+        parsed_mv = [(1.0, 1.0)]
+
+    if reverse_z_values:
+        parsed_reverse_z: list[bool | None] = [parse_bool_token(token, "reverse_z") for token in reverse_z_values]
+    elif reverse_z_values is not None:
+        parsed_reverse_z = [False, True]
+    elif plan_revz_effective:
+        parsed_reverse_z = [
+            parse_bool_token(value, "recommended reverse_z") if value is not None else None
+            for value in recommended_reverse_z
+        ]
+    elif "reverse_z" in ds_cfg:
+        parsed_reverse_z = [bool(ds_cfg["reverse_z"])]
+    else:
+        parsed_reverse_z = [None]
+
+    if flip_depth_values:
+        parsed_flip_d = [parse_bool_token(token, "flip_depth") for token in flip_depth_values]
+    elif flip_depth_values is not None:
+        parsed_flip_d = [False, True]
+    elif plan_flip_effective:
+        parsed_flip_d = [
+            parse_bool_token(value, "recommended flip_depth")
+            for value in recommended_flip
+            if value is not None
+        ]
+    elif "flip_depth" in ds_cfg:
+        parsed_flip_d = [bool(ds_cfg["flip_depth"])]
+    else:
+        parsed_flip_d = [False]
+
+    if exposures:
+        parsed_exp: list[float | None] = [parse_positive_float(token, "exposure") for token in exposures]
+    elif plan_exp_effective:
+        parsed_exp = [
+            parse_positive_float(value, "recommended exposure") if value is not None else None
+            for value in recommended_exposure
+        ]
+    elif "exposure" in ds_cfg:
+        parsed_exp = [float(ds_cfg["exposure"])]
+    else:
+        parsed_exp = [None]
+
+    if tonemap_values:
+        parsed_tonemap: list[bool | None] = [parse_bool_token(token, "tonemap") for token in tonemap_values]
+    elif plan_tm_effective:
+        parsed_tonemap = [
+            parse_bool_token(value, "recommended tonemap") if value is not None else None
+            for value in recommended_tonemap
+        ]
+    elif "tonemap" in ds_cfg:
+        parsed_tonemap = [bool(ds_cfg["tonemap"])]
+    else:
+        parsed_tonemap = [None]
+
+    if mv_jitter_cancellation_values:
+        parsed_cancellation: list[bool | None] = [
+            parse_bool_token(value, "motion_vectors_jitter_cancellation")
+            for value in mv_jitter_cancellation_values
+        ]
+    elif mv_jitter_cancellation_values is not None:
+        parsed_cancellation = [False, True]
+    elif plan_cancel_effective:
+        parsed_cancellation = [
+            parse_bool_token(value, "recommended cancellation") if value is not None else None
+            for value in recommended_cancellation
+        ]
+    elif "motion_vectors_jitter_cancellation" in ds_cfg:
+        parsed_cancellation = [bool(ds_cfg["motion_vectors_jitter_cancellation"])]
+    else:
+        parsed_cancellation = [None]
+
+    if transpose_view_projection_values:
+        parsed_transpose: list[bool | None] = [
+            parse_bool_token(value, "transpose_view_projection")
+            for value in transpose_view_projection_values
+        ]
+    elif transpose_view_projection_values is not None:
+        parsed_transpose = [False, True]
+    elif plan_vp_effective:
+        parsed_transpose = [
+            parse_bool_token(value, "recommended transpose") if value is not None else None
+            for value in recommended_transpose
+        ]
+    elif "transpose_view_projection" in ds_cfg:
+        parsed_transpose = [bool(ds_cfg["transpose_view_projection"])]
+    else:
+        parsed_transpose = [None]
 
     combinations = list(
         itertools.product(
@@ -800,12 +1034,6 @@ def run_replay(
     output_root = request.output_dir.expanduser().resolve()
     if any(delimiter in str(path) for path in (dataset_root, output_root) for delimiter in (",", ";")):
         raise ReplayError("Dataset and output paths must not contain ',' or ';'; the sample --app-arg parser uses these delimiters")
-    for variant in request.variants:
-        if (
-            re.fullmatch(r"[A-Za-z0-9._-]+", variant.variant_id) is None
-            or variant.variant_id in (".", "..")
-        ):
-            raise ReplayError("variant_id must be a non-empty filename-safe directory name")
 
     sequence_json_path = dataset_root / f"{request.sequence}.json"
     if not sequence_json_path.is_file():
@@ -823,9 +1051,32 @@ def run_replay(
         if raw_sample == "auto"
         else raw_sample
     )
-    if sample != "nfru" and any(variant.transpose_view_projection is not None for variant in request.variants):
+    if request.variants is None:
+        dataset_config, dataset_config_path = read_dataset_config(dataset_root, sample=sample)
+        variants_to_run = build_variants(dataset_config=dataset_config)
+        merged_dataset_config_path: Path | None = dataset_config_path
+        ignored_dataset_config_path: Path | None = None
+    else:
+        variants_to_run = request.variants
+        raw_cfg_path = dataset_root / "config.json"
+        resolved_cfg_path = raw_cfg_path.resolve() if raw_cfg_path.exists() else None
+        if request.dataset_config_merged:
+            merged_dataset_config_path = resolved_cfg_path
+            ignored_dataset_config_path = None
+        else:
+            merged_dataset_config_path = None
+            ignored_dataset_config_path = resolved_cfg_path
+    if not variants_to_run:
+        raise ReplayError("At least one replay variant is required")
+    for variant in variants_to_run:
+        if (
+            re.fullmatch(r"[A-Za-z0-9._-]+", variant.variant_id) is None
+            or variant.variant_id in (".", "..")
+        ):
+            raise ReplayError("variant_id must be a non-empty filename-safe directory name")
+    if sample != "nfru" and any(variant.transpose_view_projection is not None for variant in variants_to_run):
         raise ReplayError("TransposeViewProjectionOnLoad applies only to NFRU replay")
-    if sample != "nfru" and any(variant.tonemap is not None for variant in request.variants):
+    if sample != "nfru" and any(variant.tonemap is not None for variant in variants_to_run):
         raise ReplayError("Tonemap applies only to NFRU replay")
     frames_meta = sequence_metadata.get("Frames")
     if not isinstance(frames_meta, list) or not frames_meta:
@@ -840,18 +1091,9 @@ def run_replay(
     default_reverse_z = sequence_metadata.get("ReverseZ")
     if default_reverse_z is not None and not isinstance(default_reverse_z, bool):
         raise ReplayError("Sequence metadata ReverseZ must be a boolean")
-    ignored_dataset_config = dataset_root / "config.json"
-    if ignored_dataset_config.exists():
-        print(
-            "WARNING: dataset config.json is not merged into generated variant configs; "
-            "request its settings explicitly through replay options or --batch-config.",
-            file=sys.stderr,
-        )
     default_cancellation = sequence_metadata.get("MotionVectorsJitterCancellation", False)
     if not isinstance(default_cancellation, bool):
         raise ReplayError("Sequence metadata MotionVectorsJitterCancellation must be a boolean")
-    if not request.variants:
-        raise ReplayError("At least one replay variant is required")
 
     if output_root == dataset_root or dataset_root in output_root.parents:
         raise ReplayError("--output-dir must be outside the dataset root to keep the dataset read-only")
@@ -905,7 +1147,7 @@ def run_replay(
             "Use a new --output-dir for each replay, including dry runs."
         ) from error
 
-    for variant in request.variants:
+    for variant in variants_to_run:
         variant_dir = variants_root / variant.variant_id
         variant_output_root = variant_dir / "output"
         try:
@@ -914,9 +1156,12 @@ def run_replay(
         except OSError as error:
             raise ReplayError(f"Cannot create replay variant directory {variant_dir}: {error}") from error
 
-        effective_variant = variant
-        if effective_variant.exposure is None and needs_default_exposure:
-            effective_variant = replace(variant, exposure=fallback_exposure)
+        used_default_exposure_fallback = variant.exposure is None and needs_default_exposure
+        effective_variant = (
+            replace(variant, exposure=fallback_exposure)
+            if used_default_exposure_fallback
+            else variant
+        )
 
         config_path = variant_dir / "config.json"
         config_path.write_text(
@@ -970,17 +1215,20 @@ def run_replay(
         for arg in app_args:
             cmd.extend(["--app-arg", arg])
 
+        manifest_params = effective_variant.to_manifest_parameters(
+            default_reverse_z,
+            default_cancellation,
+            True if sample == "nfru" else None,
+            dataset_exposure,
+            True if sample == "nfru" else None,
+        )
+
         if request.dry_run:
             variant_results.append(
                 {
                     "variant_id": variant.variant_id,
                     "status": "DRY_RUN",
-                    "parameters": effective_variant.to_manifest_parameters(
-                        default_reverse_z,
-                        default_cancellation,
-                        True if sample == "nfru" else None,
-                        dataset_exposure,
-                    ),
+                    "parameters": manifest_params,
                     "config_path": config_path.relative_to(variants_root).as_posix(),
                     "log_path": log_path.relative_to(variants_root).as_posix(),
                     "output_exr_dir": output_exr_dir.relative_to(variants_root).as_posix(),
@@ -1049,12 +1297,7 @@ def run_replay(
             {
                 "variant_id": variant.variant_id,
                 "status": "PASS" if passed else "FAIL",
-                "parameters": effective_variant.to_manifest_parameters(
-                    default_reverse_z,
-                    default_cancellation,
-                    True if sample == "nfru" else None,
-                    dataset_exposure,
-                ),
+                "parameters": manifest_params,
                 "config_path": config_path.relative_to(variants_root).as_posix(),
                 "log_path": log_path.relative_to(variants_root).as_posix(),
                 "output_exr_dir": output_exr_dir.relative_to(variants_root).as_posix(),
@@ -1107,7 +1350,8 @@ def run_replay(
         "frame_limit": request.frames,
         "available_frames": available_frames,
         "dataset_reverse_z": default_reverse_z,
-        "ignored_dataset_config": str(ignored_dataset_config) if ignored_dataset_config.exists() else None,
+        "dataset_config": str(merged_dataset_config_path) if merged_dataset_config_path is not None else None,
+        "ignored_dataset_config": str(ignored_dataset_config_path) if ignored_dataset_config_path is not None else None,
         "dataset_exposure": dataset_exposure,
         "input_color_space": input_color_space,
         "expected_saved_frames": expected_saved,

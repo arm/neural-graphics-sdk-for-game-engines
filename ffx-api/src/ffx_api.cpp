@@ -30,6 +30,8 @@
 #include <FidelityFX/host/ffx_error.h>
 #include <FidelityFX/host/ffx_types.h>
 #include <ffx_api/ffx_api.h>
+#include <ffx_api/ffx_framegeneration.h>
+#include <ffx_api/ffx_nss.h>
 
 #include <cstddef>
 
@@ -124,6 +126,11 @@ FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* 
     VERIFY(header != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
 
     VERIFY(IsExtensionChainValid(header), FFX_API_RETURN_ERROR_PARAMETER);
+
+    if (header->type == FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES || header->type == FFX_API_QUERY_DESC_TYPE_FG_PREREQUISITES)
+    {
+        VERIFY(context == nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+    }
 
     if (context == nullptr)
     {

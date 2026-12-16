@@ -65,6 +65,7 @@ typedef enum NssShaderPermutationOptions : uint32_t
     NSS_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR = (1 << 13),
     NSS_SHADER_PERMUTATION_LDR_MODE                = (1 << 14),
     NSS_SHADER_PERMUTATION_JITTER_MOTION_VECTORS   = (1 << 15),
+    NSS_SHADER_PERMUTATION_COMPACT_INPUTS          = (1 << 16),
 } NssShaderPermutationOptions;
 
 /// Debug view display modes for the NSS debug view pass.
@@ -177,6 +178,7 @@ typedef struct FfxNssContext_Private
     NssConstants             constants;                  ///< The constants used for the current dispatch. Setup and stored in host side.
     FfxDevice                device;
     FfxPipelineState         pipelineNssDepthScatter;                          ///< The pipeline state for the NSS depth scatter pass.
+    FfxPipelineState         pipelineNssCompactPrepare;                        ///< The optional fused fragment preparation/scatter pass.
     FfxPipelineState         pipelineNssDisocclusionMask;                      ///< The pipeline state for the NSS disocclusion mask pass.
     FfxPipelineState         pipelineNssPreprocess;                            ///< The pipeline state for the NSS preprocess pass.
     FfxPipelineState         pipelineNssDataGraph;                             ///< The pipeline state for the NSS data graph pass.

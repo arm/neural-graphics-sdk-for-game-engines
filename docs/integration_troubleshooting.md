@@ -140,7 +140,7 @@ Use this checklist to verify your NFRU integration is complete:
 - [ ] All inputs (`depth`, `motionVectors`, `presentColor`, `outputs`, camera parameters) use a **consistent screen-space coordinate system** (account for Android swapchain pre-rotation if applicable).
 - [ ] `reset = true` on frames with camera discontinuities (teleport, cut, level load).
 - [ ] Motion-vector and optical-flow candidates align in both time directions in the debug view.
-- [ ] Presentation logic paces generated and rendered frames and handles reset duplicates; the app owns swapchain pacing and latency.
+- [ ] Verify consistent frame pacing for generated and rendered frames, and handle reset duplicates.
 - [ ] GPU work is finished (e.g., `vkDeviceWaitIdle`) before calling `ffxDestroyContext`.
 - [ ] Recreate context when `renderSize`, `displaySize`, or the resolved `mvDepthSize` changes.
 

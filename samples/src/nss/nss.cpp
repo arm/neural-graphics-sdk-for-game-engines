@@ -149,6 +149,10 @@ void NSSSample::request_gpu_features(vkb::core::PhysicalDeviceC &gpu)
 	{
 		gpu.get_mutable_requested_features().shaderStorageImageExtendedFormats = true;
 	}
+	if (gpu.get_features().fragmentStoresAndAtomics)
+	{
+		gpu.get_mutable_requested_features().fragmentStoresAndAtomics = true;
+	}
 	// Synchronization2: NSS uses vkCmdPipelineBarrier2 for pipeline barriers
 	REQUEST_REQUIRED_FEATURE(gpu, VkPhysicalDeviceVulkan13Features, synchronization2);
 
@@ -188,6 +192,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	//   NSS_INPUT_COLOR_FORMAT : optional input override; takes precedence over NSS_COLOR_FORMAT
 	//   NSS_OUTPUT_COLOR_FORMAT : optional output/history override; takes precedence over NSS_COLOR_FORMAT
 	//   NSS_MANAGE_HISTORY : 0 (application provides outputTm1) or 1 (SDK manages history), default 0
+	//   NSS_COMPACT_INPUTS : fused fragment preparation/scatter for Mid/Low, default 0
 	//   NSS_DATASET_DIR : dataset root; enables dataset replay when non-empty
 	//   NSS_DATASET_SEQUENCE : dataset sequence ID, default 0000
 	//   NSS_CONFIG_PATH : optional config.json path override; defaults to <dataset_dir>/config.json
@@ -250,6 +255,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	// flag arguments
 	use_compute_path             = args.get_bool("NSS_USE_COMPUTE", use_compute_path);
 	nss_manage_history           = args.get_bool("NSS_MANAGE_HISTORY", nss_manage_history);
+	nss_compact_inputs           = args.get_bool("NSS_COMPACT_INPUTS", nss_compact_inputs);
 	has_nss_flags_override       = args.has("NSS_FLAGS");
 	const uint32_t compute_flags = FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE |
 	                               FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE;
@@ -262,6 +268,7 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 
 		// override flag config
 		nss_manage_history = (nss_context_flags & FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY) != 0;
+		nss_compact_inputs = (nss_context_flags & FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS) != 0;
 
 		const uint32_t selected_compute_flags = nss_context_flags & compute_flags;
 		if (selected_compute_flags != 0 && selected_compute_flags != compute_flags)
@@ -288,6 +295,12 @@ bool NSSSample::prepare(const vkb::ApplicationOptions &options)
 	                                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                                                          FFX_API_RESOURCE_STATE_PIXEL_READ,
 	                                                          FFX_API_RESOURCE_STATE_RENDER_TARGET};
+	if (use_compute_path && nss_compact_inputs)
+	{
+		// Compact preparation still reads inputs in a fragment pass.
+		frag_or_comp_config.input_read_stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		frag_or_comp_config.input_read_state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+	}
 
 	// ------------------Initial resolution------------------------------
 	size_t swapchain_count = get_render_context().has_swapchain() ? get_render_context().get_swapchain().get_images().size() : 1;
@@ -863,6 +876,8 @@ void NSSSample::create_nss_context(VkExtent2D display_size, VkExtent2D render_si
 
 		if (nss_manage_history)
 			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY;
+		if (nss_compact_inputs)
+			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS;
 
 		if (mode == Mode::Realtime || (dataset_loader && dataset_loader->uses_inverted_depth()))
 			nss_context_flags |= FFX_API_NSS_CONTEXT_FLAG_DEPTH_INVERTED;

@@ -125,7 +125,7 @@ void computeDebugView(FfxInt32x2 outputPos)
     case 8:
     {
         // 9th cell: dynamic mask TP1 blended onto the current-frame (TP1) colour.
-        FFX_MIN16_F3 colorTp1 = SampleCurrentBackbuffer(uv);
+        FFX_MIN16_F3 colorTp1 = HdrEnabled() ? FFX_MIN16_F3(HdrMap(SampleCurrentBackbufferLinear(uv))) : SampleCurrentBackbuffer(uv);
         FFX_MIN16_F  mask     = LoadDynamicMaskTp1(uv);
         FFX_MIN16_F3 overlay  = DynamicMaskOverlayColor();
         color.rgb             = mix(colorTp1, overlay, FFX_FRAMEINTERPOLATION_DEBUG_MASK_OVERLAY_STRENGTH * mask);

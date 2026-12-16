@@ -48,6 +48,8 @@
 
 #include <ffx_nss_depth_scatter_16bit_permutations.h>
 #include <ffx_nss_depth_scatter_permutations.h>
+#include <ffx_nss_compact_prepare_fs_permutations.h>
+#include <ffx_nss_compact_prepare_fs_16bit_permutations.h>
 
 #include <ffx_nss_disocclusion_mask_lq_fs_16bit_permutations.h>
 #include <ffx_nss_disocclusion_mask_lq_fs_permutations.h>
@@ -144,6 +146,7 @@ static FfxShaderBlob nssGetDisocclusionMaskLqPassPermutationBlobByIndex(uint32_t
     ffx_nss_disocclusion_mask_lq_fs_PermutationKey key;
 
     POPULATE_PERMUTATION_KEY(permutationOptions, key);
+    key.NSS_COMPACT_INPUTS = FFX_CONTAINS_FLAG(permutationOptions, NSS_SHADER_PERMUTATION_COMPACT_INPUTS);
     key.NSS_SUPPORT_TENSOR = FFX_CONTAINS_FLAG(permutationOptions, supportTensorBit);
 
 #if NSS_ENABLE_COMPUTE_JOB_STAGES
@@ -318,6 +321,25 @@ FfxErrorCode nssGetPermutationBlobByIndex(
 
     switch (passId)
     {
+    case FFX_NSS_PASS_COMPACT_PREPARE:
+    {
+        ffx_nss_compact_prepare_fs_PermutationKey key;
+        POPULATE_PERMUTATION_KEY(permutationOptions, key);
+        if (is16bit)
+        {
+            const int32_t index = g_ffx_nss_compact_prepare_fs_16bit_IndirectionTable[key.index];
+            FfxShaderBlob blob  = POPULATE_SHADER_BLOB_FFX(g_ffx_nss_compact_prepare_fs_16bit_PermutationInfo, index);
+            memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
+        }
+        else
+        {
+            const int32_t index = g_ffx_nss_compact_prepare_fs_IndirectionTable[key.index];
+            FfxShaderBlob blob  = POPULATE_SHADER_BLOB_FFX(g_ffx_nss_compact_prepare_fs_PermutationInfo, index);
+            memcpy(outShaderBlob, &blob, sizeof(FfxShaderBlob));
+        }
+        return FFX_OK;
+    }
+
     case FFX_NSS_PASS_DEPTH_SCATTER:
     {
         FfxShaderBlob blob = nssGetDepthScatterPassPermutationBlobByIndex(permutationOptions, is16bit);

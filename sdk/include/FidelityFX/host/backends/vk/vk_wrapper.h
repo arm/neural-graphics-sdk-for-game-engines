@@ -142,7 +142,7 @@ typedef struct VkFunctionTable
 /// @param [in] deviceContext The Vulkan device context containing device and related information.
 ///
 /// @return true if initialization was successful, false otherwise.
-bool InitVulkanWrapper(const VkDeviceContext& deviceContext);
+FFX_API bool InitVulkanWrapper(const VkDeviceContext& deviceContext);
 
 /// @brief Returns a reference to the singleton Vulkan function table
 /// @return Reference to VkFunctionTable containing all Vulkan function pointers
@@ -151,4 +151,4 @@ bool InitVulkanWrapper(const VkDeviceContext& deviceContext);
 /// @code
 /// VulkanWrapper().vkCreateRenderPass(device, &createInfo, nullptr, &renderPass);
 /// @endcode
-const VkFunctionTable& VulkanWrapper();
+FFX_API const VkFunctionTable& VulkanWrapper();

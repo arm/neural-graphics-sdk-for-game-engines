@@ -91,13 +91,13 @@ python build.py --clean -t Debug -b vk_linux_arm --vulkan-lib=/path/to/vulkan/in
 
 ```
 
-Windows shared-library builds compile the private API capture helpers into the
-test executable as well as the SDK DLL. This keeps capture tests available
-without exporting those internal helpers or requiring a static SDK build.
-`FFX_CAPTURE_ENABLED=OFF` omits both the capture suite and its private helpers.
-When `FFX_OUTPUT_ROOT` redirects the SDK DLL on Windows, the build also copies
-that DLL beside `bin/sdk_unit_test.exe` so the tests can run without adding
-the custom output root to `PATH`.
+Shared-library builds compile the private API capture helpers into the test
+executable as well as the SDK shared library. This keeps capture tests
+available without exporting those internal helpers or requiring a static SDK
+build. `FFX_CAPTURE_ENABLED=OFF` omits both the capture suite and its private
+helpers. When `FFX_OUTPUT_ROOT` redirects the SDK DLL on Windows, the build
+also copies that DLL beside `bin/sdk_unit_test.exe` so the tests can run
+without adding the custom output root to `PATH`.
 
 ## Run `./bin/sdk_unit_test`
 
@@ -131,6 +131,9 @@ By default, all tests from all suites run.
 # capture suite
 ./bin/sdk_unit_test --suite capture
 
+# Vulkan Layer suite
+./bin/sdk_unit_test --suite layer
+
 # run one suite / range of suites
 ./bin/sdk_unit_test --suite backend_vk
 ./bin/sdk_unit_test --suite-range 1:2
@@ -163,6 +166,12 @@ Notes:
   consolidated test executes all its named rows.
 - Image-output tests require completed dispatches and output readback on the
   selected device; a valid input frame or setup-only smoke run is not a pass.
+- The `layer` suite validates frame-pacing policy and, when built with
+  `FFX_BUILD_AS_DLL=ON` and `FFX_BUILD_NGLAYER=ON`, Vulkan Layer integration
+  with the shared SDK runtime. Static builds compile only the header-only
+  policy cases; device-capability checks still report `SKIP` when a required
+  Vulkan feature is unavailable.
+  Use `--list-tests --suite layer` to discover available cases.
 - Use `--select-device` to force a Vulkan implementation for all test execution subprocesses.
 - Default run output is sectioned into:
   - metadata banner (selected Vulkan backend, full parameters, SDK commit),

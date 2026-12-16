@@ -15,7 +15,7 @@ the SDK and samples. Sample-specific requirements are documented in the
 
 | Tool | Version | Scope |
 |-----------|-------------------|--------|
-| CMake | 3.23 through 3.31. | SDK and sample configuration and builds. |
+| CMake | 3.23 minimum; 3.23 through 3.31 validated. | SDK and sample configuration and builds. |
 | Ninja | 1.11.1 or later recommended. | Linux and Android builds. |
 | Vulkan SDK | 1.4.350.0 or later recommended. | Vulkan headers and shader build tools. |
 | Android NDK | 28.2.13676358. `build.py` uses Android API 33 by default. | Required for native Android AArch64 builds. |
@@ -41,9 +41,24 @@ The following versions have been validated for this release and are recommended 
 | Tools | Version | Source |
 |-----------|-------------------|--------|
 | Arm ML Emulation Layer for Vulkan | `v0.11.0` | [GitHub release](https://github.com/arm/ai-ml-emulation-layer-for-vulkan/releases/tag/release/v0.11.0) |
-| RenderDoc for Arm GPUs | `2026.5` | Included in [Arm Performance Studio](https://developer.arm.com/tools-and-software/arm-performance-studio#Downloads) |
+| RenderDoc for Arm GPUs | `2026.6` | Included in [Arm Performance Studio](https://developer.arm.com/tools-and-software/arm-performance-studio#Downloads) |
 
 Other versions may also work with the SDK, but have not been validated as part of this release.
+RenderDoc for Arm GPUs `2026.6` or later is recommended for NSS and NFRU capture and replay; earlier versions such as `2026.3` fail NFRU replay on Windows with `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`.
+
+## Hardware and Emulation Eligibility
+
+Choose the execution path based on whether your target GPU and Vulkan driver natively expose the Arm ML extensions (`VK_ARM_tensors`, `VK_ARM_data_graph`, and `VK_ARM_data_graph_optical_flow` for NFRU):
+
+| Target Environment | Execution Path | Requirements & Notes |
+|---|---|---|
+| **Mobile (Android AArch64)** | Native Arm GPU & Neural Accelerator | Requires Android 16+ with a Vulkan 1.3+ driver exposing `VK_ARM_tensors`, `VK_ARM_data_graph` (and `VK_ARM_data_graph_optical_flow` for NFRU), and `VK_EXT_shader_replicated_composites`. |
+| **Desktop (Windows 11 x64 / Linux x64)** | Vulkan ML Emulation Layer | Standard Vulkan 1.3+ desktop GPUs (NVIDIA, AMD, Intel) do not expose Arm ML extensions natively. Enable `VK_LAYER_ML_Graph_Emulation` and `VK_LAYER_ML_Tensor_Emulation` using the validated version in [External tools](#external-tools) (see [User Guide](user_guide.md#ml-emulation-layer-for-vulkan)). Emulation validates functional correctness and integration, not native Neural Accelerator performance. |
+
+**Tested Reference Configurations:**
+- **Linux x64:** Desktop discrete GPU (e.g., NVIDIA GeForce RTX 4070) with the validated Vulkan SDK ([Build Tool Versions](#build-tool-versions)) and Arm ML Emulation Layer ([External tools](#external-tools)), covering compute/offscreen/headless and WSI builds.
+- **Windows 11 x64:** Desktop discrete GPU with the [sample prerequisites](../samples/README.md#prerequisites), validated Vulkan SDK ([Build Tool Versions](#build-tool-versions)), and Arm ML Emulation Layer ([External tools](#external-tools)).
+- **Android AArch64:** Android 16 device with native Arm ML Vulkan driver support, built with the validated Android NDK ([Build Tool Versions](#build-tool-versions)).
 
 ## Vulkan Runtime Requirements
 
@@ -114,14 +129,15 @@ they are not requirements for every permutation.
 | `shaderInt16` | Selected NSS and NFRU shaders | Required whenever the selected shader declares `Int16`; includes NSS postprocess variants and some NFRU FP16 variants. This is a core `VkPhysicalDeviceFeatures` bit, separate from FP16 and 16-bit storage. | Application must enable. |
 | `storageBuffer8BitAccess` | Tensor buffer-alias paths | Required for selected SSBO shaders declaring `StorageBuffer8BitAccess`. Available in Vulkan 1.2 core features. | Application must enable. |
 | `shaderFloat16`, `storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess` | FP16 paths | Enable all three when physical-device capabilities cause the SDK to select FP16. Shader float16 is core in Vulkan 1.2; 16-bit storage is core in Vulkan 1.1. | Application must enable. |
-| `fragmentStoresAndAtomics` | NFRU fragment warp and preprocess | Required for the default build. If unsupported, use a library built with `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON` and select both `FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE` and `FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE`. | Application must enable for fragment paths. |
+| `fragmentStoresAndAtomics` | NFRU fragment warp/preprocess, NSS fragment buffer-alias writes, and opt-in NSS compact preparation | Required when a fragment shader writes storage buffers/images or performs storage atomics, including `FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS`. For NFRU without this feature, use a library built with `FRAMEINTERPOLATION_ENABLE_COMPUTE_JOB_STAGES=ON` and select both `FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE` and `FFX_API_FG_CONTEXT_FLAG_PRE_PROCESS_COMPUTE`. | Application must enable for these paths. |
 | `shaderStorageImageExtendedFormats` | Selected compute paths | Required by shaders declaring `StorageImageExtendedFormats`, including NSS compute preprocess/postprocess and NFRU compute warp variants when opted into the build. The actual image format must also support storage-image usage. NSS compute postprocess requires R11G11B10 optimal-tiling storage-image support even when debug view is omitted. | Application must enable; format support must be checked separately. |
 | `timelineSemaphore` | Frame-interpolation swapchain integration | Required when using the SDK's timeline-semaphore-based swapchain path; not a blanket requirement for manual NSS/NFRU dispatch. Available in Vulkan 1.2 core features. | On Vulkan 1.3+ devices that pass the ARM tensor/data-graph support gate, the NG layer adds the advertised `VK_KHR_timeline_semaphore` extension when missing, and injects `timelineSemaphore = VK_TRUE` when supported and no timeline or Vulkan 1.2 feature carrier was supplied. If the application supplies a carrier, it must enable the bit itself; the layer preserves its value. The layer does not provide unsupported capability. |
 
-NSS can select FP32 using `FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT`. This flag
-does not guarantee that the selected shaders are free of integer `Int16`
-operations or 8-bit storage requirements. NFRU does not expose a context flag
-to force FP32 when the backend reports FP16 support.
+NSS and NFRU can select FP32 shader permutations using
+`FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT` and
+`FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT`, respectively. These flags do not
+guarantee that the selected shaders are free of integer `Int16` operations or
+8-bit storage requirements.
 
 For native tensor access, also check `shaderTensorSupportedStages` for the
 selected compute or fragment stages. If a required integer or storage feature

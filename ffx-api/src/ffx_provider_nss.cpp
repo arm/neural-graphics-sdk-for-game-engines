@@ -82,6 +82,8 @@ static uint32_t ConvertContextFlagsNss(uint32_t apiFlags)
         outFlags |= FFX_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE;
     if (apiFlags & FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION)
         outFlags |= FFX_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
+    if (apiFlags & FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS)
+        outFlags |= FFX_NSS_CONTEXT_FLAG_COMPACT_INPUTS;
     return outFlags;
 }
 
@@ -394,6 +396,34 @@ ffxReturnCode_t ffxProvider_Nss::Query(ffxContext* context, ffxQueryDescHeader* 
         break;
     }
 #endif
+    case FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES:
+    {
+        VERIFY(context == nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+        auto* desc = reinterpret_cast<ffxApiQueryDescNssPrerequisites*>(header);
+        VERIFY(desc->pOutResult != nullptr, FFX_API_RETURN_ERROR_PARAMETER);
+        *desc->pOutResult = {};
+
+        FfxPhysicalDeviceCapabilities caps{};
+        TRY(GetBackendPhysicalDeviceCapabilities(header, &caps));
+
+        const bool fragmentViable = caps.fragmentStoresAndAtomicsSupported && (caps.fragmentSupportTensor || caps.storageBuffer8BitAccessSupported);
+#if NSS_ENABLE_COMPUTE_JOB_STAGES
+        const bool computeViable = caps.r11g11b10StorageImageSupported && (caps.computeSupportTensor || caps.storageBuffer8BitAccessSupported);
+#else
+        const bool     computeViable = false;
+#endif
+
+        *desc->pOutResult = EvaluateNeuralPrerequisites({
+            "NSS",
+            ffxLogComponentName(),
+            &caps,
+            fragmentViable,
+            computeViable,
+            false,
+            false,
+        });
+        break;
+    }
     default:
         ffxLogMessage(ffxLogComponentName(), FFX_MESSAGE_TYPE_ERROR, "unsupported NSS query descriptor");
         return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;

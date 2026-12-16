@@ -23,7 +23,7 @@
 # SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 # SPDX-License-Identifier: MIT
 
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.23)
 message(STATUS "Start configure ffx-api")
 message(STATUS "FFX_API_BACKEND=${FFX_API_BACKEND}")
 
@@ -127,8 +127,8 @@ endif()
 
 if(FFX_CAPTURE_ENABLED)
 	list(APPEND private_ffx_api ${private_ffx_api_capture})
-	if(UNIT_TEST AND WIN32 AND FFX_BUILD_AS_DLL)
-		# Capture tests need private provider helpers that are not DLL exports.
+	if(UNIT_TEST AND FFX_BUILD_AS_DLL)
+		# Capture tests need private provider helpers that are not shared-library exports.
 		target_sources(sdk_unit_test PRIVATE ${private_ffx_api_capture})
 	endif()
 endif()
@@ -138,7 +138,7 @@ file(GLOB public_ffx_api
 	${CMAKE_CURRENT_SOURCE_DIR}/include/ffx_api/*.hpp)
 
 if (FFX_GRAPHICS_API STREQUAL vk)
-	message(WARNING "Setting FFX_BACKEND_VK")
+	message(STATUS "Setting FFX_BACKEND_VK")
 	add_compile_definitions(FFXDLL_VERSION_API=VK)
 	set_property(DIRECTORY APPEND PROPERTY COMPILE_DEFINITIONS FFX_BACKEND_VK)
 
@@ -199,6 +199,22 @@ else()
 	add_library(${SDK_LIB_NAME} STATIC ${private_ffx_api} ${private_ffx_api_backend_vk} ${public_ffx_api} ${public_ffx_api_backend_vk})
 endif()
 
+if(FFX_CAPTURE_ENABLED AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+	set(_capture_visibility_targets ${SDK_LIB_NAME})
+	if(UNIT_TEST AND FFX_BUILD_AS_DLL AND TARGET sdk_unit_test)
+		list(APPEND _capture_visibility_targets sdk_unit_test)
+	endif()
+	set_source_files_properties(${private_ffx_api_capture}
+		TARGET_DIRECTORY ${_capture_visibility_targets}
+		PROPERTIES COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+	unset(_capture_visibility_targets)
+endif()
+
+option(FFXAPI_VALIDATION "Enable public API extension diagnostics" OFF)
+if(FFXAPI_VALIDATION)
+	target_compile_definitions(${SDK_LIB_NAME} PRIVATE FFXAPI_VALIDATION)
+endif()
+
 source_group("private_source" FILES ${private_ffx_api})
 source_group("public_source"  FILES ${public_ffx_api})
 
@@ -212,6 +228,8 @@ target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/include)
 target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src)
 target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/shared)
+target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/shared/runtime)
+target_compile_definitions(${SDK_LIB_NAME} PRIVATE NGFI_RUNTIME_EXPORTS)
 target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/components/frameinterpolation)
 target_include_directories(${SDK_LIB_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/components/opticalflow)
 target_compile_definitions(${SDK_LIB_NAME}
@@ -221,7 +239,7 @@ target_compile_definitions(${SDK_LIB_NAME}
 
 set(FFX_AUTO_COMPILE_SHADERS ON)
 add_subdirectory(../sdk sdk)
-target_link_libraries(${SDK_LIB_NAME} PRIVATE ffx_logging)
+target_link_libraries(${SDK_LIB_NAME} PRIVATE ffx_logging ${CMAKE_DL_LIBS})
 
 if(FFX_BUILD_AS_DLL AND FFX_GRAPHICS_API STREQUAL "vk" AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android" OR MINGW))
 	target_link_options(${SDK_LIB_NAME} PRIVATE
@@ -231,6 +249,10 @@ if(FFX_BUILD_AS_DLL AND FFX_GRAPHICS_API STREQUAL "vk" AND (CMAKE_SYSTEM_NAME ST
 		"LINKER:--exclude-libs,libSPIRV-Tools-lint.a"
 		"LINKER:--exclude-libs,libSPIRV-Tools-diff.a"
 		"LINKER:--exclude-libs,libSPIRV-Tools-reduce.a")
+	if(FFX_CAPTURE_ENABLED)
+		target_link_options(${SDK_LIB_NAME} PRIVATE
+			"LINKER:--exclude-libs,$<TARGET_FILE_NAME:arm_capture_${FFX_PLATFORM_NAME}>")
+	endif()
 endif()
 
 if(FFX_FI OR FFX_ALL)
@@ -267,6 +289,9 @@ endif()
 if (FFX_GRAPHICS_API STREQUAL vk)
 	find_package(Vulkan REQUIRED)
 	target_link_libraries(${SDK_LIB_NAME} PRIVATE Vulkan::Headers ffx_backend_vk_${FFX_PLATFORM_NAME})
+	if (ANDROID)
+		target_link_libraries(${SDK_LIB_NAME} PRIVATE log)
+	endif()
 else()
 	message(FATAL_ERROR "For now we only support vulkan backend.")
 endif()

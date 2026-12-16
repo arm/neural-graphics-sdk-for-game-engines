@@ -220,12 +220,16 @@ FfxInt32x2 ReflectPadCoord(FfxInt32x2 coord)
 FFX_MIN16_F3 LoadColourPreprocessPrev(float2 warp_uv)
 {
     FfxInt32x2 colour_size = PreprocessColourM1Size();
+    if (HdrEnabled())
+        return FFX_MIN16_F3(HdrMap(LoadPreprocessColourM1Linear(FfxInt32x2(floor(warp_uv * float2(colour_size))))));
     return LoadPreprocessColourM1Pixel(FfxInt32x2(floor(warp_uv * float2(colour_size))));
 }
 
 FFX_MIN16_F3 LoadColourPreprocessCur(float2 warp_uv)
 {
     FfxInt32x2 colour_size = PreprocessColourP1Size();
+    if (HdrEnabled())
+        return FFX_MIN16_F3(HdrMap(LoadPreprocessColourP1Linear(FfxInt32x2(floor(warp_uv * float2(colour_size))))));
     return LoadPreprocessColourP1Pixel(FfxInt32x2(floor(warp_uv * float2(colour_size))));
 }
 

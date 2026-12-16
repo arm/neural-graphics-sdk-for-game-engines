@@ -5,7 +5,7 @@
 NSS capture configuration, lifetime, synchronization, dataset layout, and
 replay constraints are documented in the [Dataset Capture guide](../Capture/Capture.md).
 
-Neural Super Sampling (NSS) is a temporal frame upscaling technique that improves visual fidelity by reconstructing high-resolution frames from lower-resolution inputs using a neural network running on the Arm Neural Engine.
+Neural Super Sampling (NSS) is a temporal frame upscaling technique that improves visual fidelity by reconstructing high-resolution frames from lower-resolution inputs using a neural network running on the Arm Neural Accelerator.
 
 The model is published by Arm on [Hugging Face](https://huggingface.co/Arm/neural-super-sampling).
 
@@ -65,7 +65,7 @@ Android. (Validated on Android 16)
 
 NSS executes a fixed pass sequence per dispatch:
 
-1. `DepthScatter`
+1. Clear reconstructed previous depth, then `DepthScatter` (or opt-in `CompactPrepareScatter`)
 2. `DisocclusionMask` (Balanced/Performance only)
 3. `Preprocess`
 4. `DataGraph`
@@ -73,15 +73,16 @@ NSS executes a fixed pass sequence per dispatch:
 6. `Postprocess`
 7. `DebugView` (optional)
 
-The table below summarizes each pass size, what it does, and when it is used.
+The table below summarizes each pass size, what it does, and when it is used (see [Terminology](../user_guide.md#terminology) for acronym definitions such as VGF, KPN, TOSA, and LUT).
 
 | Pass | Size | What it does | When it runs / backend selection |
 |------|----------------|---------------|----------------------------------|
-| `DepthScatter` | `depthScatterSize = renderSize / 2` (**Quality**) or `renderSize / 4` (**Balanced/Performance**). | Reconstructs previous-frame depth (`depth_tm1`) from current depth + motion vectors, used by temporal reprojection in preprocess. | Always runs. Currently compute path. |
+| `DepthScatter` | `depthScatterSize = renderSize / 2` (**Quality**) or `renderSize / 4` (**Balanced/Performance**). | Reconstructs previous-frame depth (`depth_tm1`) from current depth + motion vectors, used by temporal reprojection in preprocess. | Compute by default; replaced by `CompactPrepareScatter` when compact inputs are enabled. |
+| `CompactPrepareScatter` | `renderSize / 4`. | Fuses depth scatter with preparation of RG32F view-depth/range and RG16F motion textures for the disocclusion mask. | Opt-in fragment pass for Balanced/Performance only. The reconstructed-depth clear remains a separate required operation. |
 | `DisocclusionMask` | `depthScatterSize` (same size as `DepthScatter`). | Builds a low-resolution disocclusion mask used by half-resolution preprocess to stabilize mid/low quality temporal features. | Runs when quality mode is **Balanced** or **Performance** (`FFX_NSS_SHADER_QUALITY_MODE != QUALITY`). Uses the **same backend toggle as preprocess**: compute when `FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE` is enabled, otherwise fragment. |
 | `Preprocess` | `dataGraphSize = align8(renderSize)` (**Quality**) or `align8(renderSize / 2)` (**Balanced/Performance**). | Gathers history/color/depth/motion features, updates luma-derivative + nearest-depth-offset outputs, and writes model input tensor. | Always runs. Fragment by default; compute when `FFX_API_NSS_CONTEXT_FLAG_PRE_PROCESS_COMPUTE` is enabled. |
-| `DataGraph` | Padded `dataGraphSize`; width and height are rounded up to `FFX_NSS_RESOURCE_ALIGNMENT` (8) pixels, and the KPN tensor is `dataGraphSize / 4`. | Executes the neural network graph (HQ or Mid/Low variant) on the padded input tensor to produce KPN coefficients and temporal feedback tensor. | Always runs. Graph variant is selected by quality mode; see [Quality Presets](#quality-presets) for the per-mode VGF mapping. |
-| `GenerateOffsetLut` | `offsetLutSize = (groupsPerTile * Hr_x, Hr_y)`, where `(Hr_x, Hr_y)` are reduced output/input numerators and `groupsPerTile = 3` (**Quality**) or `1` (**Balanced/Performance**). | Generates ratio-specific packed offset LUT for non-2x scaling used by postprocess. | Runs only for non-2x upscaling ratios; skipped for exact 2x. Compute path. |
+| `DataGraph` | Padded `dataGraphSize`; width and height are rounded up to `FFX_NSS_RESOURCE_ALIGNMENT` (8) pixels, and the KPN (Kernel Predicting Network) tensor is `dataGraphSize / 4`. | Executes the quantized TOSA (Tensor Operator Set Architecture) neural network graph (HQ or Mid/Low variant) on the padded input tensor to produce KPN filter coefficients and a temporal feedback tensor. | Always runs. Graph variant is selected by quality mode; see [Quality Presets](#quality-presets) for the per-mode VGF (Vulkan Graph Format) mapping. |
+| `GenerateOffsetLut` | `offsetLutSize = (groupsPerTile * Hr_x, Hr_y)`, where `(Hr_x, Hr_y)` are reduced output/input numerators and `groupsPerTile = 3` (**Quality**) or `1` (**Balanced/Performance**). | Generates ratio-specific packed offset LUT (Lookup Table) for non-2x scaling used by postprocess. | Runs only for non-2x upscaling ratios; skipped for exact 2x. Compute path. |
 | `Postprocess` | `upscaleSize` (output resolution). | Applies KPN filtering, temporal resolve, and writes final upscaled output (and optional managed history). | Always runs. Fragment by default; compute when `FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE` is enabled. |
 | `DebugView` | `upscaleSize` (same size as `Postprocess`). | Produces debug visualization tiles for internal NSS signals/resources. | Requires `NSS_ENABLE_DEBUG_VIEW=ON` and `FFX_API_NSS_DISPATCH_FLAG_DRAW_DEBUG_VIEW`. Uses the same stage as postprocess. |
 
@@ -111,7 +112,8 @@ The SDK packages the NSS data graphs under
 Balanced and Performance intentionally share the same sparse-KPN VGF. Their
 difference is in the shader configuration, most visibly the history filter:
 Balanced keeps Catmull-Rom history resampling, while Performance uses bilinear
-history resampling.
+history resampling. To replace or customize the NSS `.vgf` models, see the
+[VGF custom model replacement guide](../vgf_model_replacement.md).
 
 See [Shader Variants and Extensions](#shader-variants-and-extensions) for the
 shader defines and detailed variants used by each quality mode.
@@ -145,7 +147,8 @@ filter path; for non-2x ratios, the LUT tap counts in the table apply.
 When creating context, provide a `FfxNssShaderQualityMode` as part of
 `FfxNssContextDescription`. Because the mode changes graph tensor dimensions
 and intermediate resource layouts, recreate the NSS context when changing the
-quality mode.
+quality mode. See [Choosing SDK configuration](../user_guide.md#choosing-sdk-configuration)
+for preset selection guidance.
 
 ### Upscaling Ratios
 
@@ -191,8 +194,7 @@ When doing the integration of the Arm NSS shaders there are some defines you nee
 - **FFX_GPU**. Needs to be defined globally when including the shader headers.
 - **FFX_GLSL**. Needs to be defined globally when including the shader headers. The logic will fallback to use the **GLSL** specific syntax (i.e types, resource declaration ...).
 
-The following table shows the shader mutators. Define them with valid values,
-except for the specialization constants described below. Shader selection is
+The following table shows the compile-time shader mutators. Shader selection is
 guided internally by **getPipelinePermutationFlags(...)** based on user flags
 and shader quality.
 | Define | Type | Description |
@@ -200,21 +202,21 @@ and shader quality.
 | REVERSE_Z | Bool | Whether the depth is reversed. |
 | RESAMPLE_BICUBIC | Bool | Whether to use bicubic filtering for the history texture. |
 | MANAGE_HISTORY | Bool | Whether to manage history textures by the SDK internally. |
-| USE_EXPOSURE_TEXTURE | Bool | When `1`, the pre/post-process shaders read `.x` from texel `(0, 0)` at mip level `0` of the user-provided exposure texture instead of the scalar value in the constant buffer. Selected internally when `FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE` is set. |
-| NSS_JITTER_MOTION_VECTORS | Bool | Cancel camera jitter from input motion vectors after conversion to render-pixel space. Selected by the context flag; defaults to `0`. |
-| NSS_LDR_MODE | Bool | Enable low-dynamic-range input and output handling. |
 | NSS_DEPTH_SCATTER_QUARTER_RES_INPUT | Bool | `1` for Balanced/Performance — scatter depth at quarter render resolution instead of half. |
 | NSS_PREPROCESS_HALF_RES_INPUT | Bool | `1` for Balanced/Performance — run preprocess at half input resolution. |
 | NSS_PACKED_NEAREST_OFFSET_QUAD | Bool | `1` for Balanced/Performance — pack four nearest-depth offsets into `rg8` instead of a single `r8` value. |
 | NSS_USE_SPARSE_2X2_FILTER | Bool | `1` for Balanced/Performance — use the 16-channel sparse 2x2 KPN filter; `0` for Quality uses the 36-channel full 6x6 kernel. |
 | NSS_USE_HISTORY_CATMULL | Bool | `1` for Quality/Balanced — use Catmull-Rom resampling for history; `0` for Performance uses bilinear history resampling. |
 
-The SDK's precompiled Vulkan shaders use specialization constants for
-`NSS_JITTER_MOTION_VECTORS`, `NSS_LDR_MODE`, and `USE_EXPOSURE_TEXTURE`.
-The built-in backend supplies their values when creating pipelines. Shader
-integrators may still define these names explicitly for compile-time variants.
-Custom backends using the SDK's precompiled blobs must provide the values as
-described in the [migration note](../migration_note.md#common-changes-since-111).
+The following settings use Vulkan specialization constants with a default of
+`0u`. The Vulkan backend sets their values from the corresponding context flags
+when creating pipelines.
+
+| Specialization constant | SpecId | Description |
+| -------- | ----- | ------- |
+| NSS_JITTER_MOTION_VECTORS | 0 | Cancel camera jitter from input motion vectors after conversion to render-pixel space. |
+| NSS_LDR_MODE | 1 | Enable low-dynamic-range input and output handling. |
+| USE_EXPOSURE_TEXTURE | 2 | When `1`, the pre/post-process shaders read `.x` from texel `(0, 0)` at mip level `0` of the user-provided exposure texture instead of the scalar value in the constant buffer. Selected internally when `FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE` is set. |
 
 
 ### Placement in the frame
@@ -272,7 +274,7 @@ Beyond texture resources, NSS requires the application to provide additional sca
 | `renderSize` | `FfxApiDimensions2D` | The resolution at which the current frame was rendered. Must match the input texture resources (`color`, `depth`, `motionVectors`). |
 | `upscaleSize` | `FfxApiDimensions2D` | The target upscaling resolution. Must match the output texture resources (`output`, `outputTm1`, `debugViews`). |
 | `cameraNear` | `float` | The distance to the near plane of the camera (for depth reprojection). |
-| `cameraFar` | `float` | The distance to the far plane of the camera (for depth reprojection). |
+| `cameraFar` | `float` | The distance to the far plane of the camera (for depth reprojection). Used only for non-infinite depth; ignored when `FFX_API_NSS_CONTEXT_FLAG_DEPTH_INFINITE` is set. |
 | `cameraFovAngleVertical` | `float` | The camera's vertical field-of-view angle, expressed in radians (for depth reprojection). |
 | `exposure` | `float` | The scalar exposure value used for tonemapping HDR color to SDR for model input when `FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE` is not set; ignored when the flag is set. Should be positive and match the application's tonemapping exposure for consistency. See [Providing exposure value](#providing-exposure-value) for guidance. |
 | `motionVectorScale` | `FfxApiFloatCoords2D` | Scale factors applied to motion vectors to convert them to screen-space pixel offsets. For UV-space vectors where `1.0` spans the full render extent, use the render width and height. Convert raw NDC deltas to UV displacement first by multiplying them by `0.5`. |
@@ -298,11 +300,11 @@ void WriteUpsampledColour(int32_t2 pixel, half3 colour)
     ...
 }
 ```
-The workaround is disabled by default as it will introduce extra overhead to the postprocess shader. We recommend to keep it disabled for best perforamnce unless the artifacts is observed.
+The workaround is disabled by default as it will introduce extra overhead to the postprocess shader. We recommend to keep it disabled for best performance unless the artifacts are observed (see [Choosing SDK configuration](../user_guide.md#choosing-sdk-configuration)).
 
 By default, NSS expects the application to provide both the low-resolution input color and the high-resolution history texture (`outputTm1`). This approach differs from traditional techniques like FSR. Most applications can efficiently manage history using ring-buffer mechanisms, making it straightforward to retain the previous frame's upscaled result without incurring the cost of an explicit copy operation. This design choice improves overall performance.
 
-Future work may support ASR as a fallback for NSS. ASR is not currently available as an NSS fallback.
+Future work may support Arm Accuracy Super Resolution (Arm ASR, a shader-based temporal upscaler that does not require Vulkan ML extensions) as a fallback for NSS. Arm ASR is not currently available as an NSS fallback.
 
 Alternatively, if the application cannot conveniently manage history externally, set the `FFX_API_NSS_CONTEXT_FLAG_MANAGE_HISTORY` flag during context creation. When enabled, the SDK automatically manages history ping-ponging: it copies the current frame's upscaled output and provides it as history input for the subsequent frame, eliminating the need for manual history management at the cost of internal copy overhead.
 
@@ -613,13 +615,27 @@ flags: These flags are defined in "enum [`FfxApiCreateContextNssFlags`](../../ff
 | FFX_API_NSS_CONTEXT_FLAG_POST_PROCESS_COMPUTE | Use the compute path for postprocess and, if built, debug view. When unset, these passes use the fragment path by default. Compute postprocess requires physical R11G11B10 optimal-tiling storage-image support and enabled Vulkan `shaderStorageImageExtendedFormats`; context creation rejects devices without the physical support. |
 | FFX_API_NSS_CONTEXT_FLAG_EXPOSURE_TEXTURE | Read exposure from the caller-provided floating-point `exposureTexture` instead of scalar `exposure`. A 1x1 texture is recommended; larger textures are supported, but only mip `0`, texel `(0, 0)`, channel `.x` is read. The texture must be supplied each dispatch. |
 | FFX_API_NSS_CONTEXT_FLAG_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION | Select the shader variant that cancels camera jitter from motion vectors. Leave unset for motion vectors that already exclude jitter. |
+| FFX_API_NSS_CONTEXT_FLAG_COMPACT_INPUTS | Opt into fused fragment preparation/scatter for Balanced/Performance. Requires render dimensions of at least four, `R16G16_FLOAT` input motion, and enabled Vulkan `fragmentStoresAndAtomics`. Quality mode is rejected rather than silently switching paths. |
+
+Compact inputs are disabled by default and allocate two additional textures at
+`renderSize / 4`. Prepared depth uses RG32F; prepared motion uses RG16F with
+FP16 shader permutations, or RG32F when `DISABLE_16BIT` is set or the device
+falls back to FP32. These textures total 12 bytes per texel for FP16 or 16 bytes
+for FP32 before allocation alignment; the caller's motion input remains RG16F
+in both cases. The device must support two fragment color outputs, the selected
+sampled RG32F/RG16F color attachments, and R32_UINT storage-image atomics.
+Context creation rejects unsupported device capabilities; dispatch rejects
+other motion formats to avoid introducing an
+extra motion-precision conversion. The prepare pass remains fragment-based
+even when compute preprocess/postprocess are selected. Validate image quality
+and performance for the intended integration before enabling this option.
 
 The preprocess and postprocess compute flags can be set independently. Either
 flag requires a library built with `NSS_ENABLE_COMPUTE_JOB_STAGES=ON`; context
 creation rejects compute flags in the [default build](../user_guide.md#optional-shader-stages).
 Disabling debug view does not disable compute postprocess.
 
-The FP16 path uses 16-bit resources and FP16 shader permutations for internal NSS processing, reducing precision in intermediate values relative to FP32. This can change output rounding; bit-exact equivalence is not guaranteed. Applications with stricter precision requirements can set `FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT` to select FP32.
+The FP16 path uses 16-bit resources and FP16 shader permutations for internal NSS processing, reducing precision in intermediate values relative to FP32. This can change output rounding; bit-exact equivalence is not guaranteed. Applications with stricter precision requirements or without 16-bit Vulkan device features enabled can set `FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT` to select FP32 (see [Choosing SDK configuration](../user_guide.md#choosing-sdk-configuration)).
 
 NSS does not promise bit-identical output across devices, drivers, shader
 compilers, precision paths, or execution modes. Validate image quality with
@@ -634,10 +650,11 @@ NSS provides the following query types:
 
 | Query type | Data structure | Description |
 |------------|----------------|----------|
-| [`FFX_API_QUERY_DESC_TYPE_NSS_GETJITTERPHASECOUNT`](../../ffx-api/include/ffx_api/ffx_nss.h#L116) | ffxApiQueryDescNssGetJitterPhaseCount | Get jitter phase count. |
-| [`FFX_API_QUERY_DESC_TYPE_NSS_GETJITTEROFFSET`](../../ffx-api/include/ffx_api/ffx_nss.h#L128) | ffxApiQueryDescNssGetJitterOffset | Get jitter offset for specific index. |
-| [`FFX_API_QUERY_DESC_TYPE_NSS_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L141) | ffxApiQueryDescNssGetGPUMemoryUsage | Get GPU memory usage tracked by the NSS context. |
-| [`FFX_API_QUERY_DESC_TYPE_NSS_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L151) | ffxApiQueryDescNssGetCPUMemoryUsage | Get current and peak CPU heap memory requested through the NSS context's tracked allocator. |
+| [`FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES`](../../ffx-api/include/ffx_api/ffx_nss.h#L186) | ffxApiQueryDescNssPrerequisites | Query physical-device baseline prerequisites without a context. |
+| [`FFX_API_QUERY_DESC_TYPE_NSS_GETJITTERPHASECOUNT`](../../ffx-api/include/ffx_api/ffx_nss.h#L139) | ffxApiQueryDescNssGetJitterPhaseCount | Get jitter phase count. |
+| [`FFX_API_QUERY_DESC_TYPE_NSS_GETJITTEROFFSET`](../../ffx-api/include/ffx_api/ffx_nss.h#L151) | ffxApiQueryDescNssGetJitterOffset | Get jitter offset for specific index. |
+| [`FFX_API_QUERY_DESC_TYPE_NSS_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L163) | ffxApiQueryDescNssGetGPUMemoryUsage | Get GPU memory usage tracked by the NSS context. |
+| [`FFX_API_QUERY_DESC_TYPE_NSS_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L173) | ffxApiQueryDescNssGetCPUMemoryUsage | Get current and peak CPU heap memory requested through the NSS context's tracked allocator. |
 
 If context is null, query operates on any global state. For example, to query a provider ID:
 
@@ -657,6 +674,31 @@ versionQuery.versionNames = versionNames.data();
 ffxQuery(nullptr, &versionQuery.header); //Null context pointer
 ```
 
+To query whether a physical device meets NSS baseline prerequisites before creating a `VkDevice` or NSS context:
+
+```cpp
+FfxApiPrerequisiteResult prereq{};
+ffx::QueryDescNssPrerequisites queryDesc{};
+queryDesc.pOutResult = &prereq;
+
+ffx::QueryBackendVKPrerequisitesDesc backendPrereq{};
+backendPrereq.vkInstance = getVulkanInstance();
+backendPrereq.vkPhysicalDevice = getVulkanPhysicalDevice();
+backendPrereq.vkGetInstanceProcAddr = vkGetInstanceProcAddr; //vulkan function pointer
+backendPrereq.instanceApiVersion = appApiVersion; // 0 uses physicalDevice apiVersion
+
+ffx::ReturnCode retCode = ffx::Query(queryDesc, backendPrereq);
+```
+
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_NSS_PREREQUISITES`](../../ffx-api/include/ffx_api/ffx_nss.h#L186) by `ffx::QueryDescNssPrerequisites`, and `backendPrereq.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_BACKEND_VK_PREREQUISITES`](../../ffx-api/include/ffx_api/vk/ffx_api_vk.h#L56) by `ffx::QueryBackendVKPrerequisitesDesc`. `prereq` reports the baseline capability status:
+
+| Field | Description |
+|-------|-------------|
+| `support` | One of `FfxApiPrerequisiteSupport`: `UNSUPPORTED` (`0`), `SUPPORTED` (`1`), or `PARTIAL` (`2` when runnable with FP32 fallback or explicit compute stage flags). |
+| `reasons` | Bitwise OR of `FfxApiPrerequisiteReasonFlags` identifying unmet or degraded categories; `0` when `SUPPORTED`. |
+
+Descriptors and handles are not retained after `ffx::Query` returns, and concurrent queries are thread-safe. Set `instanceApiVersion` to the application's Vulkan instance version (pass `VK_API_VERSION_1_0` if `VkApplicationInfo::apiVersion` was `0`, which is rejected as below the Vulkan 1.1 instance minimum), or `0` when the host cannot query the instance version; the physical device itself requires Vulkan 1.3 or later, while Vulkan 1.1/1.2 instances on Vulkan 1.3+ GPUs are probed via KHR extension structures. Unmet or `PARTIAL` prerequisites emit a `WARNING` record to the [built-in sink](../user_guide.md#diagnostics-and-memory); `SUPPORTED` emits an `INFO` record (auxiliary data-graph dependencies such as `VK_EXT_shader_replicated_composites` and `VK_KHR_deferred_host_operations` are logged at `INFO` rather than gating support so desktop emulation layers remain supported). This query inspects physical-device capabilities only and does not verify which extensions or features are enabled on a `VkDevice`; enable the required configuration during device creation as described in the [compatibility matrix](../compatibility_matrix.md#vulkan-runtime-requirements).
+
 To query NSS's internal GPU memory usage after creating the NSS context:
 
 ```cpp
@@ -666,7 +708,7 @@ queryDesc.gpuMemoryUsageNss = &vramUsage;
 ffx::ReturnCode retCode = ffx::Query(m_nssContext, queryDesc);
 ```
 
-`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_NSS_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L150) by `ffx::QueryDescNssGetGPUMemoryUsage`. `vramUsage` contains the effect and backend resources in bytes:
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_NSS_GPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L163) by `ffx::QueryDescNssGetGPUMemoryUsage`. `vramUsage` contains the effect and backend resources in bytes:
 
 | Field | Description |
 |-------|-------------|
@@ -690,7 +732,7 @@ queryDesc.cpuMemoryUsageNss = &heapUsage;
 ffx::ReturnCode retCode = ffx::Query(m_nssContext, queryDesc);
 ```
 
-`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_NSS_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L160) by `ffx::QueryDescNssGetCPUMemoryUsage`. `heapUsage` contains CPU heap bytes requested through the NSS context's tracked allocator:
+`queryDesc.header.type` is initialized to [`FFX_API_QUERY_DESC_TYPE_NSS_CPU_MEMORY_USAGE`](../../ffx-api/include/ffx_api/ffx_nss.h#L173) by `ffx::QueryDescNssGetCPUMemoryUsage`. `heapUsage` contains CPU heap bytes requested through the NSS context's tracked allocator:
 
 | Field | Description |
 |-------|-------------|

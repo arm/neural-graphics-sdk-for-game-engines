@@ -12,6 +12,7 @@ from .runner import (
     parse_bool_token,
     parse_float_pair,
     parse_positive_float,
+    read_dataset_config,
     run_replay,
     verify_replay_log,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "parse_bool_token",
     "parse_float_pair",
     "parse_positive_float",
+    "read_dataset_config",
     "run_replay",
     "verify_replay_log",
 ]

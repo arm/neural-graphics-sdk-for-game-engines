@@ -33,6 +33,7 @@ endif()
 
 target_compile_definitions(ffx_spdlog PUBLIC FMT_USE_EXCEPTIONS=0 SPDLOG_NO_EXCEPTIONS)
 if(MSVC)
+    string(REGEX REPLACE "/EH[a-z-]+" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     target_compile_options(ffx_spdlog PRIVATE /EHs-c-)
     target_compile_definitions(ffx_spdlog PRIVATE _HAS_EXCEPTIONS=0)
 else()

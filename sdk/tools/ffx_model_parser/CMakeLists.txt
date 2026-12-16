@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright 2025 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-FileCopyrightText: Copyright 2025-2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
 # SPDX-License-Identifier: MIT
 
 cmake_minimum_required(VERSION 3.17)
@@ -19,7 +19,7 @@ endif()
 
 project(Model_Parser)
 
-if(WIN32)
+if(MSVC)
 	# Check for Visual Studio 2019's build tooling
 	if(MSVC_TOOLSET_VERSION VERSION_LESS 142)
 		message(FATAL_ERROR "Cannot find MSVC toolset version 142 or greater. Please make sure Visual Studio 2019 or newer installed")

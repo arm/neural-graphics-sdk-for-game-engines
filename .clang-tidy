@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+---
+# Curated clang-tidy configuration for C/C++17 static analysis.
+# Formatting is enforced separately by .clang-format; checks here focus on
+# correctness, memory/lifetime safety, performance, and C++17 idioms while
+# omitting modernization/assertion rewrites (such as modernize-use-nullptr,
+# modernize-use-bool-literals, and misc-static-assert) that could suggest
+# C++-only syntax in C-compatible public API headers included by C++ sources.
+# False positives on specific constructs must use narrow inline
+# // NOLINTNEXTLINE(<check-name>): <reason> suppressions rather than global
+# check exclusions.
+Checks: >
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-osx.*,
+  concurrency-*,
+  bugprone-*,
+  performance-*,
+  modernize-avoid-bind,
+  modernize-make-shared,
+  modernize-make-unique,
+  modernize-use-emplace,
+  modernize-use-equals-default,
+  modernize-use-equals-delete,
+  modernize-use-override,
+  misc-new-delete-overloads,
+  misc-non-copyable-objects,
+  misc-redundant-expression,
+  misc-throw-by-value-catch-by-reference,
+  misc-unconventional-assign-operator,
+  readability-delete-null-pointer,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  readability-suspicious-call-argument
+# Generated from FIRST_PARTY_PREFIXES in scripts/run_clang_tidy.py (verified at runtime and in unit tests).
+HeaderFilterRegex: '(^|[/\\])(ffx-api[/\\]include[/\\]ffx_api|ffx-api[/\\]src|sdk[/\\]include[/\\]FidelityFX[/\\]host|sdk[/\\]src[/\\]backends[/\\]shared|sdk[/\\]src[/\\]backends[/\\]vk|sdk[/\\]src[/\\]capture|sdk[/\\]src[/\\]components|sdk[/\\]src[/\\]shared|sdk[/\\]tools[/\\]capture|sdk[/\\]tools[/\\]ffx_model_parser[/\\]src|sdk[/\\]tools[/\\]ffx_shader_compiler[/\\]src|layer|unit_test|samples[/\\]src|samples[/\\]tests)[/\\]'
+FormatStyle: none
+UseColor: false

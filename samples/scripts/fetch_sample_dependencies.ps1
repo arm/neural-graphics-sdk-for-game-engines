@@ -14,12 +14,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+# SPDX-License-Identifier: MIT
+
 # Fetch the external repositories required to build the samples.
 #
 # Each dependency listed in samples/third_party/manifest.tsv is partially
 # cloned and sparse-checked-out to the directories listed in
 # samples/third_party/sparse.tsv, so only the files needed by the sample
 # build are materialized.
+# Use -SkipAssets when only third-party source code is needed for scanning.
+
+[CmdletBinding()]
+param(
+    [switch]$SkipAssets
+)
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -58,6 +67,14 @@ foreach ($row in Import-Csv -LiteralPath $sparsePath -Delimiter "`t") {
 }
 
 foreach ($entry in Import-Csv -LiteralPath $manifestPath -Delimiter "`t") {
+    if ([string]::IsNullOrWhiteSpace($entry.path)) {
+        continue
+    }
+    $normalizedPath = $entry.path.Replace('\', '/').TrimEnd('/')
+    if ($SkipAssets -and $normalizedPath -eq "samples/assets") {
+        continue
+    }
+
     $target = Join-Path $repoRoot $entry.path
     Write-Host "==> $($entry.path) @ $($entry.commit)"
 
@@ -69,8 +86,10 @@ foreach ($entry in Import-Csv -LiteralPath $manifestPath -Delimiter "`t") {
         Invoke-Git clone --filter=blob:none --no-checkout $entry.url $target
     }
 
-    $patterns = Get-SparsePatterns -RelativePath $entry.path -SparsePaths $sparsePaths[$entry.path]
-    Invoke-Git -C $target sparse-checkout set --no-cone @patterns
+    $patterns = @(Get-SparsePatterns -RelativePath $entry.path -SparsePaths $sparsePaths[$entry.path])
+    if ($patterns.Count -gt 0) {
+        Invoke-Git -C $target sparse-checkout set --no-cone @patterns
+    }
     # Existing dependency clones may contain stale or locally-created tags.
     # These clones mirror the manifest remotes, so remote tags should win.
     Invoke-Git -C $target fetch --tags --force origin

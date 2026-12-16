@@ -137,18 +137,30 @@ inline const char *read_config(const nlohmann::json &root, Config &config)
 
 struct DepthSettings
 {
-	bool depth_inverted{false};
-	bool flip_depth{false};
+	bool                depth_inverted{false};
+	bool                flip_depth{false};
+	std::optional<bool> depth_infinite{};
 };
 
-// Resolves effective SDK depth_inverted state and EXR depth-pixel flip action.
-// When config.override_reverse_z is true, ReverseZ is independent of FlipDepth;
-// when omitted, FlipDepth preserves legacy sequence.ReverseZ XOR FlipDepth.
+// Resolves effective SDK depth_inverted state, EXR depth-pixel flip action,
+// and optional sequence-level DepthInfinite declaration. When
+// config.override_reverse_z is true, ReverseZ is independent of FlipDepth; when
+// omitted, FlipDepth preserves legacy sequence.ReverseZ XOR FlipDepth.
 inline const char *resolve_depth_settings(const nlohmann::json &sequence_root,
                                           const Config         &config,
                                           DepthSettings        &settings)
 {
 	settings.flip_depth = config.flip_depth;
+	if (sequence_root.contains("DepthInfinite"))
+	{
+		if (!sequence_root.at("DepthInfinite").is_boolean())
+			return "sequence DepthInfinite must be boolean";
+		settings.depth_infinite = sequence_root.at("DepthInfinite").get<bool>();
+	}
+	else
+	{
+		settings.depth_infinite = std::nullopt;
+	}
 	if (config.override_reverse_z)
 	{
 		settings.depth_inverted = config.reverse_z;
@@ -158,6 +170,62 @@ inline const char *resolve_depth_settings(const nlohmann::json &sequence_root,
 		return "sequence ReverseZ must be boolean";
 	const bool base_rev_z   = sequence_root.value("ReverseZ", false);
 	settings.depth_inverted = base_rev_z ^ config.flip_depth;
+	return nullptr;
+}
+
+// Resolves per-frame camera_far and infinite-depth state. Authoritative
+// DepthInfinite=true sets infinite depth regardless of CameraFarPlane/FarPlane;
+// DepthInfinite=false requires a positive finite CameraFarPlane (or FarPlane
+// fallback); omitted DepthInfinite preserves legacy negative-far inference.
+inline const char *resolve_camera_far(const nlohmann::json &sequence_root,
+                                      const nlohmann::json &frame,
+                                      std::optional<bool>   declared_depth_infinite,
+                                      float                &camera_far,
+                                      bool                 &frame_depth_infinite)
+{
+	if (declared_depth_infinite.has_value() && *declared_depth_infinite)
+	{
+		camera_far           = (std::numeric_limits<float>::max)();
+		frame_depth_infinite = true;
+		return nullptr;
+	}
+
+	const nlohmann::json *far_json = nullptr;
+	if (frame.contains("CameraFarPlane"))
+		far_json = &frame.at("CameraFarPlane");
+	else if (sequence_root.contains("FarPlane"))
+		far_json = &sequence_root.at("FarPlane");
+
+	if (far_json == nullptr)
+	{
+		if (declared_depth_infinite.has_value())
+			return "finite depth requires positive CameraFarPlane or FarPlane";
+		camera_far           = (std::numeric_limits<float>::max)();
+		frame_depth_infinite = true;
+		return nullptr;
+	}
+
+	if (!far_json->is_number())
+		return "CameraFarPlane/FarPlane must be numeric";
+
+	const float raw_far = far_json->get<float>();
+	if (!std::isfinite(raw_far))
+		return "CameraFarPlane/FarPlane must be finite";
+
+	if (raw_far < 0.0f)
+	{
+		if (declared_depth_infinite.has_value() && !*declared_depth_infinite)
+			return "negative CameraFarPlane/FarPlane conflicts with DepthInfinite=false";
+		camera_far           = (std::numeric_limits<float>::max)();
+		frame_depth_infinite = true;
+		return nullptr;
+	}
+
+	if (raw_far <= 0.0f)
+		return "finite depth requires positive CameraFarPlane or FarPlane";
+
+	camera_far           = raw_far;
+	frame_depth_infinite = false;
 	return nullptr;
 }
 

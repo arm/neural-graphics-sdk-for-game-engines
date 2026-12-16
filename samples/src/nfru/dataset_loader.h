@@ -45,6 +45,7 @@ struct NFRUFrameParams
 	float motion_vector_scale_x{0.0f};
 	float motion_vector_scale_y{0.0f};
 	float view_space_to_meters_factor{1.0f};
+	float exposure{1.0f};
 };
 
 // Loads sequence metadata and one color/depth/motion staging triplet per
@@ -55,7 +56,11 @@ class NFRUDatasetLoader
 	bool init(vkb::core::DeviceC &device,
 	          const std::string &dataset_dir, const std::string &dataset_sequence,
 	          uint32_t swapchain_count, const std::string &config_path = "",
-	          std::optional<float> scale_factor = std::nullopt);
+	          std::optional<float> scale_factor = std::nullopt, bool hdr_enabled = false,
+	          std::optional<float> exposure_override  = std::nullopt,
+	          std::optional<float> alternate_exposure = std::nullopt,
+	          VkFormat             hdr_color_format   = VK_FORMAT_R16G16B16A16_SFLOAT,
+	          float                pq_reference_white_nits = 0.0f);
 
 	uint64_t total_frames() const;
 	int      interpolated_source_frame(int frame_index) const;
@@ -74,6 +79,8 @@ class NFRUDatasetLoader
 	bool               uses_inverted_depth() const;
 	bool               uses_infinite_far() const;
 	bool               uses_motion_vectors_jitter_cancellation() const;
+	VkFormat           get_color_format() const;
+	bool               uses_tonemap() const;
 
   private:
 	struct Config : vkb::sample::dataset::Config
@@ -105,11 +112,15 @@ class NFRUDatasetLoader
 	};
 
 	std::vector<FrameMetadata> frames_;
-	float                      frame_rate_hz_  = 60.0f;
-	bool                       depth_inverted_ = false;
-	bool                       depth_infinite_ = false;
+	float                      frame_rate_hz_                      = 60.0f;
+	bool                       depth_inverted_                     = false;
+	bool                       depth_infinite_                     = false;
 	bool                       motion_vectors_jitter_cancellation_ = false;
 	Config                     config_{};
+	bool                       hdr_enabled_{false};
+	VkFormat                   hdr_color_format_{VK_FORMAT_R16G16B16A16_SFLOAT};
+	float                      pq_reference_white_nits_{0.0f};
+	float                      source_pq_reference_white_nits_{0.0f};
 
 	std::string ratio_dir_;
 	std::string color_dir_;

@@ -6,12 +6,76 @@ With the Arm Neural Graphics SDK, you can combine neural network inference with 
 
 ## Table of contents
 
-1. [Component overview](#component-overview)
-2. [Documentation](#documentation)
-3. [Neural Graphics Development Kit](#neural-graphics-development-kit)
-4. [Limitations](#limitations)
-5. [License](#license)
-6. [Trademarks and copyrights](#trademarks-and-copyrights)
+1. [Quick Start](#quick-start)
+2. [Component overview](#component-overview)
+3. [Documentation](#documentation)
+4. [Neural Graphics Development Kit](#neural-graphics-development-kit)
+5. [Limitations](#limitations)
+6. [License](#license)
+7. [Trademarks and copyrights](#trademarks-and-copyrights)
+
+---
+
+## Quick Start
+
+### What NSS and NFRU do for your engine
+
+The SDK provides two independent Vulkan neural-rendering components that integrate into custom game engines:
+
+- **NSS (Neural Super Sampling):** Upscales low-resolution jittered color frames to display resolution using temporal history, depth, and motion vectors.
+- **NFRU (Neural Frame Rate Upscaling):** Generates one interpolated frame between consecutive rendered frames using motion vectors and optical flow. NFRU can run standalone at native resolution or be paired after an upscaler such as NSS.
+
+**Out-of-the-box models vs. custom training:** The SDK ships with pre-trained, quantized **VGF** (Vulkan Graph Format) models under `sdk/src/backends/vk/data_graphs/`. Custom engines can integrate and run NSS and NFRU immediately without training a model. [Neural Graphics Model Gym](https://github.com/arm/neural-graphics-model-gym) is optional and only needed if you want to fine-tune weights for your own content.
+
+### Native hardware vs. Vulkan ML Emulation Layer
+
+Both components execute quantized **TOSA** (Tensor Operator Set Architecture) data graphs via `VK_ARM_tensors` and `VK_ARM_data_graph` (plus `VK_ARM_data_graph_optical_flow` for NFRU):
+
+- **Native Arm hardware (mobile):** Runs directly on Arm GPUs and drivers that expose the Arm Vulkan ML extensions natively (for example, Android 16+ devices with Arm Neural Accelerator support).
+- **Desktop GPUs without native Arm ML extensions (Windows & Linux):** Use the [Arm ML Emulation Layer for Vulkan](docs/user_guide.md#ml-emulation-layer-for-vulkan) on standard Vulkan 1.3+ GPUs (NVIDIA, AMD, Intel) for development, integration testing, and debugging.
+
+See [Hardware and Emulation Eligibility](docs/compatibility_matrix.md#hardware-and-emulation-eligibility) for tested reference configurations and full Vulkan runtime requirements.
+
+### Build and verify your first sample run
+
+1. **Clone with submodules and Git LFS:**
+
+   ```bash
+   git lfs install
+   git clone https://github.com/arm/neural-graphics-sdk-for-game-engines.git
+   cd neural-graphics-sdk-for-game-engines
+   git submodule update --init --recursive
+   git lfs pull
+   git submodule foreach --recursive git lfs pull
+   ```
+
+2. **Fetch sample assets and build:**
+
+   ```bash
+   # Linux desktop with X11 (XCB) window; use WAYLAND for Wayland, or omit --cmake-args for headless/D2D
+   bash samples/scripts/fetch_sample_dependencies.sh
+   python build.py -t Release -b vk_linux_x64 --build-samples --cmake-args="-DVKB_WSI_SELECTION=XCB"
+   ```
+
+   For Windows (`vk_windows_x64`), Android, or headless builds, see [Build the Samples](samples/README.md#build-the-samples).
+
+3. **Configure ML emulation on desktop** (skip if your device supports Arm ML extensions natively):
+
+   ```bash
+   python scripts/download_emulation_layer.py
+   ```
+
+   Then set `VK_ADD_LAYER_PATH`, `LD_LIBRARY_PATH` (or `PATH` on Windows), and `VK_INSTANCE_LAYERS` as shown in [ML Emulation Layer for Vulkan](docs/user_guide.md#ml-emulation-layer-for-vulkan).
+
+4. **Run the NSS sample and verify output:**
+
+   ```bash
+   ./build_linux_x64/Release/samples/app/bin/Release/x86_64/vulkan_samples sample nss
+   ```
+
+   (For headless/offscreen runs without a display, pass `--headless-surface --hideui` or `--offscreen --hideui`; see [Run the Samples](samples/README.md#run-the-samples).) Compare your output and console logs against the [first-launch reference screenshots and healthy log](samples/README.md#first-launch-verification).
+
+For detailed build, integration, and configuration instructions, see the [User Guide](docs/user_guide.md).
 
 ---
 
@@ -32,12 +96,14 @@ Currently, the SDK includes the following components:
 
 The following documentation is available:
 
-- [User Guide](docs/user_guide.md) - build and integration instructions, project layout, shared API, resource states, synchronization, lifecycle, diagnostics, and memory queries.
+- [User Guide](docs/user_guide.md) - build and integration instructions, project layout, shared API, resource states, synchronization, lifecycle, diagnostics, memory queries, and terminology.
 - [Migration Note](docs/migration_note.md) - check this note when upgrading the SDK for source, ABI, and behavior changes.
 - [Compatibility matrix](docs/compatibility_matrix.md) - supported public dependency and tooling versions.
 - [NSS technical documentation](docs/NSS/NSS.md) - NSS context flags, resource contracts, jitter, motion vectors, dispatch, and debug views.
 - [NFRU technical documentation](docs/NFRU/NFRU.md) - NFRU context flags, prepare/dispatch flow, resource coordinate systems, and presentation pacing.
 - [Dataset capture guide](docs/Capture/Capture.md) - capture runtime NSS and NFRU data for offline replay and validation.
+- [NFRU Vulkan Layer integration](docs/NFRU/NFRU_Vulkan_Layer_Integration.md) - Android integration for NFRU presentation, frame pacing, and UI composition.
+- [VGF custom model replacement guide](docs/vgf_model_replacement.md) - train/quantize models in Model Gym, export `.vgf`, replace models in the SDK, sync quantization constants, and verify end-to-end.
 - [NSS and NFRU integration troubleshooting](docs/integration_troubleshooting.md) - symptom-based input validation, debug-view interpretation, and visual examples.
 - [Sample documentation](samples/README.md) - sample dependency setup, build, run, and configuration instructions.
 - [Unit test guide](unit_test/README.md) - build and run unit tests for backend + component validation on linux/windows.

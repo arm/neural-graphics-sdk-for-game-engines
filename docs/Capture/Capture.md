@@ -10,6 +10,16 @@ Dataset capture is an optional per-context diagnostic component exposed by
 runtime NSS and NFRU inputs, outputs, and temporal metadata for offline replay.
 The capture API writes datasets; it does not replay them.
 
+## Runtime capture vs. training capture
+
+Choose the capture workflow that matches your goal:
+
+| Aspect | SDK runtime capture (this guide) | Engine-side training / GT capture (e.g. `neural-graphics-data-capture-for-unreal` / Arm Neural Graphics Model Gym) |
+| --- | --- | --- |
+| **Purpose** | Offline SDK replay, input validation, and integration debugging | Model training, fine-tuning, and Ground Truth (GT) image-quality evaluation |
+| **Captured content** | Runtime inputs (e.g. 30 FPS inputs) and SDK outputs (`results/NGSDK/`) | True 60 FPS intermediate Ground Truth frames and training-format motion vectors (`motion_m1`, `motion_m2`) |
+| **NFRU GT / `motion_m1`** | Does **not** produce true 60 FPS intermediate GT frames or per-frame `motion_m1` | Produces true 60 FPS GT frames and `motion_m1` needed for training and GT IQ evaluation |
+
 ## Build configuration and bounded inactive-path cost
 
 ### Default build configuration
@@ -408,6 +418,13 @@ Inside `<outputDirectory>`:
 The ratio directory formats the ratio to six decimal places, replaces the
 decimal point with `_`, and removes trailing zeroes, giving names such as
 `x1`, `x2`, `x1_5`, or `x1_333333`. This is rounded spelling, not an exact rational encoding.
+For NFRU, `<ratio>` is computed from `presentColor` width divided by
+`prepare.depth` width (matching the resolved `mvDepthSize` lane). For example,
+even when NSS is disabled (`NSS=0`) at `1920x1080`, supplying half-resolution
+depth and motion vectors (`960x540` via `mvDepthSize`) produces `x2/depth/0000/`
+and `x2/motion_m2/0000/` (denoting the half-resolution MV/Depth lane, not 2x NSS
+upscaling), whereas full-resolution depth and motion vectors (`1920x1080`)
+produce `x1/depth/0000/` and `x1/motion_m2/0000/`.
 Consumers must use the dataset/frame index and
 metadata rather than infer ordering from asynchronous worker completion order.
 

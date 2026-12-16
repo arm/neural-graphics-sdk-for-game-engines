@@ -22,7 +22,7 @@ import numpy as np
 from .exr_reader import ExrReadError, MAX_IMAGE_PIXELS, read_exr_rgb
 from .model import Finding, REPLAYABLE_ERROR_CHECK_IDS, ValidationReport
 from .profiles import ProfileError, load_profile
-from .validator import ValidationError
+from .validator import ValidationError, _is_finite_float32
 
 
 DIAGNOSTIC_SCHEMA_VERSION = 4
@@ -47,7 +47,6 @@ SRGB_GAMMA = 2.4
 SRGB_ALPHA = 1.055
 SRGB_OFFSET = 0.055
 BT709_WEIGHTS = (0.2126, 0.7152, 0.0722)
-FLOAT32_MAX = float(np.finfo(np.float32).max)
 MAX_FP16 = 65504.0
 SEQUENCE_PATTERN = re.compile(r"[0-9]+")
 SCALE_PATTERN = re.compile(r"x[0-9]+(?:_[0-9]+)?")
@@ -297,13 +296,7 @@ class _NssDataset:
             if (
                 not isinstance(mvs, list)
                 or len(mvs) != 2
-                or any(
-                    not isinstance(v, (int, float))
-                    or isinstance(v, bool)
-                    or not math.isfinite(float(v))
-                    or abs(float(v)) > FLOAT32_MAX
-                    for v in mvs
-                )
+                or any(not _is_finite_float32(v) for v in mvs)
             ):
                 return False
         for key in self.jitter_keys:

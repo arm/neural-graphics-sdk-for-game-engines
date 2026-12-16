@@ -16,13 +16,22 @@ for pipeline stages, overrides, and NSS/NFRU symptom interpretation.
 
 ## Prerequisites
 
+- Verify required Python dependencies (`numpy`, `OpenEXR`, `Pillow`) and
+  `ffmpeg` on `PATH` before running:
+  ```bash
+  python -c "import numpy, OpenEXR, PIL; print('OK')"
+  ffmpeg -version
+  ```
 - Install Python dependencies if missing:
   `python -m pip install -r tools/integration_debug/requirements.txt`
 - Ensure `ffmpeg` is available on `PATH` (used for NSS unjitter MP4s and
   `--replay` variant MP4 encoding).
-- When `--replay` is enabled, verify `vulkan_samples` and any required
-  `deps/emulation_layer/<platform>/` package first (see
-  [dataset-replay](../dataset-replay/SKILL.md)).
+- When `--replay` is enabled, run the SDK environment preflight check
+  (`python build.py --check-env -b <backend> --build-samples`) and verify
+  `vulkan_samples` plus any required `deps/emulation_layer/<platform>/` package
+  first (see [dataset-replay](../dataset-replay/SKILL.md)). When setting
+  `VK_INSTANCE_LAYERS` explicitly, **`VK_LAYER_ML_Graph_Emulation` must appear
+  before `VK_LAYER_ML_Tensor_Emulation`** (`:` on Linux, `;` on Windows).
 
 ## Pipeline stages and default scope
 

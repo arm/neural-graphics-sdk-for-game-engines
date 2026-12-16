@@ -142,6 +142,7 @@ add_custom_command(TARGET ffx_logging POST_BUILD
     VERBATIM)
 
 if(MSVC)
+    set_source_files_properties("${FFX_SHARED_PATH}/ffx_logging.cpp" PROPERTIES VS_SETTINGS "ExceptionHandling=false")
     target_compile_options(ffx_logging PRIVATE /EHs-c-)
     target_compile_definitions(ffx_logging PRIVATE _HAS_EXCEPTIONS=0)
 else()
@@ -183,16 +184,8 @@ if(NOT FFX_FSR3_AS_LIBRARY)
 	message(STATUS "Creating project ${PROJ_NAME}")
 endif()
 
-# Capture is created before components so NSS can link its private hooks.
-add_library(ffx_tinyexr STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/tinyexr.cpp)
-target_include_directories(
-	ffx_tinyexr
-	PUBLIC
-		${CMAKE_CURRENT_SOURCE_DIR}/include
-		${CMAKE_CURRENT_SOURCE_DIR}/include/tinyexr
-)
-
 if(FFX_CAPTURE_ENABLED)
+	# Capture is created before components so NSS can link its private hooks.
 	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/src/capture)
 endif()
 
@@ -245,6 +238,23 @@ if (FFX_GRAPHICS_API STREQUAL "vk")
 	add_subdirectory(${FFX_SRC_BACKENDS_PATH}/vk)
 endif()
 
+macro(ffx_add_narrow_tool_subdirectory tool_subdir)
+	get_directory_property(_ffx_saved_dir_defs COMPILE_DEFINITIONS)
+	if(_ffx_saved_dir_defs)
+		set(_ffx_narrow_defs "${_ffx_saved_dir_defs}")
+		list(REMOVE_ITEM _ffx_narrow_defs UNICODE _UNICODE)
+		set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${_ffx_narrow_defs}")
+	endif()
+	add_subdirectory("${tool_subdir}")
+	if(_ffx_saved_dir_defs)
+		set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "${_ffx_saved_dir_defs}")
+	else()
+		set_property(DIRECTORY PROPERTY COMPILE_DEFINITIONS "")
+	endif()
+	unset(_ffx_narrow_defs)
+	unset(_ffx_saved_dir_defs)
+endmacro()
+
 option(BUILD_TOOLS "Build the tools" OFF)
 message(STATUS "Build tools: ${BUILD_TOOLS}")
 if(BUILD_TOOLS)
@@ -253,8 +263,9 @@ if(BUILD_TOOLS)
 	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_HOME_DIRECTORY}/bin")
 	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_HOME_DIRECTORY}/bin")
 	set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_HOME_DIRECTORY}/bin")
-	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_shader_compiler)
-	add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_model_parser)
+	# Standalone narrow-string tools do not use the SDK's directory-wide UNICODE/_UNICODE definitions.
+	ffx_add_narrow_tool_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_shader_compiler)
+	ffx_add_narrow_tool_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/tools/ffx_model_parser)
 	if(NOT FFX_CAPTURE_ENABLED)
 		message(STATUS "Capture tools are unavailable when FFX_CAPTURE_ENABLED=OFF.")
 	elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/capture/CMakeLists.txt")

@@ -181,11 +181,12 @@ void NfruDiagnostics::LogResolutionValidationError(ffxApiMessage callback, FfxNf
     ffxProviderLogMessage(callback, FFX_API_MESSAGE_TYPE_ERROR, message);
 }
 
-void NfruDiagnostics::LogUnsupportedBackBufferFormat(ffxApiMessage callback) noexcept
+void NfruDiagnostics::LogUnsupportedBackBufferFormat(ffxApiMessage callback, bool hdrEnabled) noexcept
 {
     ffxProviderLogMessage(callback,
                           FFX_API_MESSAGE_TYPE_ERROR,
-                          "unsupported optical-flow backbuffer format; expected R8G8B8A8_UNORM, B8G8R8A8_UNORM, R11G11B10_FLOAT, or R8_UNORM");
+                          hdrEnabled ? "unsupported HDR backbuffer format; expected R16G16B16A16_FLOAT, B10G10R10A2_UNORM or R10G10B10A2_UNORM"
+                                     : "unsupported optical-flow backbuffer format; expected R8G8B8A8_UNORM, B8G8R8A8_UNORM, R11G11B10_FLOAT, or R8_UNORM");
 }
 
 void NfruDiagnostics::PrintMessage(FfxMsgType type, const char* message) const noexcept
@@ -282,6 +283,36 @@ void NfruDiagnostics::LogDebugViewIgnored(uint64_t frameId) noexcept
                       "action=ignore_debug_view");
 }
 
+void NfruDiagnostics::LogHdrExposureDefault(uint64_t frameId, bool missing) noexcept
+{
+    if (hdrExposureWarningLogged_ || ffxLogIsSuppressed())
+        return;
+    hdrExposureWarningLogged_ = true;
+    PrintFrameMessage(frameId,
+                      FFX_MESSAGE_TYPE_WARNING,
+                      missing ? "event=hdr_exposure_default reason_code=missing_hdr_exposure action=use_exp_2"
+                              : "event=hdr_exposure_default reason_code=non_positive_hdr_exposure action=use_exp_2");
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): Diagnostic methods consistently take the frame ID before the event value.
+void NfruDiagnostics::LogHdrExposure(uint64_t frameId, float exposure) const noexcept
+{
+    char message[128];
+    std::snprintf(message, sizeof(message), "event=hdr_prepared_parameters exposure=%.9g", exposure);
+    PrintFrameMessage(frameId, FFX_MESSAGE_TYPE_INFO, message);
+}
+
+ffxReturnCode_t NfruDiagnostics::LogHdrDescriptorMisuse(const char* phase) const noexcept
+{
+    char message[192];
+    std::snprintf(message,
+                  sizeof(message),
+                  "event=parameter_error phase=%s reason_code=hdr_descriptor_wrong_operation reason=\"HDR descriptors belong to create or prepare\"",
+                  phase);
+    PrintMessage(FFX_MESSAGE_TYPE_ERROR, message);
+    return FFX_API_RETURN_ERROR_PARAMETER;
+}
+
 ffxReturnCode_t NfruDiagnostics::LogOpticalFlowError(uint64_t frameId, FfxNfruOfStage stage, FfxErrorCode errorCode, bool verbose) noexcept
 {
     const bool validationFailure = stage == FfxNfruOfStage::Validation;
@@ -331,7 +362,10 @@ void NfruDiagnostics::LogContextCreated(const ffxApiCreateContextDescFrameGenera
                   desc.backBufferFormat);
     PrintMessage(FFX_MESSAGE_TYPE_INFO, message);
 
-    const FfxNfruResolutionPlan& plan = *info.resolutionPlan;
+    const FfxNfruResolutionPlan& plan               = *info.resolutionPlan;
+    const bool                   requestDisableFp16 = (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT) != 0;
+    const bool                   useFp16            = info.fp16Supported && !requestDisableFp16;
+    const bool                   fp16Fallback       = !info.fp16Supported && !requestDisableFp16;
     std::snprintf(message,
                   sizeof(message),
                   "event=context_pipeline context_flags=0x%08x of_grid=%ux%u pre_of=%s pre_warp=%s mv_depth_input=%ux%u "
@@ -340,7 +374,7 @@ void NfruDiagnostics::LogContextCreated(const ffxApiCreateContextDescFrameGenera
                   info.contextFlags,
                   static_cast<unsigned>(opticalFlowGrid),
                   static_cast<unsigned>(opticalFlowGrid),
-                  getPreOfName(plan),
+                  (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? "hdr_pair" : getPreOfName(plan),
                   getPreWarpName(plan),
                   plan.mvDepthInput.width,
                   plan.mvDepthInput.height,
@@ -364,8 +398,8 @@ void NfruDiagnostics::LogContextCreated(const ffxApiCreateContextDescFrameGenera
                   "disabled",
 #endif
                   static_cast<unsigned>((info.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS) != 0),
-                  info.fp16Supported ? "fp16" : "fp32",
-                  info.fp16Supported ? "none" : "required_features_unsupported",
+                  useFp16 ? "fp16" : "fp32",
+                  fp16Fallback ? "required_features_unsupported" : "none",
                   info.usesInternalDepthHistory ? "managed" : "application",
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_MANAGE_PREVIOUS_COLOR) ? "managed" : "application");
     PrintMessage(FFX_MESSAGE_TYPE_INFO, message);
@@ -512,7 +546,7 @@ void NfruDiagnostics::LogDispatchBegin(const ffxApiDispatchDescFrameGeneration& 
                   "event=dispatch_pipeline path=%s pre_of=%s pre_warp=%s mv_hints=%u warp=%s fill_holes=%s preprocess=%s "
                   "data_graph=enabled inpaint=compute postprocess=%s debug_view=%s effective_reset=%u reset_reason=%s",
                   effectiveReset ? "reset_copy" : "interpolate",
-                  getPreOfName(plan),
+                  (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_HIGH_DYNAMIC_RANGE) ? "hdr_pair" : getPreOfName(plan),
                   getPreWarpName(plan),
                   static_cast<unsigned>((info.contextFlags & FFX_API_FG_CONTEXT_FLAG_ENABLE_MV_HINTS) != 0),
                   (info.contextFlags & FFX_API_FG_CONTEXT_FLAG_WARP_COMPUTE) ? "compute" : "fragment",

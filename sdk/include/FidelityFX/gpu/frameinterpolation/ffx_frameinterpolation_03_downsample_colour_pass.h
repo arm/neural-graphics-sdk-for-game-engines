@@ -16,5 +16,8 @@ void downsample_colour(int32_t2 output_pixel)
     float  selected_depth;
     float2 selected_uv;
     SelectNearestDepthCoord(output_pixel, output_size, selected_depth, selected_uv);
-    StorePreprocessColourP1(output_pixel, SampleOfColourP1(selected_uv));
+    if (HdrEnabled())
+        StorePreprocessColourP1(output_pixel, FFX_MIN16_F3(SampleCurrentBackbufferLinear(selected_uv)));
+    else
+        StorePreprocessColourP1(output_pixel, SampleOfColourP1(selected_uv));
 }

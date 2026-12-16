@@ -943,6 +943,7 @@ WARN_LOGFILE           =
 # spaces. See also FILE_PATTERNS and EXTENSION_MAPPING
 # Note: If this tag is empty the current directory is searched.
 INPUT                  = README.md
+INPUT                 += ./ffx-api/include/ffx_api/ffx_api_resource_convert.h
 INPUT                 += ./ffx-api/include/ffx_api/ffx_nss.h
 INPUT                 += ./ffx-api/include/ffx_api/ffx_nss.hpp
 INPUT                 += ./ffx-api/src/ffx_provider_nss.cpp
@@ -951,6 +952,8 @@ INPUT                 += ./ffx-api/src/ffx_provider.cpp
 INPUT                 += ./ffx-api/src/ffx_provider.h
 
 INPUT                 += ./sdk/include/FidelityFX/host/ffx_nss.h
+INPUT                 += ./sdk/include/FidelityFX/host/ffx_resource_types.h
+INPUT                 += ./sdk/include/FidelityFX/host/ffx_types.h
 INPUT                 += ./sdk/include/FidelityFX/host/backends/vk/ffx_vk.h
 INPUT                 += ./sdk/src/backends/vk/ffx_vk.cpp
 INPUT                 += ./sdk/src/components/nss/ffx_nss.cpp

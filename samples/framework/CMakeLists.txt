@@ -507,7 +507,6 @@ if(DEFINED FFX_PLATFORM_NAME AND TARGET ${SDK_LIB_NAME})
         ffx_nss_${FFX_PLATFORM_NAME}
         ffx_frameinterpolation_${FFX_PLATFORM_NAME}
         ffx_opticalflow_${FFX_PLATFORM_NAME}
-        ffx_tinyexr
         SPIRV-Tools-opt
         SPIRV-Tools)
 else()
@@ -589,7 +588,6 @@ else()
             "${_sdk_lib_prefix}ffx_nss_${FFX_PLATFORM_NAME}${_lib_suffix}"
             "${_sdk_lib_prefix}ffx_frameinterpolation_${FFX_PLATFORM_NAME}${_lib_suffix}"
             "${_sdk_lib_prefix}ffx_opticalflow_${FFX_PLATFORM_NAME}${_lib_suffix}"
-            "${_sdk_lib_prefix}ffx_tinyexr${_lib_suffix}"
             "${_sdk_lib_prefix}SPIRV-Tools-opt${_lib_suffix}"
             "${_sdk_lib_prefix}SPIRV-Tools${_lib_suffix}")
 

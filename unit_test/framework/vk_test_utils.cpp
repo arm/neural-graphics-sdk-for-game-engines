@@ -157,9 +157,13 @@ namespace
         }
     }
 
-    bool CreateUnitTestInstance(VkInstance& instance, std::string* errorMessage)
+    bool CreateUnitTestInstance(VkInstance& instance, std::string* errorMessage, bool enableValidation = false, bool* validationLayerEnabled = nullptr)
     {
         instance = VK_NULL_HANDLE;
+        if (validationLayerEnabled != nullptr)
+        {
+            *validationLayerEnabled = false;
+        }
 
         uint32_t extensionCount = 0;
         if (vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr) != VK_SUCCESS)
@@ -181,7 +185,31 @@ namespace
             if (std::strcmp(extension.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0)
             {
                 enabledInstanceExtensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-                break;
+            }
+            else if (enableValidation && std::strcmp(extension.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0)
+            {
+                enabledInstanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            }
+        }
+
+        std::vector<const char*> enabledLayers;
+        if (enableValidation)
+        {
+            uint32_t layerCount = 0;
+            if (vkEnumerateInstanceLayerProperties(&layerCount, nullptr) == VK_SUCCESS && layerCount > 0)
+            {
+                std::vector<VkLayerProperties> availableLayers(layerCount);
+                if (vkEnumerateInstanceLayerProperties(&layerCount, availableLayers.data()) == VK_SUCCESS)
+                {
+                    for (const VkLayerProperties& layer : availableLayers)
+                    {
+                        if (std::strcmp(layer.layerName, "VK_LAYER_KHRONOS_validation") == 0)
+                        {
+                            enabledLayers.push_back("VK_LAYER_KHRONOS_validation");
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -196,6 +224,8 @@ namespace
         VkInstanceCreateInfo instanceCreateInfo{};
         instanceCreateInfo.sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         instanceCreateInfo.pApplicationInfo        = &appInfo;
+        instanceCreateInfo.enabledLayerCount       = static_cast<uint32_t>(enabledLayers.size());
+        instanceCreateInfo.ppEnabledLayerNames     = enabledLayers.empty() ? nullptr : enabledLayers.data();
         instanceCreateInfo.enabledExtensionCount   = static_cast<uint32_t>(enabledInstanceExtensions.size());
         instanceCreateInfo.ppEnabledExtensionNames = enabledInstanceExtensions.empty() ? nullptr : enabledInstanceExtensions.data();
 
@@ -203,6 +233,11 @@ namespace
         {
             SetError(errorMessage, "vkCreateInstance failed");
             return false;
+        }
+
+        if (validationLayerEnabled != nullptr)
+        {
+            *validationLayerEnabled = !enabledLayers.empty();
         }
 
         return true;
@@ -322,16 +357,17 @@ namespace
 
     void ResetContext(unit_test::vk::VulkanContext& context)
     {
-        context.instance            = VK_NULL_HANDLE;
-        context.physicalDevice      = VK_NULL_HANDLE;
-        context.device              = VK_NULL_HANDLE;
-        context.queue               = VK_NULL_HANDLE;
-        context.queueFamilyIndex    = 0;
-        context.commandPool         = VK_NULL_HANDLE;
-        context.memoryProperties    = {};
-        context.enabledFeatures     = {};
-        context.getInstanceProcAddr = nullptr;
-        context.getDeviceProcAddr   = nullptr;
+        context.instance               = VK_NULL_HANDLE;
+        context.physicalDevice         = VK_NULL_HANDLE;
+        context.device                 = VK_NULL_HANDLE;
+        context.queue                  = VK_NULL_HANDLE;
+        context.queueFamilyIndex       = 0;
+        context.commandPool            = VK_NULL_HANDLE;
+        context.memoryProperties       = {};
+        context.enabledFeatures        = {};
+        context.getInstanceProcAddr    = nullptr;
+        context.getDeviceProcAddr      = nullptr;
+        context.validationLayerEnabled = false;
     }
 
     bool TransitionImage(VkCommandBuffer commandBuffer, VkImage image, VkImageAspectFlags aspectMask, VkImageLayout oldLayout, VkImageLayout newLayout)
@@ -471,14 +507,14 @@ namespace unit_test::vk
         return true;
     }
 
-    bool InitializeVulkanContext(VulkanContext& context, std::string* errorMessage)
+    bool InitializeVulkanContext(VulkanContext& context, std::string* errorMessage, bool enableValidation)
     {
         ResetContext(context);
 
         context.getInstanceProcAddr = vkGetInstanceProcAddr;
         context.getDeviceProcAddr   = vkGetDeviceProcAddr;
 
-        if (!CreateUnitTestInstance(context.instance, errorMessage))
+        if (!CreateUnitTestInstance(context.instance, errorMessage, enableValidation, &context.validationLayerEnabled))
         {
             return false;
         }
@@ -1391,18 +1427,21 @@ namespace unit_test::vk
         return true;
     }
 
-    bool ReadbackRgba8Image(VulkanContext& context, Image& image, std::vector<uint8_t>& rgbaData, std::string* errorMessage)
+    bool ReadbackColorImage(VulkanContext& context, Image& image, std::vector<uint8_t>& rgbaData, std::string* errorMessage)
     {
         const uint32_t width  = image.createInfo.extent.width;
         const uint32_t height = image.createInfo.extent.height;
-        if (image.createInfo.format != VK_FORMAT_R8G8B8A8_UNORM && image.createInfo.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+        if (image.createInfo.format != VK_FORMAT_R8G8B8A8_UNORM && image.createInfo.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+            image.createInfo.format != VK_FORMAT_R16G16B16A16_SFLOAT && image.createInfo.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32 &&
+            image.createInfo.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
         {
-            SetError(errorMessage, "ReadbackRgba8Image supports VK_FORMAT_R8G8B8A8_UNORM and VK_FORMAT_B10G11R11_UFLOAT_PACK32");
+            SetError(errorMessage, "ReadbackColorImage requires RGBA8, RGBA16 float or a supported packed 32-bit color format");
             return false;
         }
 
         Buffer             stagingBuffer{};
-        const VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4u;
+        const VkDeviceSize texelSize = image.createInfo.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
+        const VkDeviceSize byteSize  = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * texelSize;
         if (!CreateBuffer(context,
                           byteSize,
                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,

@@ -30,4 +30,5 @@ set(ARM_CAPTURE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/payload.h
     ${CMAKE_CURRENT_LIST_DIR}/readback.cpp
     ${CMAKE_CURRENT_LIST_DIR}/readback.h
+    ${CMAKE_CURRENT_LIST_DIR}/../../third_party/tinyexr/tinyexr.cpp
 )

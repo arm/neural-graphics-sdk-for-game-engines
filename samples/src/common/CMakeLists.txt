@@ -6,13 +6,6 @@ add_library(sample_common OBJECT
 	exr_image.h
 	dataset_metadata.h)
 
+set_target_properties(sample_common PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(sample_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(sample_common PRIVATE framework)
-
-if(NOT CMAKE_CROSSCOMPILING AND NOT ANDROID)
-	add_executable(dataset_metadata_test ../../tests/dataset_metadata_test.cpp)
-	target_compile_features(dataset_metadata_test PRIVATE cxx_std_20)
-	target_include_directories(dataset_metadata_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-	target_link_libraries(dataset_metadata_test PRIVATE tinygltf)
-	add_test(NAME dataset_metadata COMMAND dataset_metadata_test)
-endif()
+target_link_libraries(sample_common PRIVATE framework tinyexr)

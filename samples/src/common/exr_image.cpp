@@ -44,7 +44,7 @@ struct TinyExrData
 		FreeEXRHeader(&header);
 	}
 
-	TinyExrData(const TinyExrData &)            = delete;
+	TinyExrData(const TinyExrData &) = delete;
 	TinyExrData &operator=(const TinyExrData &) = delete;
 };
 
@@ -66,6 +66,8 @@ size_t bytes_per_pixel(VkFormat format)
 {
 	switch (format)
 	{
+		case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
 		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 		case VK_FORMAT_R8G8B8A8_UNORM:
 		case VK_FORMAT_R32_SFLOAT:
@@ -99,6 +101,8 @@ bool is_color_format(VkFormat format)
 {
 	switch (format)
 	{
+		case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
 		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 		case VK_FORMAT_R8G8B8A8_UNORM:
 		case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -237,10 +241,39 @@ void apply_tonemap(float &red, float &green, float &blue, float &alpha, float ex
 	alpha             = 1.0f;
 }
 
+float pq_encode(float linear, float reference_white_nits)
+{
+	const double p = std::pow(std::clamp(static_cast<double>(linear) * reference_white_nits / 10000.0, 0.0, 1.0), 2610.0 / 16384.0);
+	return static_cast<float>(std::pow((3424.0 / 4096.0 + (2413.0 / 128.0) * p) / (1.0 + (2392.0 / 128.0) * p), 2523.0 / 32.0));
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): Transfer helpers take the channel value before the reference white.
+float pq_decode(float encoded, float reference_white_nits)
+{
+	if (!std::isfinite(encoded))
+		return encoded;
+	const double p = std::pow(std::clamp(static_cast<double>(encoded), 0.0, 1.0), 32.0 / 2523.0);
+	return static_cast<float>(10000.0 / reference_white_nits *
+	                          std::pow(std::max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - (2392.0 / 128.0) * p), 16384.0 / 2610.0));
+}
+
 void write_vk_pixel(VkFormat format, uint8_t *destination, float red, float green, float blue, float alpha)
 {
 	switch (format)
 	{
+		case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+		{
+			const auto unorm10 = [](float value) { return static_cast<uint32_t>(std::round(std::clamp(value, 0.0f, 1.0f) * 1023.0f)); };
+			const uint32_t r = unorm10(red);
+			const uint32_t g = unorm10(green);
+			const uint32_t b = unorm10(blue);
+			const uint32_t a = static_cast<uint32_t>(std::round(std::clamp(alpha, 0.0f, 1.0f) * 3.0f));
+			write_u32(destination, format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ?
+			                           (a << 30) | (r << 20) | (g << 10) | b :
+			                           (a << 30) | (b << 20) | (g << 10) | r);
+			return;
+		}
 		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 			write_u32(destination, pack_r11g11b10(glm::vec3(red, green, blue)));
 			return;
@@ -326,6 +359,18 @@ bool decode_vk_format_to_rgba(VkFormat format, const void *source, size_t source
 		float *pixel = rgba.data() + index * 4;
 		switch (format)
 		{
+			case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+			case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+			{
+				const uint32_t packed = read_u32(input + index * sizeof(uint32_t));
+				const uint32_t red_shift = format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? 20 : 0;
+				const uint32_t blue_shift = 20 - red_shift;
+				pixel[0] = static_cast<float>((packed >> red_shift) & 1023u) / 1023.0f;
+				pixel[1] = static_cast<float>((packed >> 10) & 1023u) / 1023.0f;
+				pixel[2] = static_cast<float>((packed >> blue_shift) & 1023u) / 1023.0f;
+				pixel[3] = static_cast<float>(packed >> 30) / 3.0f;
+				break;
+			}
 			case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
 			{
 				const glm::vec3 color = unpack_r11g11b10(read_u32(input + index * sizeof(uint32_t)));
@@ -458,12 +503,12 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
 	const int  alpha          = find_channel(source.header, "A");
 	const bool valid_channels = color_format ? red >= 0 && green >= 0 && blue >= 0 :
 	                            depth_format ? (single_channel || red >= 0) :
-	                                           motion_format && red >= 0 && green >= 0;
+                                               motion_format && red >= 0 && green >= 0;
 	if (!valid_channels)
 	{
 		const char *expected_channels = color_format ? "R/G/B with optional A" :
 		                                depth_format ? "one channel or an R channel" :
-		                                               "R/G with optional extra channels";
+                                                       "R/G with optional extra channels";
 		LOGE("Unsupported EXR channels in '{}': expected {}", path, expected_channels);
 		return false;
 	}
@@ -494,8 +539,13 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
 		return false;
 	}
 
-	const size_t pixel_size = bytes_per_pixel(format);
-	auto         copy_pixel = [&](unsigned char *const *channel_planes, size_t source_pixel, size_t destination_pixel) {
+	const float hdr_limit = options.pq_reference_white_nits > 0.0f ? 10000.0f / options.pq_reference_white_nits :
+	                        format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 1.0f :
+	                        format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ? 64512.0f : 65504.0f;
+	const size_t pixel_size         = bytes_per_pixel(format);
+	bool         invalid_hdr        = false;
+	size_t       clipped_hdr_pixels = 0;
+	auto         copy_pixel         = [&](unsigned char *const *channel_planes, size_t source_pixel, uint8_t *destination_pixel) {
         float red_value   = 0.0f;
         float green_value = 0.0f;
         float blue_value  = 0.0f;
@@ -514,12 +564,49 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
             {
                 blue_value  = read_channel_value(source.header, channel_planes, blue, source_pixel);
                 alpha_value = alpha >= 0 ? read_channel_value(source.header, channel_planes, alpha, source_pixel) : 1.0f;
+                if ((options.linear_hdr || options.source_pq_reference_white_nits > 0.0f) &&
+                    (!std::isfinite(red_value) || !std::isfinite(green_value) || !std::isfinite(blue_value) ||
+                     red_value < 0.0f || green_value < 0.0f || blue_value < 0.0f))
+                {
+                    invalid_hdr = true;
+                    return;
+                }
+                if (options.source_pq_reference_white_nits > 0.0f)
+                {
+                    // PQ code represents absolute nits; decode directly into the target reference-white units.
+                    const float reference_white_nits = options.pq_reference_white_nits > 0.0f ?
+                                                           options.pq_reference_white_nits :
+                                                           options.source_pq_reference_white_nits;
+                    red_value = pq_decode(red_value, reference_white_nits);
+                    green_value = pq_decode(green_value, reference_white_nits);
+                    blue_value = pq_decode(blue_value, reference_white_nits);
+                }
+                if (options.linear_hdr)
+                {
+                    if (!std::isfinite(red_value) || !std::isfinite(green_value) || !std::isfinite(blue_value))
+                    {
+                        invalid_hdr = true;
+                        return;
+                    }
+                    if (red_value > hdr_limit || green_value > hdr_limit || blue_value > hdr_limit)
+                    {
+                        ++clipped_hdr_pixels;
+                        red_value   = std::min(red_value, hdr_limit);
+                        green_value = std::min(green_value, hdr_limit);
+                        blue_value  = std::min(blue_value, hdr_limit);
+                    }
+                }
                 if (options.tonemap)
                     apply_tonemap(red_value, green_value, blue_value, alpha_value, options.exposure);
+                if (options.pq_reference_white_nits > 0.0f)
+                {
+                    red_value = pq_encode(red_value, options.pq_reference_white_nits);
+                    green_value = pq_encode(green_value, options.pq_reference_white_nits);
+                    blue_value = pq_encode(blue_value, options.pq_reference_white_nits);
+                }
             }
         }
-        write_vk_pixel(format, static_cast<uint8_t *>(destination) + destination_pixel * pixel_size,
-		                       red_value, green_value, blue_value, alpha_value);
+        write_vk_pixel(format, destination_pixel, red_value, green_value, blue_value, alpha_value);
 	};
 
 	if (source.header.tiled)
@@ -538,7 +625,7 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
 					if (image_x >= extent.width || image_y >= extent.height)
 						continue;
 					const size_t source_pixel = static_cast<size_t>(x) + static_cast<size_t>(y) * tile_stride;
-					copy_pixel(tile.images, source_pixel, image_x + image_y * extent.width);
+					copy_pixel(tile.images, source_pixel, static_cast<uint8_t *>(destination) + (image_x + image_y * extent.width) * pixel_size);
 				}
 			}
 		}
@@ -547,9 +634,16 @@ bool load_exr_to_vk_format(const char *path, VkFormat format, const ExrLoadOptio
 	{
 		const size_t pixel_count = static_cast<size_t>(extent.width) * extent.height;
 		for (size_t pixel = 0; pixel < pixel_count; ++pixel)
-			copy_pixel(source.image.images, pixel, pixel);
+			copy_pixel(source.image.images, pixel, static_cast<uint8_t *>(destination) + pixel * pixel_size);
 	}
 
+	if (invalid_hdr)
+	{
+		LOGE("HDR EXR contains non-finite or negative RGB: {}", path);
+		return false;
+	}
+	if (clipped_hdr_pixels)
+		LOGW("HDR EXR conversion clipped {} pixels to target linear-domain maximum {}: {}", clipped_hdr_pixels, hdr_limit, path);
 	return true;
 }
 
@@ -558,11 +652,18 @@ bool vk_format_buffer_size(VkExtent2D extent, VkFormat format, size_t &size)
 	return checked_vk_format_buffer_size(extent, format, size);
 }
 
-bool save_vk_format_to_exr(const char *path, VkFormat format, const void *source, size_t source_size, VkExtent2D extent)
+bool save_vk_format_to_exr(const char *path, VkFormat format, const void *source, size_t source_size, VkExtent2D extent,
+                           float pq_reference_white_nits)
 {
 	std::vector<float> rgba;
 	if (!decode_vk_format_to_rgba(format, source, source_size, extent, rgba))
 		return false;
+	if (pq_reference_white_nits > 0.0f)
+	{
+		for (size_t pixel = 0; pixel < rgba.size(); pixel += 4)
+			for (size_t channel = 0; channel < 3; ++channel)
+				rgba[pixel + channel] = pq_decode(rgba[pixel + channel], pq_reference_white_nits);
+	}
 	return save_rgba_exr_impl(path, rgba.data(), extent);
 }
 

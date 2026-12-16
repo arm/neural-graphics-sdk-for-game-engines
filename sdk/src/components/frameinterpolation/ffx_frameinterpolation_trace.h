@@ -30,11 +30,15 @@ struct FfxNfruFrameInterpolationTrace
 
 FFX_API void ffxLogNfruVersion(FfxLogMessageCallback callback = nullptr) noexcept;
 
-FFX_API FfxErrorCode ffxFrameInterpolationContextCreateForFrameGeneration(FfxFrameInterpolationContext*            context,
-                                                                          FfxFrameInterpolationContextDescription* contextDescription);
+FFX_API FfxErrorCode ffxFrameInterpolationContextCreateForFrameGeneration(FfxFrameInterpolationContext*              context,
+                                                                          FfxFrameInterpolationContextDescription*   contextDescription,
+                                                                          const FfxFrameInterpolationHdrDescription* hdr = nullptr);
 FFX_API FfxErrorCode ffxFrameInterpolationContextDestroyForFrameGeneration(FfxFrameInterpolationContext* context);
 FFX_API FfxErrorCode ffxFrameInterpolationPrepareForFrameGeneration(FfxFrameInterpolationContext*                  context,
                                                                     const FfxFrameInterpolationPrepareDescription* params);
+FFX_API FfxErrorCode ffxFrameInterpolationPrepareWithHdrForFrameGeneration(FfxFrameInterpolationContext*                     context,
+                                                                           const FfxFrameInterpolationPrepareDescription*    params,
+                                                                           const FfxFrameInterpolationHdrPrepareDescription* hdr);
 FFX_API FfxErrorCode ffxFrameInterpolationDispatchWithTrace(FfxFrameInterpolationContext*                   context,
                                                             const FfxFrameInterpolationDispatchDescription* params,
                                                             FfxNfruFrameInterpolationTrace*                 trace);

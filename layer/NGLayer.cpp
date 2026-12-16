@@ -15,6 +15,9 @@
 #include "LayerPropertyEnumeration.h"
 
 #include <assert.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 
 #include <cstdarg>
@@ -23,6 +26,10 @@
 #include <string>
 #include <vector>
 
+#include "NGLayerLogging.h"
+#include "NGLayerSharedState.h"
+#include "NGFiRuntime.h"
+
 #if defined(_WIN32)
 // NOMINMAX prevents windows.h from defining min/max as macros, which would
 // break std::min / std::max usage later in this file.
@@ -30,10 +37,329 @@
 #include <windows.h>
 #endif
 
+static std::mutex                   g_Lock;
+typedef std::lock_guard<std::mutex> ScopedLock;
+
+#if defined(__ANDROID__) || defined(_WIN32)
+#define NGLAYER_USE_FRAME_INTERPOLATION 1
+#else
+#define NGLAYER_USE_FRAME_INTERPOLATION 0
+#endif
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+#include <FidelityFX/host/backends/vk/ffx_vk.h>
+#include <FidelityFX/host/backends/vk/vk_wrapper.h>
+#include "NGLayerDirectOutput.h"
+#include "NGLayerOptionalDispatch.h"
+
+// Protected by g_Lock; fixed for the Layer lifetime once device creation starts.
+static bool g_pacingEnabled             = false;
+static bool g_pacingConfigurationLocked = false;
+#endif
+
 #if defined(__ANDROID__)
 #include <android/log.h>
-#include <sys/system_properties.h>
+#include <android/native_window.h>
+#include <dlfcn.h>
 #include <unistd.h>
+#include <vulkan/vulkan_android.h>
+#include <time.h>  // clock_gettime(CLOCK_MONOTONIC)
+
+static ANativeWindow* g_nativeWindow = nullptr;
+#endif
+
+// ---------------------------------------------------------------------------
+// SDK-owned FI operations; legacy shared-state exports remain compatibility-only.
+// ---------------------------------------------------------------------------
+static const NGFiRuntimeApi* TryRuntime()
+{
+    static const auto* api = [] {
+        const auto* runtime = NGFiGetRuntimeApi(NGFiRuntimeVersion, sizeof(NGFiRuntimeApi));
+        if (!runtime)
+            NGLayerLog(NGLayerLogLevel::Error,
+                       "SDK FI runtime ABI mismatch (expected version %llu, table size %zu); pacing remains disabled",
+                       static_cast<unsigned long long>(NGFiRuntimeVersion),
+                       sizeof(NGFiRuntimeApi));
+        return runtime;
+    }();
+    return api;
+}
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+// Only pacing-enabled Vulkan hooks use this accessor; the enable setter validates the table.
+static const NGFiRuntimeApi& Runtime()
+{
+    return *TryRuntime();
+}
+
+static NGFiDeviceQueues g_deviceQueues{};
+
+constexpr uint32_t kDefaultGameQueueFamily    = 0;
+constexpr uint32_t kDefaultGameQueueIndex     = 0;
+constexpr uint32_t kDefaultPresentQueueFamily = 0;
+constexpr uint32_t kDefaultPresentQueueIndex  = 1;
+
+struct NGLayerQueueRoleIndices
+{
+    std::atomic<bool>     enabled{false};
+    std::atomic<uint32_t> gameQueueFamily{kDefaultGameQueueFamily};
+    std::atomic<uint32_t> gameQueueIndex{kDefaultGameQueueIndex};
+    std::atomic<uint32_t> presentQueueFamily{kDefaultPresentQueueFamily};
+    std::atomic<uint32_t> presentQueueIndex{kDefaultPresentQueueIndex};
+};
+
+static NGLayerQueueRoleIndices g_queueRoleIndices;
+
+enum class QueueHandleSource : uint32_t
+{
+    None = 0,
+    Fallback,
+    HookedGetDeviceQueue,
+};
+
+struct QueueCaptureState
+{
+    QueueHandleSource gameSource{QueueHandleSource::None};
+    QueueHandleSource presentSource{QueueHandleSource::None};
+};
+
+static QueueCaptureState g_queueCaptureState;
+
+static bool GetQueueRoleMatch(uint32_t queueFamilyIndex, uint32_t queueIndex, bool& isGameQueue, bool& isPresentQueue)
+{
+    isGameQueue    = false;
+    isPresentQueue = false;
+
+    if (g_queueRoleIndices.enabled.load(std::memory_order_acquire))
+    {
+        const uint32_t gameFamily    = g_queueRoleIndices.gameQueueFamily.load(std::memory_order_acquire);
+        const uint32_t gameIndex     = g_queueRoleIndices.gameQueueIndex.load(std::memory_order_acquire);
+        const uint32_t presentFamily = g_queueRoleIndices.presentQueueFamily.load(std::memory_order_acquire);
+        const uint32_t presentIndex  = g_queueRoleIndices.presentQueueIndex.load(std::memory_order_acquire);
+
+        isGameQueue    = queueFamilyIndex == gameFamily && queueIndex == gameIndex;
+        isPresentQueue = queueFamilyIndex == presentFamily && queueIndex == presentIndex;
+        return true;
+    }
+
+    // Legacy queue-role defaults when no explicit indices are configured.
+    isGameQueue    = queueFamilyIndex == kDefaultGameQueueFamily && queueIndex == kDefaultGameQueueIndex;
+    isPresentQueue = queueFamilyIndex == kDefaultPresentQueueFamily && queueIndex == kDefaultPresentQueueIndex;
+    return false;
+}
+
+static bool ResolvePreferredQueueIndices(uint32_t& gameFamily, uint32_t& gameIndex, uint32_t& presentFamily, uint32_t& presentIndex)
+{
+    if (g_queueRoleIndices.enabled.load(std::memory_order_acquire))
+    {
+        gameFamily    = g_queueRoleIndices.gameQueueFamily.load(std::memory_order_acquire);
+        gameIndex     = g_queueRoleIndices.gameQueueIndex.load(std::memory_order_acquire);
+        presentFamily = g_queueRoleIndices.presentQueueFamily.load(std::memory_order_acquire);
+        presentIndex  = g_queueRoleIndices.presentQueueIndex.load(std::memory_order_acquire);
+        return true;
+    }
+
+    gameFamily    = kDefaultGameQueueFamily;
+    gameIndex     = kDefaultGameQueueIndex;
+    presentFamily = kDefaultPresentQueueFamily;
+    presentIndex  = kDefaultPresentQueueIndex;
+    return false;
+}
+
+static bool QueueExistsInCreateInfo(const VkDeviceCreateInfo* pCreateInfo, uint32_t queueFamily, uint32_t queueIndex)
+{
+    if (!pCreateInfo || !pCreateInfo->pQueueCreateInfos)
+        return false;
+
+    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+    {
+        const VkDeviceQueueCreateInfo& queueInfo = pCreateInfo->pQueueCreateInfos[i];
+        if (queueInfo.flags == 0 && queueInfo.queueFamilyIndex == queueFamily && queueIndex < queueInfo.queueCount)
+            return true;
+    }
+    return false;
+}
+
+static bool ResolveQueueForCapture(const VkDeviceCreateInfo* pCreateInfo,
+                                   uint32_t                  preferredFamily,
+                                   uint32_t                  preferredIndex,
+                                   uint32_t                  fallbackFamily,
+                                   uint32_t                  fallbackIndex,
+                                   uint32_t&                 outFamily,
+                                   uint32_t&                 outIndex)
+{
+    if (QueueExistsInCreateInfo(pCreateInfo, preferredFamily, preferredIndex))
+    {
+        outFamily = preferredFamily;
+        outIndex  = preferredIndex;
+        return true;
+    }
+
+    if (QueueExistsInCreateInfo(pCreateInfo, fallbackFamily, fallbackIndex))
+    {
+        outFamily = fallbackFamily;
+        outIndex  = fallbackIndex;
+        return true;
+    }
+
+    if (!pCreateInfo || !pCreateInfo->pQueueCreateInfos)
+        return false;
+
+    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i)
+    {
+        const VkDeviceQueueCreateInfo& queueInfo = pCreateInfo->pQueueCreateInfos[i];
+        if (queueInfo.flags == 0 && queueInfo.queueCount > 0)
+        {
+            outFamily = queueInfo.queueFamilyIndex;
+            outIndex  = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void CaptureFallbackQueuesForFi(VkPhysicalDevice physicalDevice, VkDevice device, const VkDeviceCreateInfo* pCreateInfo, PFN_vkGetDeviceProcAddr gdpa)
+{
+    if (g_deviceQueues.vkGameQueue != VK_NULL_HANDLE && g_deviceQueues.vkPresentQueue != VK_NULL_HANDLE)
+        return;
+
+    // Vulkan vkGetDeviceProcAddr returns a type-erased PFN_vkVoidFunction pointer that must be cast to PFN_vkGetDeviceQueue.
+    PFN_vkGetDeviceQueue getQ = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    if (!getQ)
+        return;
+
+    uint32_t   gameFamily    = 0;
+    uint32_t   gameIndex     = 0;
+    uint32_t   presentFamily = 0;
+    uint32_t   presentIndex  = 1;
+    const bool usingHints    = ResolvePreferredQueueIndices(gameFamily, gameIndex, presentFamily, presentIndex);
+
+    uint32_t selectedGameFamily = gameFamily;
+    uint32_t selectedGameIndex  = gameIndex;
+    if (!ResolveQueueForCapture(pCreateInfo, gameFamily, gameIndex, 0, 0, selectedGameFamily, selectedGameIndex))
+    {
+        NGLayerLog(NGLayerLogLevel::Info, "CreateDevice: no queue candidates found in VkDeviceCreateInfo for FI game queue capture");
+        return;
+    }
+    if ((selectedGameFamily != gameFamily || selectedGameIndex != gameIndex) && usingHints)
+    {
+        NGLayerLog(NGLayerLogLevel::Info,
+                   "CreateDevice: explicit game queue (family %u idx %u) unavailable; using family %u idx %u",
+                   gameFamily,
+                   gameIndex,
+                   selectedGameFamily,
+                   selectedGameIndex);
+    }
+
+    if (g_deviceQueues.vkGameQueue == VK_NULL_HANDLE)
+    {
+        VkQueue gameQ = VK_NULL_HANDLE;
+        getQ(device, selectedGameFamily, selectedGameIndex, &gameQ);
+        if (gameQ != VK_NULL_HANDLE)
+        {
+            g_deviceQueues.vkDevice          = device;
+            g_deviceQueues.vkPhysicalDevice  = physicalDevice;
+            g_deviceQueues.vkGameQueue       = gameQ;
+            g_deviceQueues.vkGameQueueFamily = selectedGameFamily;
+            g_queueCaptureState.gameSource   = QueueHandleSource::Fallback;
+            NGLayerLog(NGLayerLogLevel::Info,
+                       "CreateDevice: fallback gameQ=%p (family %u idx %u)%s",
+                       static_cast<const void*>(gameQ),
+                       selectedGameFamily,
+                       selectedGameIndex,
+                       usingHints ? " [explicit role]" : "");
+        }
+    }
+
+    uint32_t selectedPresentFamily = presentFamily;
+    uint32_t selectedPresentIndex  = presentIndex;
+    if (!ResolveQueueForCapture(pCreateInfo, presentFamily, presentIndex, selectedGameFamily, selectedGameIndex, selectedPresentFamily, selectedPresentIndex))
+    {
+        NGLayerLog(NGLayerLogLevel::Info, "CreateDevice: no queue candidates found in VkDeviceCreateInfo for FI present queue capture");
+        return;
+    }
+    if ((selectedPresentFamily != presentFamily || selectedPresentIndex != presentIndex) && usingHints)
+    {
+        NGLayerLog(NGLayerLogLevel::Info,
+                   "CreateDevice: explicit present queue (family %u idx %u) unavailable; using family %u idx %u",
+                   presentFamily,
+                   presentIndex,
+                   selectedPresentFamily,
+                   selectedPresentIndex);
+    }
+
+    if (g_deviceQueues.vkPresentQueue == VK_NULL_HANDLE)
+    {
+        VkQueue presentQ = VK_NULL_HANDLE;
+        getQ(device, selectedPresentFamily, selectedPresentIndex, &presentQ);
+        if (presentQ != VK_NULL_HANDLE)
+        {
+            g_deviceQueues.vkDevice             = device;
+            g_deviceQueues.vkPhysicalDevice     = physicalDevice;
+            g_deviceQueues.vkPresentQueue       = presentQ;
+            g_deviceQueues.vkPresentQueueFamily = selectedPresentFamily;
+            g_queueCaptureState.presentSource   = QueueHandleSource::Fallback;
+            NGLayerLog(NGLayerLogLevel::Info,
+                       "CreateDevice: fallback presentQ=%p (family %u idx %u)%s",
+                       static_cast<const void*>(presentQ),
+                       selectedPresentFamily,
+                       selectedPresentIndex,
+                       usingHints ? " [explicit role]" : "");
+        }
+        else
+        {
+            NGLayerLog(NGLayerLogLevel::Info, "CreateDevice: present queue family %u idx %u unavailable", selectedPresentFamily, selectedPresentIndex);
+        }
+    }
+}
+#endif
+
+#if defined(_WIN32)
+#define NGLAYER_RUNTIME_EXPORT extern "C" __declspec(dllexport)
+#else
+#define NGLAYER_RUNTIME_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+NGLAYER_RUNTIME_EXPORT void NGLayer_SetLogLevel(int level)
+{
+    NGLayerSetLogLevel(level);
+    if (const auto* api = TryRuntime())
+        api->setLogLevel(level);
+}
+
+NGLAYER_RUNTIME_EXPORT void NGLayer_SetLogTimestamps(bool enabled)
+{
+    NGLayerSetLogTimestamps(enabled);
+    if (const auto* api = TryRuntime())
+        api->setLogTimestamps(enabled);
+}
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+NGLAYER_RUNTIME_EXPORT void NGLayerRecordPhysicalPresent()
+{
+    if (const auto* api = TryRuntime())
+        api->recordPhysicalPresent();
+}
+
+NGLAYER_RUNTIME_EXPORT NGLayerSharedState* NGLayerGetSharedState()
+{
+    const auto* api = TryRuntime();
+    return api ? static_cast<NGLayerSharedState*>(api->getState(NGLayerSharedStateLayout, sizeof(NGLayerSharedState))) : nullptr;
+}
+
+NGLAYER_RUNTIME_EXPORT uint64_t NGLayerGetSharedStateSize()
+{
+    // This unversioned probe shipped only with the incompatible HDR-at-tail
+    // layout. Quarantine those consumers; original clients use the legacy getter,
+    // and new clients negotiate both layout and size through V1.
+    return 0;
+}
+
+NGLAYER_RUNTIME_EXPORT NGLayerSharedState* NGLayerGetSharedStateV1(uint64_t layout, uint64_t size)
+{
+    const auto* api = TryRuntime();
+    return api ? static_cast<NGLayerSharedState*>(api->getState(layout, size)) : nullptr;
+}
 #endif
 
 #undef VK_LAYER_EXPORT
@@ -46,82 +372,87 @@
 #if defined(__ANDROID__) && !defined(NDEBUG)
 __attribute__((constructor)) static void NGLayer_OnLibraryLoaded()
 {
-    __android_log_print(ANDROID_LOG_ERROR, "NGLAYER", "Arm NG Vulkan layer loaded pid=%d", getpid());
+    NGLayerLog(NGLayerLogLevel::Info, "Arm NG Vulkan layer loaded pid=%d", getpid());
 }
 #endif
 
-static void LayerLogImplV(const char* level, const char* fmt, va_list ap)
-{
-    char buf[2048];
-    int  n = std::snprintf(buf, sizeof(buf), "[NG][%s] ", level);
-    if (n < 0)
-        return;
-    std::vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
-
-    size_t len = std::strlen(buf);
-    if (len == 0 || buf[len - 1] != '\n')
-    {
-        if (len + 1 < sizeof(buf))
-        {
-            buf[len]     = '\n';
-            buf[len + 1] = '\0';
-        }
-    }
-
-#if defined(_WIN32)
-    OutputDebugStringA(buf);
-#endif
-
-#if defined(__ANDROID__)
-    if (strncmp(level, "E", 1) == 0)
-        __android_log_print(ANDROID_LOG_ERROR, "NGLAYER", "%s", buf);
-    else
-        __android_log_print(ANDROID_LOG_INFO, "NGLAYER", "%s", buf);
-#endif
-
-    std::fwrite(buf, 1, std::strlen(buf), stderr);
-    std::fflush(stderr);
-}
-
-static inline void LayerLog(const char* level, const char* fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    LayerLogImplV(level, fmt, ap);
-    va_end(ap);
-}
-
-#define LAYER_LOGI(fmt, ...)               \
-    do                                     \
-    {                                      \
-        LayerLog("I", fmt, ##__VA_ARGS__); \
+#define LAYER_LOGI(fmt, ...)                                   \
+    do                                                         \
+    {                                                          \
+        NGLayerLog(NGLayerLogLevel::Info, fmt, ##__VA_ARGS__); \
     } while (0)
-#define LAYER_LOGE(fmt, ...)               \
-    do                                     \
-    {                                      \
-        LayerLog("E", fmt, ##__VA_ARGS__); \
+#define LAYER_LOGE(fmt, ...)                                    \
+    do                                                          \
+    {                                                           \
+        NGLayerLog(NGLayerLogLevel::Error, fmt, ##__VA_ARGS__); \
     } while (0)
 
 // Custom defination of DipatchableTable
 struct VkLayerInstanceDispatchTable
 {
-    PFN_vkGetInstanceProcAddr                GetInstanceProcAddr                = nullptr;
-    PFN_vkCreateDevice                       CreateDevice                       = nullptr;
-    PFN_vkDestroyInstance                    DestroyInstance                    = nullptr;
-    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
-    PFN_vkGetPhysicalDeviceProperties        GetPhysicalDeviceProperties        = nullptr;
-    PFN_vkGetPhysicalDeviceFeatures2         GetPhysicalDeviceFeatures2         = nullptr;
-    PFN_vkGetPhysicalDeviceFeatures2KHR      GetPhysicalDeviceFeatures2KHR      = nullptr;
+    PFN_vkGetInstanceProcAddr                     GetInstanceProcAddr                     = nullptr;
+    PFN_vkCreateDevice                            CreateDevice                            = nullptr;
+    PFN_vkDestroyInstance                         DestroyInstance                         = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties      EnumerateDeviceExtensionProperties      = nullptr;
+    PFN_vkGetPhysicalDeviceProperties             GetPhysicalDeviceProperties             = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2              GetPhysicalDeviceFeatures2              = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2KHR           GetPhysicalDeviceFeatures2KHR           = nullptr;
 };
 
 struct VkLayerDispatchTable
 {
-    PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
-    PFN_vkDestroyDevice     DestroyDevice     = nullptr;
+    bool                                  PacingEnabled                   = false;
+    VkDevice                              Device                          = VK_NULL_HANDLE;
+    PFN_vkGetDeviceProcAddr               GetDeviceProcAddr               = nullptr;
+    PFN_vkDestroyDevice                   DestroyDevice                   = nullptr;
+    PFN_vkDeviceWaitIdle                  DeviceWaitIdle                  = nullptr;
+    PFN_vkGetDeviceQueue                  GetDeviceQueue                  = nullptr;
+    PFN_vkQueueSubmit                     QueueSubmit                     = nullptr;
+    PFN_vkQueueSubmit2                    QueueSubmit2                    = nullptr;
+    PFN_vkQueueSubmit2KHR                 QueueSubmit2KHR                 = nullptr;
+    PFN_vkQueueBindSparse                 QueueBindSparse                 = nullptr;
+    PFN_vkQueueWaitIdle                   QueueWaitIdle                   = nullptr;
+    PFN_vkCreateSwapchainKHR              CreateSwapchainKHR              = nullptr;
+    PFN_vkDestroySwapchainKHR             DestroySwapchainKHR             = nullptr;
+    PFN_vkQueuePresentKHR                 QueuePresentKHR                 = nullptr;
+    PFN_vkAcquireNextImageKHR             AcquireNextImageKHR             = nullptr;
+    PFN_vkAcquireNextImage2KHR            AcquireNextImage2KHR            = nullptr;
+    PFN_vkGetSwapchainImagesKHR           GetSwapchainImagesKHR           = nullptr;
+    PFN_vkSetHdrMetadataEXT               SetHdrMetadataEXT               = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTimingGOOGLE = nullptr;
+    PFN_vkGetRefreshCycleDurationGOOGLE   GetRefreshCycleDurationGOOGLE   = nullptr;
 };
 
-std::mutex                          g_Lock;
-typedef std::lock_guard<std::mutex> ScopedLock;
+static VkLayerDispatchTable InitDeviceDispatchTable(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, bool pacingEnabled)
+{
+    VkLayerDispatchTable table;
+    table.PacingEnabled = pacingEnabled;
+    table.Device        = device;
+    if (!gdpa || device == VK_NULL_HANDLE)
+        return table;
+
+    // Vulkan vkGetDeviceProcAddr returns type-erased PFN_vkVoidFunction pointers that must be cast to each command's PFN_vk* signature.
+    table.GetDeviceProcAddr               = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gdpa(device, "vkGetDeviceProcAddr"));
+    table.DestroyDevice                   = reinterpret_cast<PFN_vkDestroyDevice>(gdpa(device, "vkDestroyDevice"));
+    table.DeviceWaitIdle                  = reinterpret_cast<PFN_vkDeviceWaitIdle>(gdpa(device, "vkDeviceWaitIdle"));
+    table.GetDeviceQueue                  = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(device, "vkGetDeviceQueue"));
+    table.QueueSubmit                     = reinterpret_cast<PFN_vkQueueSubmit>(gdpa(device, "vkQueueSubmit"));
+    table.QueueSubmit2                    = reinterpret_cast<PFN_vkQueueSubmit2>(gdpa(device, "vkQueueSubmit2"));
+    table.QueueSubmit2KHR                 = reinterpret_cast<PFN_vkQueueSubmit2KHR>(gdpa(device, "vkQueueSubmit2KHR"));
+    table.QueueBindSparse                 = reinterpret_cast<PFN_vkQueueBindSparse>(gdpa(device, "vkQueueBindSparse"));
+    table.QueueWaitIdle                   = reinterpret_cast<PFN_vkQueueWaitIdle>(gdpa(device, "vkQueueWaitIdle"));
+    table.CreateSwapchainKHR              = reinterpret_cast<PFN_vkCreateSwapchainKHR>(gdpa(device, "vkCreateSwapchainKHR"));
+    table.DestroySwapchainKHR             = reinterpret_cast<PFN_vkDestroySwapchainKHR>(gdpa(device, "vkDestroySwapchainKHR"));
+    table.QueuePresentKHR                 = reinterpret_cast<PFN_vkQueuePresentKHR>(gdpa(device, "vkQueuePresentKHR"));
+    table.AcquireNextImageKHR             = reinterpret_cast<PFN_vkAcquireNextImageKHR>(gdpa(device, "vkAcquireNextImageKHR"));
+    table.AcquireNextImage2KHR            = reinterpret_cast<PFN_vkAcquireNextImage2KHR>(gdpa(device, "vkAcquireNextImage2KHR"));
+    table.GetSwapchainImagesKHR           = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(gdpa(device, "vkGetSwapchainImagesKHR"));
+    table.SetHdrMetadataEXT               = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(gdpa(device, "vkSetHdrMetadataEXT"));
+    table.GetPastPresentationTimingGOOGLE = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(gdpa(device, "vkGetPastPresentationTimingGOOGLE"));
+    table.GetRefreshCycleDurationGOOGLE   = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(gdpa(device, "vkGetRefreshCycleDurationGOOGLE"));
+    return table;
+}
 
 template <typename DispatchableType>
 void* GetKey(DispatchableType inst)
@@ -131,8 +462,40 @@ void* GetKey(DispatchableType inst)
 
 std::map<void*, VkLayerInstanceDispatchTable> g_instanceDispatchTable;
 std::map<void*, VkLayerDispatchTable>         g_deviceDispatchTable;
+std::map<void*, VkPhysicalDevice>             g_physicalDeviceMap;
+std::map<void*, VkInstance>                   g_instanceHandleMap;  // dispatch key → VkInstance (used by InitVulkanWrapper)
 
 static constexpr const char* kLayerName = "VK_LAYER_ARM_NG";
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+template <typename DispatchableType, typename Function>
+static Function LookupDeviceProc(DispatchableType handle, Function VkLayerDispatchTable::*member, bool* outPacingEnabled = nullptr)
+{
+    if (outPacingEnabled)
+        *outPacingEnabled = false;
+    if (handle == VK_NULL_HANDLE)
+        return nullptr;
+
+    ScopedLock lock(g_Lock);
+    const auto it = g_deviceDispatchTable.find(GetKey(handle));
+    if (it == g_deviceDispatchTable.end())
+        return nullptr;
+    if (outPacingEnabled)
+        *outPacingEnabled = it->second.PacingEnabled;
+    return it->second.*member;
+}
+
+NGLAYER_RUNTIME_EXPORT FfxErrorCode NGLayer_SetPacingEnabled(uint32_t enabled)
+{
+    ScopedLock lock(g_Lock);
+    if (enabled > 1 || g_pacingConfigurationLocked)
+        return FFX_ERROR_INVALID_ARGUMENT;
+    if (enabled && !TryRuntime())
+        return FFX_ERROR_INVALID_VERSION;
+    g_pacingEnabled = enabled != 0;
+    return FFX_OK;
+}
+#endif
 
 // ARM extension feature nodes used to query / inject the ARM ML features
 // plus their sync2 interaction feature and the SDK's timeline requirement.
@@ -275,17 +638,22 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateInstance(const VkInstanceCreat
     }
 
     VkLayerInstanceDispatchTable dispatchTable;
-    dispatchTable.GetInstanceProcAddr                = (PFN_vkGetInstanceProcAddr)gpa(*pInstance, "vkGetInstanceProcAddr");
-    dispatchTable.CreateDevice                       = (PFN_vkCreateDevice)gpa(*pInstance, "vkCreateDevice");
-    dispatchTable.DestroyInstance                    = (PFN_vkDestroyInstance)gpa(*pInstance, "vkDestroyInstance");
-    dispatchTable.EnumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)gpa(*pInstance, "vkEnumerateDeviceExtensionProperties");
-    dispatchTable.GetPhysicalDeviceProperties        = (PFN_vkGetPhysicalDeviceProperties)gpa(*pInstance, "vkGetPhysicalDeviceProperties");
-    dispatchTable.GetPhysicalDeviceFeatures2         = (PFN_vkGetPhysicalDeviceFeatures2)gpa(*pInstance, "vkGetPhysicalDeviceFeatures2");
-    dispatchTable.GetPhysicalDeviceFeatures2KHR      = (PFN_vkGetPhysicalDeviceFeatures2KHR)gpa(*pInstance, "vkGetPhysicalDeviceFeatures2KHR");
+    // Vulkan vkGetInstanceProcAddr returns type-erased PFN_vkVoidFunction pointers that must be cast to each command's PFN_vk* signature.
+    dispatchTable.GetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(gpa(*pInstance, "vkGetInstanceProcAddr"));
+    dispatchTable.CreateDevice        = reinterpret_cast<PFN_vkCreateDevice>(gpa(*pInstance, "vkCreateDevice"));
+    dispatchTable.DestroyInstance     = reinterpret_cast<PFN_vkDestroyInstance>(gpa(*pInstance, "vkDestroyInstance"));
+    dispatchTable.EnumerateDeviceExtensionProperties =
+        reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gpa(*pInstance, "vkEnumerateDeviceExtensionProperties"));
+    dispatchTable.GetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gpa(*pInstance, "vkGetPhysicalDeviceProperties"));
+    dispatchTable.GetPhysicalDeviceSurfaceCapabilitiesKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(gpa(*pInstance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    dispatchTable.GetPhysicalDeviceFeatures2    = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gpa(*pInstance, "vkGetPhysicalDeviceFeatures2"));
+    dispatchTable.GetPhysicalDeviceFeatures2KHR = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2KHR>(gpa(*pInstance, "vkGetPhysicalDeviceFeatures2KHR"));
 
     {
         ScopedLock l(g_Lock);
         g_instanceDispatchTable[GetKey(*pInstance)] = dispatchTable;
+        g_instanceHandleMap[GetKey(*pInstance)]     = *pInstance;
     }
 
     return ret;
@@ -302,6 +670,7 @@ VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroyInstance(VkInstance instance, con
             destroy = it->second.DestroyInstance;
             g_instanceDispatchTable.erase(it);
         }
+        g_instanceHandleMap.erase(GetKey(instance));
     }
 
     if (destroy)
@@ -309,6 +678,32 @@ VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroyInstance(VkInstance instance, con
         destroy(instance, pAllocator);
     }
 }
+
+#if defined(__ANDROID__)
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateAndroidSurfaceKHR(VkInstance                           instance,
+                                                                    const VkAndroidSurfaceCreateInfoKHR* pCreateInfo,
+                                                                    const VkAllocationCallbacks*         pAllocator,
+                                                                    VkSurfaceKHR*                        pSurface)
+{
+    PFN_vkCreateAndroidSurfaceKHR fn = nullptr;
+    {
+        ScopedLock l(g_Lock);
+        auto       it = g_instanceDispatchTable.find(GetKey(instance));
+        if (it != g_instanceDispatchTable.end())
+            fn = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+                it->second.GetInstanceProcAddr ? it->second.GetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR") : nullptr);
+    }
+    if (!fn)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult result = fn(instance, pCreateInfo, pAllocator, pSurface);
+    if (result == VK_SUCCESS && pCreateInfo && pCreateInfo->window)
+    {
+        g_nativeWindow = pCreateInfo->window;
+        LAYER_LOGI("CreateAndroidSurfaceKHR: captured ANativeWindow=%p", static_cast<const void*>(g_nativeWindow));
+    }
+    return result;
+}
+#endif
 
 static bool HasExtension(const std::vector<VkExtensionProperties>& extensions, const char* name)
 {
@@ -326,9 +721,45 @@ static bool HasExtension(const std::vector<const char*>& extensions, const char*
     return false;
 }
 
+namespace ng_layer
+{
+    constexpr size_t kMaxDeviceChainDepth = 256;
+}  // namespace ng_layer
+
+static bool ValidateDeviceCreateChain(const void* pNext)
+{
+    const VkBaseInStructure* visited[ng_layer::kMaxDeviceChainDepth]{};
+    const VkBaseInStructure* it    = reinterpret_cast<const VkBaseInStructure*>(pNext);
+    size_t                   depth = 0;
+    for (; it != nullptr && depth < ng_layer::kMaxDeviceChainDepth; it = it->pNext, ++depth)
+    {
+        for (size_t i = 0; i < depth; ++i)
+        {
+            if (visited[i] == it)
+            {
+                LAYER_LOGE("pNext chain contains a cycle");
+                return false;
+            }
+        }
+        visited[depth] = it;
+    }
+
+    if (it != nullptr)
+    {
+        LAYER_LOGE("pNext chain exceeds maximum supported depth (%zu)", ng_layer::kMaxDeviceChainDepth);
+        return false;
+    }
+
+    return true;
+}
+
 static const VkBaseInStructure* FindTypedStructure(const void* pNext, VkStructureType target)
 {
-    for (const VkBaseInStructure* it = reinterpret_cast<const VkBaseInStructure*>(pNext); it != nullptr; it = it->pNext)
+    // All callers validate the entire create chain before lookup, including nodes
+    // after the target. The local bound also prevents accidental unbounded reuse.
+    size_t depth = 0;
+    for (const VkBaseInStructure* it = reinterpret_cast<const VkBaseInStructure*>(pNext); it != nullptr && depth < ng_layer::kMaxDeviceChainDepth;
+         it                          = it->pNext, ++depth)
     {
         if (it->sType == target)
             return it;
@@ -422,7 +853,13 @@ static ExtensionFlags AreExtensionsProvidedByApp(const VkDeviceCreateInfo* pCrea
                              FindTypedStructure(pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) != nullptr;
 
     // Extension-name kinds.
-    const std::vector<const char*> extensions(pCreateInfo->ppEnabledExtensionNames, pCreateInfo->ppEnabledExtensionNames + pCreateInfo->enabledExtensionCount);
+    std::vector<const char*> extensions;
+    if (pCreateInfo->enabledExtensionCount > 0)
+    {
+        if (pCreateInfo->ppEnabledExtensionNames == nullptr)
+            return out;
+        extensions.assign(pCreateInfo->ppEnabledExtensionNames, pCreateInfo->ppEnabledExtensionNames + pCreateInfo->enabledExtensionCount);
+    }
     out.extended_flags           = HasExtension(extensions, kExtendedFlagsExtName);
     out.maintenance5             = HasExtension(extensions, VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     out.deferred_host_operations = HasExtension(extensions, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -682,6 +1119,22 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateDevice(VkPhysicalDevice       
                                                          const VkAllocationCallbacks* pAllocator,
                                                          VkDevice*                    pDevice)
 {
+    if (pCreateInfo == nullptr || pDevice == nullptr)
+    {
+        LAYER_LOGE("CreateDevice: null create info or output device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->enabledExtensionCount > 0 && pCreateInfo->ppEnabledExtensionNames == nullptr)
+    {
+        LAYER_LOGE("CreateDevice: non-zero enabledExtensionCount with null ppEnabledExtensionNames");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    if (!ValidateDeviceCreateChain(pCreateInfo->pNext))
+    {
+        LAYER_LOGE("CreateDevice: rejecting malformed pNext chain");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     LAYER_LOGI("CreateDevice enter: phys=%p, pNext=%p, extCount=%u", (void*)physicalDevice, pCreateInfo->pNext, pCreateInfo->enabledExtensionCount);
 
     VkLayerDeviceCreateInfo* createInfo = (VkLayerDeviceCreateInfo*)pCreateInfo->pNext;
@@ -749,26 +1202,80 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateDevice(VkPhysicalDevice       
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    bool pacingEnabled = false;
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    {
+        ScopedLock lock(g_Lock);
+        g_pacingConfigurationLocked = true;
+        pacingEnabled               = g_pacingEnabled;
+    }
+#endif
+
+    const VkDeviceCreateInfo* effectiveInfo = pCreateInfo;
+
     // If no ARM extension/feature mutation is requested, preserve app behavior by
     // passing VkDeviceCreateInfo through untouched.
     if (!inject.AnyMutation() && extensions.size() == pCreateInfo->enabledExtensionCount)
     {
         LAYER_LOGI("CreateDevice passthrough: no ARM extension or feature mutation");
-        VkResult ret = createFunc(physicalDevice, pCreateInfo, pAllocator, pDevice);
+
+#if defined(__ANDROID__)
+        // FI queue capture uses the application's requested queues and configured
+        // role indices, with fallback when a preferred queue is unavailable.
+#endif
+        VkResult ret = createFunc(physicalDevice, effectiveInfo, pAllocator, pDevice);
         if (ret != VK_SUCCESS)
         {
             LAYER_LOGE("Failed to create device");
             return ret;
         }
-
-        VkLayerDispatchTable table;
-        table.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gdpa(*pDevice, "vkGetDeviceProcAddr");
-        table.DestroyDevice     = (PFN_vkDestroyDevice)gdpa(*pDevice, "vkDestroyDevice");
+        const VkLayerDispatchTable table = InitDeviceDispatchTable(*pDevice, gdpa, pacingEnabled);
 
         {
             ScopedLock l(g_Lock);
             g_deviceDispatchTable[GetKey(*pDevice)] = table;
+            g_physicalDeviceMap[GetKey(*pDevice)]   = physicalDevice;
         }
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+        if (pacingEnabled)
+        {
+            bool       fiWrapperReady = false;
+            VkInstance vkInstance     = VK_NULL_HANDLE;
+            {
+                ScopedLock l(g_Lock);
+                auto       instIt = g_instanceHandleMap.find(GetKey(physicalDevice));
+                if (instIt != g_instanceHandleMap.end())
+                    vkInstance = instIt->second;
+            }
+            if (vkInstance != VK_NULL_HANDLE)
+            {
+                VkDeviceContext deviceContext{};
+                deviceContext.vkDevice              = *pDevice;
+                deviceContext.vkPhysicalDevice      = physicalDevice;
+                deviceContext.vkDeviceProcAddr      = gdpa;
+                deviceContext.vkInstance            = vkInstance;
+                deviceContext.vkGetInstanceProcAddr = idt.GetInstanceProcAddr;
+                if (Runtime().initialize(&deviceContext))
+                {
+                    fiWrapperReady = true;
+                    LAYER_LOGI("CreateDevice: InitVulkanWrapper succeeded for device %p", static_cast<const void*>(*pDevice));
+                }
+                else
+                    LAYER_LOGE("CreateDevice: InitVulkanWrapper failed for device %p", static_cast<const void*>(*pDevice));
+            }
+            else
+            {
+                LAYER_LOGE("CreateDevice: no VkInstance for physicalDevice %p; skipping InitVulkanWrapper", static_cast<const void*>(physicalDevice));
+            }
+            if (!fiWrapperReady)
+            {
+                Runtime().initialize(nullptr);
+                LAYER_LOGE("CreateDevice: FI disabled for this device because InitVulkanWrapper was unavailable");
+            }
+            CaptureFallbackQueuesForFi(physicalDevice, *pDevice, pCreateInfo, gdpa);
+        }
+#endif
         return VK_SUCCESS;
     }
 
@@ -788,7 +1295,7 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateDevice(VkPhysicalDevice       
 
     const void* head = inject.AnyMutation() ? BuildEnabledFeaturesChain(pCreateInfo->pNext, inject, hasFeatures2, createFeatures) : pCreateInfo->pNext;
 
-    VkDeviceCreateInfo cloned      = *pCreateInfo;
+    VkDeviceCreateInfo cloned      = *effectiveInfo;
     cloned.pNext                   = head;
     cloned.enabledExtensionCount   = static_cast<uint32_t>(extensions.size());
     cloned.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
@@ -808,20 +1315,76 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateDevice(VkPhysicalDevice       
         return ret;
     }
 
-    VkLayerDispatchTable table;
-    table.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gdpa(*pDevice, "vkGetDeviceProcAddr");
-    table.DestroyDevice     = (PFN_vkDestroyDevice)gdpa(*pDevice, "vkDestroyDevice");
+    const VkLayerDispatchTable table = InitDeviceDispatchTable(*pDevice, gdpa, pacingEnabled);
 
     {
         ScopedLock l(g_Lock);
         g_deviceDispatchTable[GetKey(*pDevice)] = table;
+        g_physicalDeviceMap[GetKey(*pDevice)]   = physicalDevice;
     }
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    if (pacingEnabled)
+    {
+        bool       fiWrapperReady = false;
+        VkInstance vkInstance     = VK_NULL_HANDLE;
+        {
+            ScopedLock l(g_Lock);
+            auto       instIt = g_instanceHandleMap.find(GetKey(physicalDevice));
+            if (instIt != g_instanceHandleMap.end())
+                vkInstance = instIt->second;
+        }
+        if (vkInstance != VK_NULL_HANDLE)
+        {
+            VkDeviceContext deviceContext{};
+            deviceContext.vkDevice              = *pDevice;
+            deviceContext.vkPhysicalDevice      = physicalDevice;
+            deviceContext.vkDeviceProcAddr      = gdpa;
+            deviceContext.vkInstance            = vkInstance;
+            deviceContext.vkGetInstanceProcAddr = idt.GetInstanceProcAddr;
+            if (Runtime().initialize(&deviceContext))
+            {
+                fiWrapperReady = true;
+                LAYER_LOGI("CreateDevice: InitVulkanWrapper succeeded for device %p", static_cast<const void*>(*pDevice));
+            }
+            else
+                LAYER_LOGE("CreateDevice: InitVulkanWrapper failed for device %p", static_cast<const void*>(*pDevice));
+        }
+        else
+        {
+            LAYER_LOGE("CreateDevice: no VkInstance for physicalDevice %p; skipping InitVulkanWrapper", static_cast<const void*>(physicalDevice));
+        }
+        if (!fiWrapperReady)
+        {
+            Runtime().initialize(nullptr);
+            LAYER_LOGE("CreateDevice: FI disabled for this device because InitVulkanWrapper was unavailable");
+        }
+        CaptureFallbackQueuesForFi(physicalDevice, *pDevice, pCreateInfo, gdpa);
+    }
+#endif
 
     return ret;
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator)
 {
+    if (device == VK_NULL_HANDLE)
+        return;
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    bool pacingEnabled = false;
+    (void)LookupDeviceProc(device, &VkLayerDispatchTable::DestroyDevice, &pacingEnabled);
+    if (pacingEnabled)
+        Runtime().shutdownDevice(device);
+    {
+        ScopedLock lock(g_Lock);
+        if (g_deviceQueues.vkDevice == device)
+        {
+            g_deviceQueues      = {};
+            g_queueCaptureState = {};
+        }
+    }
+#endif
+
     PFN_vkDestroyDevice destroy = nullptr;
     {
         ScopedLock l(g_Lock);
@@ -832,6 +1395,7 @@ VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroyDevice(VkDevice device, const VkA
             destroy = it->second.DestroyDevice;
             g_deviceDispatchTable.erase(it);
         }
+        g_physicalDeviceMap.erase(GetKey(device));
     }
 
     if (destroy)
@@ -895,6 +1459,214 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_EnumerateDeviceExtensionProperties(V
     return enumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
 }
 
+#if NGLAYER_USE_FRAME_INTERPOLATION
+// Producer-supplied generated-image handoff contract for FI output copies.
+// When no ready, non-null, size-compatible handoff image is available (and direct
+// output is not active), the FI callback returns an error so the interpolated
+// output is omitted rather than copying presentColor.
+//
+// The SDK creates replacement backbuffers and FI outputs with the same format,
+// extent and sample count. The producer must provide a same-device, single-sample
+// 2D color handoff image matching those properties, with TRANSFER_SRC usage and
+// the final color encoding. This copy performs no format or color conversion.
+// A bare VkImage exposes no query for these properties; the handoff relies on
+// the producer contract, not on imageFormat, which describes the UI texture.
+// NFRU publishes the rotated generated frame and UI from the render-thread
+// OnBackBufferReadyToPresent callback, before this frame's present is queued.
+NGLAYER_RUNTIME_EXPORT void NGLayer_SetFrameGenerationEnabled(bool enabled)
+{
+    if (const auto* api = TryRuntime())
+        api->configureFrameGeneration(enabled);
+}
+
+NGLAYER_RUNTIME_EXPORT void NGLayer_SetQueueRoleIndices(uint32_t gameQueueFamily,
+                                                        uint32_t gameQueueIndex,
+                                                        uint32_t presentQueueFamily,
+                                                        uint32_t presentQueueIndex)
+{
+    g_queueRoleIndices.gameQueueFamily.store(gameQueueFamily, std::memory_order_release);
+    g_queueRoleIndices.gameQueueIndex.store(gameQueueIndex, std::memory_order_release);
+    g_queueRoleIndices.presentQueueFamily.store(presentQueueFamily, std::memory_order_release);
+    g_queueRoleIndices.presentQueueIndex.store(presentQueueIndex, std::memory_order_release);
+    g_queueRoleIndices.enabled.store(true, std::memory_order_release);
+
+    LAYER_LOGI(
+        "SetQueueRoleIndices: game=(family %u idx %u) present=(family %u idx %u)", gameQueueFamily, gameQueueIndex, presentQueueFamily, presentQueueIndex);
+}
+
+NGLAYER_RUNTIME_EXPORT FfxErrorCode NGLayer_GetDirectInterpolationOutputV2(uint32_t expectedWidth, uint32_t expectedHeight, FfxResource* output)
+{
+    if (const auto* api = TryRuntime())
+        return api->directOutput(expectedWidth, expectedHeight, output);
+    if (output)
+        *output = {};
+    return FFX_ERROR_INVALID_VERSION;
+}
+
+NGLAYER_RUNTIME_EXPORT FfxErrorCode NGLayer_GetDirectInterpolationOutput(FfxResource* output)
+{
+    // Zero dimensions cancel a pending request without querying the GPU or arming
+    // a new one. Preserve the original one-pointer ABI, but require local output.
+    return NGLayer_GetDirectInterpolationOutputV2(0, 0, output);
+}
+
+NGLAYER_RUNTIME_EXPORT void NGLayer_SetOnlyPresentInterpolated(bool enabled)
+{
+    if (const auto* api = TryRuntime())
+        api->configureOnlyInterpolated(enabled);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_CreateSwapchainKHR(VkDevice                        device,
+                                                               const VkSwapchainCreateInfoKHR* pCreateInfo,
+                                                               const VkAllocationCallbacks*    pAllocator,
+                                                               VkSwapchainKHR*                 pSwapchain)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(device, &VkLayerDispatchTable::CreateSwapchainKHR, &pacingEnabled);
+    if (!pacingEnabled)
+    {
+        return next ? next(device, pCreateInfo, pAllocator, pSwapchain) : VK_ERROR_INITIALIZATION_FAILED;
+    }
+    NGFiSwapchainCreate dispatch{};
+    {
+        ScopedLock lock(g_Lock);
+        auto       it = g_deviceDispatchTable.find(GetKey(device));
+        if (it == g_deviceDispatchTable.end())
+            return VK_ERROR_INITIALIZATION_FAILED;
+        dispatch.create = it->second.CreateSwapchainKHR;
+        dispatch.queues = g_deviceQueues;
+        if (dispatch.queues.vkPhysicalDevice != VK_NULL_HANDLE)
+        {
+            auto instance = g_instanceDispatchTable.find(GetKey(dispatch.queues.vkPhysicalDevice));
+            if (instance != g_instanceDispatchTable.end())
+                dispatch.surfaceCapabilities = instance->second.GetPhysicalDeviceSurfaceCapabilitiesKHR;
+        }
+    }
+#if defined(__ANDROID__)
+    dispatch.nativeWindow = g_nativeWindow;
+#endif
+    return Runtime().createSwapchain(device, pCreateInfo, pAllocator, pSwapchain, &dispatch);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(queue, &VkLayerDispatchTable::QueuePresentKHR, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(queue, pPresentInfo) : VK_ERROR_INITIALIZATION_FAILED;
+    return Runtime().present(queue, pPresentInfo, fn);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL NGLayer_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::DestroySwapchainKHR, &pacingEnabled);
+    if (pacingEnabled)
+        Runtime().destroySwapchain(device, swapchain, pAllocator, fn);
+    else if (fn)
+        fn(device, swapchain, pAllocator);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL NGLayer_GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue)
+{
+    bool pacingEnabled  = false;
+    auto getDeviceQueue = LookupDeviceProc(device, &VkLayerDispatchTable::GetDeviceQueue, &pacingEnabled);
+    if (getDeviceQueue)
+        getDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
+
+    if (!pacingEnabled)
+        return;
+    // Cache queue role selection for FI setup in CreateSwapchainKHR.
+    // Role matching uses explicit indices when provided via NGLayer_SetQueueRoleIndices;
+    // otherwise it falls back to the legacy 0/0 (game) and 0/1 (present) defaults.
+    if (pQueue && *pQueue != VK_NULL_HANDLE)
+    {
+        bool roleConfigured = false;
+        bool isGameQueue    = false;
+        bool isPresentQueue = false;
+        roleConfigured      = GetQueueRoleMatch(queueFamilyIndex, queueIndex, isGameQueue, isPresentQueue);
+
+        ScopedLock l(g_Lock);
+        auto       it = g_physicalDeviceMap.find(GetKey(device));
+        if (it != g_physicalDeviceMap.end() && g_deviceQueues.vkPhysicalDevice == VK_NULL_HANDLE)
+            g_deviceQueues.vkPhysicalDevice = it->second;
+
+        if (isGameQueue)
+        {
+            bool canAssign = g_deviceQueues.vkGameQueue == VK_NULL_HANDLE;
+            if (!canAssign && roleConfigured && g_queueCaptureState.gameSource == QueueHandleSource::Fallback &&
+                (g_deviceQueues.vkDevice == VK_NULL_HANDLE || g_deviceQueues.vkDevice == device))
+            {
+                canAssign = true;
+                LAYER_LOGI("GetDeviceQueue: overriding cached gameQ with explicit-role match (family %u idx %u)", queueFamilyIndex, queueIndex);
+            }
+            if (!canAssign && roleConfigured && g_queueCaptureState.gameSource == QueueHandleSource::HookedGetDeviceQueue &&
+                g_deviceQueues.vkGameQueue != *pQueue)
+            {
+                LAYER_LOGI("GetDeviceQueue: keeping first explicit-role gameQ=%p; ignore different handle=%p (family %u idx %u)",
+                           static_cast<const void*>(g_deviceQueues.vkGameQueue),
+                           static_cast<const void*>(*pQueue),
+                           queueFamilyIndex,
+                           queueIndex);
+            }
+            if (!canAssign && roleConfigured && g_deviceQueues.vkDevice != VK_NULL_HANDLE && g_deviceQueues.vkDevice != device)
+                LAYER_LOGE("GetDeviceQueue: explicit-role gameQ match from device %p ignored (active device is %p)",
+                           static_cast<const void*>(device),
+                           static_cast<const void*>(g_deviceQueues.vkDevice));
+
+            if (canAssign)
+            {
+                g_deviceQueues.vkGameQueue       = *pQueue;
+                g_deviceQueues.vkGameQueueFamily = queueFamilyIndex;
+                g_deviceQueues.vkDevice          = device;
+                g_queueCaptureState.gameSource   = QueueHandleSource::HookedGetDeviceQueue;
+                LAYER_LOGI("GetDeviceQueue: gameQ=%p (family %u idx %u)%s",
+                           static_cast<const void*>(*pQueue),
+                           queueFamilyIndex,
+                           queueIndex,
+                           roleConfigured ? " [explicit role]" : "");
+            }
+        }
+        if (isPresentQueue)
+        {
+            bool canAssign = g_deviceQueues.vkPresentQueue == VK_NULL_HANDLE;
+            if (!canAssign && roleConfigured && g_queueCaptureState.presentSource == QueueHandleSource::Fallback &&
+                (g_deviceQueues.vkDevice == VK_NULL_HANDLE || g_deviceQueues.vkDevice == device))
+            {
+                canAssign = true;
+                LAYER_LOGI("GetDeviceQueue: overriding cached presentQ with explicit-role match (family %u idx %u)", queueFamilyIndex, queueIndex);
+            }
+            if (!canAssign && roleConfigured && g_queueCaptureState.presentSource == QueueHandleSource::HookedGetDeviceQueue &&
+                g_deviceQueues.vkPresentQueue != *pQueue)
+            {
+                LAYER_LOGI("GetDeviceQueue: keeping first explicit-role presentQ=%p; ignore different handle=%p (family %u idx %u)",
+                           static_cast<const void*>(g_deviceQueues.vkPresentQueue),
+                           static_cast<const void*>(*pQueue),
+                           queueFamilyIndex,
+                           queueIndex);
+            }
+            if (!canAssign && roleConfigured && g_deviceQueues.vkDevice != VK_NULL_HANDLE && g_deviceQueues.vkDevice != device)
+                LAYER_LOGE("GetDeviceQueue: explicit-role presentQ match from device %p ignored (active device is %p)",
+                           static_cast<const void*>(device),
+                           static_cast<const void*>(g_deviceQueues.vkDevice));
+
+            if (canAssign)
+            {
+                g_deviceQueues.vkPresentQueue       = *pQueue;
+                g_deviceQueues.vkPresentQueueFamily = queueFamilyIndex;
+                g_deviceQueues.vkDevice             = device;
+                g_queueCaptureState.presentSource   = QueueHandleSource::HookedGetDeviceQueue;
+                LAYER_LOGI("GetDeviceQueue: presentQ=%p (family %u idx %u)%s",
+                           static_cast<const void*>(*pQueue),
+                           queueFamilyIndex,
+                           queueIndex,
+                           roleConfigured ? " [explicit role]" : " — FI dedicated queue");
+            }
+        }
+    }
+}
+#endif
+
 #define GETPROCADDR(func)           \
     if (!strcmp(pName, "vk" #func)) \
         return (PFN_vkVoidFunction)&NGLayer_##func;
@@ -904,8 +1676,164 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_EnumerateDeviceExtensionProperties(V
         return (PFN_vkVoidFunction)&NGLayer_##func; \
     }
 
+#if NGLAYER_USE_FRAME_INTERPOLATION
+VK_LAYER_EXPORT VkResult VKAPI_CALL
+NGLayer_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::AcquireNextImageKHR, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(device, swapchain, timeout, semaphore, fence, pImageIndex) : VK_ERROR_INITIALIZATION_FAILED;
+    return Runtime().acquireNextImage(device, swapchain, timeout, semaphore, fence, pImageIndex, fn);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::AcquireNextImage2KHR, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(device, pAcquireInfo, pImageIndex) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    return Runtime().acquireNextImage2(device, pAcquireInfo, pImageIndex, fn);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_GetSwapchainImagesKHR(VkDevice       device,
+                                                                  VkSwapchainKHR swapchain,
+                                                                  uint32_t*      pSwapchainImageCount,
+                                                                  VkImage*       pSwapchainImages)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::GetSwapchainImagesKHR, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(device, swapchain, pSwapchainImageCount, pSwapchainImages) : VK_ERROR_INITIALIZATION_FAILED;
+    return Runtime().getImages(device, swapchain, pSwapchainImageCount, pSwapchainImages, fn);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL NGLayer_SetHdrMetadataEXT(VkDevice                device,
+                                                          uint32_t                swapchainCount,
+                                                          const VkSwapchainKHR*   pSwapchains,
+                                                          const VkHdrMetadataEXT* pMetadata)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::SetHdrMetadataEXT, &pacingEnabled);
+    if (pacingEnabled)
+        Runtime().setHdrMetadata(device, swapchainCount, pSwapchains, pMetadata, fn);
+    else if (fn)
+        fn(device, swapchainCount, pSwapchains, pMetadata);
+}
+
+// VK_GOOGLE_display_timing intercepts:
+// FI handles are SDK objects, not driver swapchains. Handle their queries here;
+// queries for native swapchains continue to the next layer.
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_GetPastPresentationTimingGOOGLE(VkDevice                        device,
+                                                                            VkSwapchainKHR                  swapchain,
+                                                                            uint32_t*                       pPresentationTimingCount,
+                                                                            VkPastPresentationTimingGOOGLE* pPresentationTimings)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::GetPastPresentationTimingGOOGLE, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(device, swapchain, pPresentationTimingCount, pPresentationTimings) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    return Runtime().pastTiming(device, swapchain, pPresentationTimingCount, pPresentationTimings, fn);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_GetRefreshCycleDurationGOOGLE(VkDevice                      device,
+                                                                          VkSwapchainKHR                swapchain,
+                                                                          VkRefreshCycleDurationGOOGLE* pDisplayTimingProperties)
+{
+    bool pacingEnabled = false;
+    auto fn            = LookupDeviceProc(device, &VkLayerDispatchTable::GetRefreshCycleDurationGOOGLE, &pacingEnabled);
+    if (!pacingEnabled)
+        return fn ? fn(device, swapchain, pDisplayTimingProperties) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    return Runtime().refreshCycle(device, swapchain, pDisplayTimingProperties, fn);
+}
+
+struct ApplicationQueueLock
+{
+    ApplicationQueueLock(VkQueue queue, bool enabled)
+        : Queue(queue)
+        , Enabled(enabled)
+    {
+        if (Enabled)
+            Runtime().lockQueue(queue);
+    }
+    ~ApplicationQueueLock()
+    {
+        if (Enabled)
+            Runtime().unlockQueue(Queue);
+    }
+    ApplicationQueueLock(const ApplicationQueueLock&) = delete;
+    ApplicationQueueLock& operator=(const ApplicationQueueLock&) = delete;
+    VkQueue               Queue;
+    bool                  Enabled;
+};
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits, VkFence fence)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(queue, &VkLayerDispatchTable::QueueSubmit, &pacingEnabled);
+    if (!next)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    // Unreal's submission thread and FI's RHI/presenter threads share queues.
+    // The application's submissions must participate in the SDK's lock too.
+    ApplicationQueueLock lock(queue, pacingEnabled);
+    return next(queue, count, submits, fence);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(queue, &VkLayerDispatchTable::QueueSubmit2, &pacingEnabled);
+    if (!next)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    ApplicationQueueLock lock(queue, pacingEnabled);
+    return next(queue, count, submits, fence);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueueSubmit2KHR(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits, VkFence fence)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(queue, &VkLayerDispatchTable::QueueSubmit2KHR, &pacingEnabled);
+    if (!next)
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    ApplicationQueueLock lock(queue, pacingEnabled);
+    return next(queue, count, submits, fence);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueueBindSparse(VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(queue, &VkLayerDispatchTable::QueueBindSparse, &pacingEnabled);
+    if (!next)
+        return VK_ERROR_DEVICE_LOST;
+    ApplicationQueueLock lock(queue, pacingEnabled);
+    return next(queue, bindInfoCount, pBindInfo, fence);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_QueueWaitIdle(VkQueue queue)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(queue, &VkLayerDispatchTable::QueueWaitIdle, &pacingEnabled);
+    if (!next)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    ApplicationQueueLock lock(queue, pacingEnabled);
+    return next(queue);
+}
+
+VK_LAYER_EXPORT VkResult VKAPI_CALL NGLayer_DeviceWaitIdle(VkDevice device)
+{
+    bool pacingEnabled = false;
+    auto next          = LookupDeviceProc(device, &VkLayerDispatchTable::DeviceWaitIdle, &pacingEnabled);
+    if (!pacingEnabled)
+        return next ? next(device) : VK_ERROR_INITIALIZATION_FAILED;
+    return Runtime().waitDeviceIdle(device, next);
+}
+#endif
+
 VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL NGLayer_GetDeviceProcAddr(VkDevice device, const char* pName)
 {
+    if (!pName)
+        return nullptr;
+
     GETPROCADDR(GetDeviceProcAddr);
     GETPROCADDR(EnumerateDeviceLayerProperties);
     GETPROCADDR(EnumerateDeviceExtensionProperties);
@@ -919,18 +1847,53 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL NGLayer_GetDeviceProcAddr(VkDevice
     }
 
     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    bool pacingEnabled = false;
+#endif
     {
         ScopedLock l(g_Lock);
         auto       it = g_deviceDispatchTable.find(GetKey(device));
         if (it == g_deviceDispatchTable.end() || !it->second.GetDeviceProcAddr)
             return nullptr;
         getDeviceProcAddr = it->second.GetDeviceProcAddr;
+#if NGLAYER_USE_FRAME_INTERPOLATION
+        pacingEnabled = it->second.PacingEnabled;
+#endif
     }
-    return getDeviceProcAddr(device, pName);
+    const auto downstream = getDeviceProcAddr(device, pName);
+    if (!downstream)
+        return nullptr;
+
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    if (!pacingEnabled)
+        return downstream;
+
+    GETPROCADDR(GetDeviceQueue);
+    GETPROCADDR(QueueSubmit);
+    GETPROCADDR(QueueBindSparse);
+    GETPROCADDR(QueueWaitIdle);
+    GETPROCADDR(DeviceWaitIdle);
+    GETPROCADDR(CreateSwapchainKHR);
+    GETPROCADDR(DestroySwapchainKHR);
+    GETPROCADDR(QueuePresentKHR);
+    GETPROCADDR(AcquireNextImageKHR);
+    GETPROCADDR(AcquireNextImage2KHR);
+    GETPROCADDR(GetSwapchainImagesKHR);
+    GETPROCADDR(SetHdrMetadataEXT);
+    GETPROCADDR(GetPastPresentationTimingGOOGLE);
+    GETPROCADDR(GetRefreshCycleDurationGOOGLE);
+    return NGLayerWrapOptionalSubmit2(
+        pName, downstream, reinterpret_cast<PFN_vkVoidFunction>(NGLayer_QueueSubmit2), reinterpret_cast<PFN_vkVoidFunction>(NGLayer_QueueSubmit2KHR));
+#else
+    return downstream;
+#endif
 }
 
 VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL NGLayer_GetInstanceProcAddr(VkInstance instance, const char* pName)
 {
+    if (!pName)
+        return nullptr;
+
     // instance chain functions we intercept
     GETPROCADDR_INSTANCE(GetInstanceProcAddr);
     GETPROCADDR_INSTANCE(EnumerateInstanceLayerProperties);
@@ -944,11 +1907,34 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL NGLayer_GetInstanceProcAddr(VkInst
     GETPROCADDR_INSTANCE(EnumerateDeviceExtensionProperties);
     GETPROCADDR_INSTANCE(CreateDevice);
     GETPROCADDR_INSTANCE(DestroyDevice);
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    GETPROCADDR_INSTANCE(GetDeviceQueue);
+    GETPROCADDR_INSTANCE(CreateSwapchainKHR);
+    GETPROCADDR_INSTANCE(DestroySwapchainKHR);
+    GETPROCADDR_INSTANCE(QueuePresentKHR);
+    GETPROCADDR_INSTANCE(QueueSubmit);
+    GETPROCADDR_INSTANCE(QueueBindSparse);
+    GETPROCADDR_INSTANCE(QueueWaitIdle);
+    GETPROCADDR_INSTANCE(DeviceWaitIdle);
+    GETPROCADDR_INSTANCE(AcquireNextImageKHR);
+    GETPROCADDR_INSTANCE(GetSwapchainImagesKHR);
+#endif
 
-    // when instance == VK_NULL_HANDLE the loader is querying for global-scope entry points.
-    // We have already returned every global entry point we own above.
+    // When instance == VK_NULL_HANDLE, keep intercepted extension wrappers resolvable for
+    // instance-less layer introspection and unit tests while returning nullptr for unowned symbols.
     if (instance == VK_NULL_HANDLE)
+    {
+#if NGLAYER_USE_FRAME_INTERPOLATION
+        GETPROCADDR_INSTANCE(AcquireNextImage2KHR);
+        GETPROCADDR_INSTANCE(SetHdrMetadataEXT);
+        GETPROCADDR_INSTANCE(GetPastPresentationTimingGOOGLE);
+        GETPROCADDR_INSTANCE(GetRefreshCycleDurationGOOGLE);
+#endif
+#if defined(__ANDROID__)
+        GETPROCADDR_INSTANCE(CreateAndroidSurfaceKHR);
+#endif
         return nullptr;
+    }
 
     PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
     {
@@ -958,7 +1944,23 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL NGLayer_GetInstanceProcAddr(VkInst
             return nullptr;
         getInstanceProcAddr = it->second.GetInstanceProcAddr;
     }
-    return getInstanceProcAddr(instance, pName);
+    const auto downstream = getInstanceProcAddr(instance, pName);
+    if (!downstream)
+        return nullptr;
+#if defined(__ANDROID__)
+    GETPROCADDR_INSTANCE(CreateAndroidSurfaceKHR);
+#endif
+#if NGLAYER_USE_FRAME_INTERPOLATION
+    GETPROCADDR_INSTANCE(AcquireNextImage2KHR);
+    GETPROCADDR_INSTANCE(SetHdrMetadataEXT);
+    GETPROCADDR_INSTANCE(GetPastPresentationTimingGOOGLE);
+    GETPROCADDR_INSTANCE(GetRefreshCycleDurationGOOGLE);
+    // Vulkan proc-addr queries return type-erased PFN_vkVoidFunction pointers.
+    return NGLayerWrapOptionalSubmit2(
+        pName, downstream, reinterpret_cast<PFN_vkVoidFunction>(NGLayer_QueueSubmit2), reinterpret_cast<PFN_vkVoidFunction>(NGLayer_QueueSubmit2KHR));
+#else
+    return downstream;
+#endif
 }
 
 // Standard loader-visible aliases for Android/desktop loaders that resolve

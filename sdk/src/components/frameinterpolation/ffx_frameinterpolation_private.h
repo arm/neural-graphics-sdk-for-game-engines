@@ -56,6 +56,8 @@ typedef enum FfxFrameInterpolationShaderPermutationOptions
     FRAMEINTERPOLATION_SHADER_PERMUTATION_FRAGMENT_SUPPORT_TENSOR = (1 << 13),  ///< Indicates that tensor ops are supported in fragment shader
     FRAMEINTERPOLATION_SHADER_PERMUTATION_MANAGE_PREVIOUS_DEPTH   = (1 << 14),  ///< Indicates that the sdk manages depth history internally
     FRAMEINTERPOLATION_SHADER_PERMUTATION_MANAGE_PREVIOUS_COLOR   = (1 << 15),  ///< Indicates that the sdk manages color history internally
+    FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_ENABLED             = (1 << 16),  ///< Vulkan specialization; does not select a generic blob permutation.
+    FRAMEINTERPOLATION_SHADER_PERMUTATION_HDR_PQ_ENABLED          = (1 << 17),  ///< Vulkan specialization; external color is PQ encoded.
 } FfxInterpolationShaderPermutationOptions;
 
 struct FfxPipelineState;
@@ -98,6 +100,11 @@ typedef struct FrameInterpolationConstants
     float   _OfInputSizeRcp[2];
     float   _DepthClipScale;
     float   _DepthClipPower;
+    float   hdrExposure[4];  ///< exposure, inverse exposure, source limit, mapped limit
+    float   hdrReferenceWhiteNits;
+
+    uint32_t hdrPreprocessColourIsLinear;
+    float    hdrPadding[2];
 } FrameInterpolationConstants;
 
 static_assert(offsetof(FrameInterpolationConstants, _JitterCancellation) == 216, "Frame interpolation constants must match the std140 shader layout.");
@@ -106,7 +113,9 @@ static_assert(offsetof(FrameInterpolationConstants, _InputTensorSize) == 240, "F
 static_assert(offsetof(FrameInterpolationConstants, _MvDepthLaneSize) == 264, "Frame interpolation constants must match the std140 shader layout.");
 static_assert(offsetof(FrameInterpolationConstants, _QuantParamsGateSNORM) == 304, "Frame interpolation constants must match the std140 shader layout.");
 static_assert(offsetof(FrameInterpolationConstants, _OfInputSizeRcp) == 320, "Frame interpolation constants must match the std140 shader layout.");
-static_assert(sizeof(FrameInterpolationConstants) == 336, "Frame interpolation constants must preserve std140 block size.");
+static_assert(offsetof(FrameInterpolationConstants, hdrExposure) == 336, "HDR constants must match the std140 shader layout.");
+static_assert(offsetof(FrameInterpolationConstants, hdrPreprocessColourIsLinear) == 356, "HDR constants must match the std140 shader layout.");
+static_assert(sizeof(FrameInterpolationConstants) == 368, "Frame interpolation constants must preserve std140 block alignment.");
 
 typedef struct FrameInterpolationRenderDescription
 {
@@ -126,6 +135,7 @@ typedef struct FrameInterpolationRenderDescription
 typedef struct FfxArmFrameInterpolationContext_Private
 {
     FfxFrameInterpolationContextDescription contextDescription;
+    FfxFrameInterpolationHdrDescription     hdrDescription;
     FfxUInt32                               effectContextId;
     FrameInterpolationRenderDescription     renderDescription;
     FrameInterpolationConstants             constants;
@@ -145,6 +155,7 @@ typedef struct FfxArmFrameInterpolationContext_Private
 
     // NFRU Pipeline States
     FfxPipelineState pipelineDownsampleOfColour;
+    FfxPipelineState pipelinePrepareHdrOfColour;
     FfxPipelineState pipelineDownsampleAllInput;
     FfxPipelineState pipelineDownsampleColour;
     FfxPipelineState pipelineInitWarp;
@@ -167,6 +178,7 @@ typedef struct FfxArmFrameInterpolationContext_Private
     bool firstExecution;
     bool refreshPipelineStates;
     bool debugViewWarningLogged;
+    bool hdrExposureWarningLogged;
 
     FfxDataGraphTensorInfo dataGraphTensorInfo[FFX_FRAMEINTERPOLATION_RESOURCE_IDENTIFIER_COUNT];
     uint32_t               dataGraphTensorInfoCount;

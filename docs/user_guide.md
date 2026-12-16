@@ -30,6 +30,7 @@ See also: [Useful resources](#useful-resources)
 - [Before you begin](#before-you-begin)
 - [Project layout](#project-layout)
 - [Build the SDK](#build-the-sdk)
+  - [Environment preflight](#environment-preflight)
   - [Native builds](#native-builds)
     - [Build directories and migration](#build-directories-and-migration)
   - [Optional shader stages](#optional-shader-stages)
@@ -42,12 +43,14 @@ See also: [Useful resources](#useful-resources)
   - [Resources and resource states](#resources-and-resource-states)
   - [Create, dispatch, reset, and destroy a context](#create-dispatch-reset-and-destroy-a-context)
     - [Synchronization and context lifecycle](#synchronization-and-context-lifecycle)
+  - [Choosing SDK configuration](#choosing-sdk-configuration)
   - [Diagnostics and memory](#diagnostics-and-memory)
 - [ML Emulation Layer for Vulkan](#ml-emulation-layer-for-vulkan)
     - [Download the emulation layer](#download-the-emulation-layer)
   - [Vulkan Configurator](#vulkan-configurator)
   - [Environment variables](#environment-variables)
 - [Verify your integration](#verify-your-integration)
+- [Terminology](#terminology)
 - [Detailed technical documentation](#detailed-technical-documentation)
 - [Useful resources](#useful-resources)
 
@@ -95,7 +98,7 @@ git submodule foreach --recursive git lfs pull
 
 | Path | Purpose |
 |------|---------|
-| `ffx-api/include/ffx_api/` | Public API headers for C++ integration, with C-linkage entry points. Direct inclusion from C translation units is not supported. |
+| `ffx-api/include/ffx_api/` | Public API headers for C++ integration, with C-linkage entry points. The opt-in `ffx_api_resource_convert.h` bridge also supports C11 with both `ffx-api/include` and `sdk/include` on the include path; this does not make the other integration headers C-compatible. |
 | `sdk/include/FidelityFX/` | SDK host and GPU headers. |
 | `sdk/src/backends/vk/` | Vulkan backend implementation and data graphs. |
 | `sdk/src/components/` | NSS, frame interpolation, and optical-flow implementations. |
@@ -111,7 +114,7 @@ Inspect all supported targets and options before selecting a build:
 python build.py -h
 ```
 
-Successful builds place SDK libraries in `bin/` by default (`FFX_OUTPUT_ROOT`, defaulting to `${CMAKE_HOME_DIRECTORY}/bin`). Pass `-DFFX_OUTPUT_ROOT=<path>` (for example via `--cmake-args="-DFFX_OUTPUT_ROOT=<path>"`) to redirect `ngsdk_<platform>`, `ffx_sdk/<platform>/*` archives, and `VkLayer_arm_NG` plus its manifest staging to a custom directory; `unit_test` and build tools remain under `bin/`. In `build.py --docker`, a custom `FFX_OUTPUT_ROOT` outside the repository checkout is bind-mounted into the container so artifacts persist on the host. Standalone `layer/` and `samples/` builds also honor `-DFFX_OUTPUT_ROOT=<path>`. Because `NGLayer` and Android `ngsdk_<platform>` (`DEBUG_POSTFIX ""`, `RELWITHDEBINFO_POSTFIX ""`) do not use per-configuration filename suffixes, building distinct configurations side by side requires separate `FFX_OUTPUT_ROOT` paths. Vulkan layer libraries and manifests are staged there when `FFX_BUILD_NGLAYER=ON` (the default); pass `--cmake-args="-DFFX_BUILD_NGLAYER=OFF"` to omit the layer target and staging without removing older output files. `build.py` selects shared SDK libraries by default; `--build-samples` selects static libraries and cannot be combined with `-DFFX_BUILD_AS_DLL=ON`. Direct CMake builds default to static libraries. Reuse of a build directory retains cached options; use `--clean` to reset them and verify the effective CMake settings.
+Successful builds place SDK libraries in `bin/` by default (`FFX_OUTPUT_ROOT`, defaulting to `${CMAKE_HOME_DIRECTORY}/bin`). Pass `-DFFX_OUTPUT_ROOT=<path>` (for example via `--cmake-args="-DFFX_OUTPUT_ROOT=<path>"`) to redirect `ngsdk_<platform>`, `ffx_sdk/<platform>/*` archives, and `VkLayer_arm_NG` plus its manifest staging to a custom directory; `unit_test` and build tools remain under `bin/`. In `build.py --docker`, a custom `FFX_OUTPUT_ROOT` outside the repository checkout is bind-mounted into the container so artifacts persist on the host. Standalone `layer/` and `samples/` builds also honor `-DFFX_OUTPUT_ROOT=<path>`. Because `NGLayer` and Android `ngsdk_<platform>` (`DEBUG_POSTFIX ""`, `RELWITHDEBINFO_POSTFIX ""`) do not use per-configuration filename suffixes, building distinct configurations side by side requires separate `FFX_OUTPUT_ROOT` paths. Vulkan layer libraries and manifests are staged there when `FFX_BUILD_NGLAYER=ON` (the default for shared SDK builds; static SDK builds omit the layer because `VK_LAYER_ARM_NG` requires the shared SDK runtime); pass `--cmake-args="-DFFX_BUILD_NGLAYER=OFF"` to omit the layer target and staging without removing older output files. `build.py` selects shared SDK libraries by default; `--build-samples` selects static libraries and cannot be combined with `-DFFX_BUILD_AS_DLL=ON`. Direct CMake builds default to static libraries. Reuse of a build directory retains cached options; use `--clean` to reset them and verify the effective CMake settings.
 
 SDK targets use the bundled ARM-enabled Vulkan headers from the first CMake
 configuration. The Vulkan loader library is still located through the installed
@@ -166,6 +169,40 @@ exact CMake argument and is appended after the whitespace-separated
 Release builds omit debug information from SDK and NG layer libraries and
 remove the checkout prefix from embedded source paths. Use Debug or
 RelWithDebInfo when source-level debugging is required.
+
+## Environment preflight
+
+`build.py` checks prerequisites automatically before cleaning the build tree or
+running CMake/Gradle. To check the selected target without configuring, building,
+cleaning, or downloading dependencies, run from the SDK root:
+
+```bash
+python build.py --check-env -b vk_linux_x64
+python build.py --check-env -b vk_android_arm --build-samples
+```
+
+The checks cover CMake 3.23 or later, Ninja on Linux/Android targets, the Android
+NDK directory and toolchain file, and unfetched Git LFS pointers in data-graph
+models and host build tools. `ANDROID_NDK` takes precedence over `NDK_ROOT`.
+With `--build-samples`, sample dependency directories and the materialized paths
+listed in the sample sparse-checkout manifest must be fetched first;
+Android samples also require `JAVA_HOME` to contain both Java and javac from
+JDK 21 or later. SDK-only Android builds do not require Java.
+
+Failures return a nonzero exit status and include PowerShell instructions on
+Windows or Bash instructions on Linux. For LFS pointers, run `git lfs install`
+and `git lfs pull` from the checkout, followed by
+`git submodule foreach --recursive git lfs pull` where applicable.
+
+With `--docker --check-env`, checks run inside an **existing local image** with
+a read-only checkout mount; no image is built/pulled or output directory created.
+A normal `--docker` build prepares the image if needed and runs the same
+preflight inside the container. Host CMake/NDK/JDK installations are not checked
+in Docker mode.
+
+Passing preflight is not a full build or runtime validation: compilers, Vulkan
+SDK/system libraries, Android SDK packages/licenses, network access for Gradle,
+and device/layer compatibility still need to meet the documented prerequisites.
 
 ## Native builds
 
@@ -231,10 +268,15 @@ in place. Do not move or copy an old CMake cache into the new tree: caches and
 generated projects contain absolute paths. Update local launch configurations,
 scripts, and IDE build directory settings to the new layout.
 
-On Windows, `--clean` resets the shared CMake cache and cleans the selected
-configuration without deleting `build` or the other configurations' output
-directories. On Linux and Android, it removes only the selected
-target/configuration build tree. It does not migrate or remove old trees.
+On Windows with the default multi-config Visual Studio generator, `--clean`
+resets the shared CMake cache and cleans the selected configuration without
+deleting `build` or the other configurations' output directories. For
+single-config generators (Ninja or Unix Makefiles on Linux, Android, or
+Windows), `--clean` removes only the selected build tree. You can generate a
+single-config Ninja `compile_commands.json` database with
+`--export-compile-commands` (defaulting to `build_compile_commands/<BuildType>`
+on Windows) and stop after CMake generation with `--configure-only`. `build.py`
+does not migrate or remove old trees.
 Before manually removing an old tree, inspect its exact path and preserve any
 hand-edited files, downloaded dependencies, or unrelated outputs stored there.
 Do not delete the repository, source files, submodules, `deps/`, `bin/`, or
@@ -354,7 +396,7 @@ Define `FFX_CPU` before including any SDK header:
 | `ffxCreateContext` | Creates an NSS or NFRU context from a component descriptor and backend descriptor. You need to keep descriptor pointers valid until context destruction. |
 | `ffxDestroyContext` | Frees context resources. You need to wait for all GPU work using the context to finish first. |
 | `ffxDispatch` | Records the component's GPU work for the current frame. |
-| `ffxQuery` | Queries supported information such as NSS jitter, provider versions, capture status, GPU memory, or build-gated CPU heap data. |
+| `ffxQuery` | Queries supported information such as physical-device prerequisites, NSS jitter, provider versions, capture status, GPU memory, or build-gated CPU heap data. |
 | `ffxConfigure` | Changes supported runtime configuration, such as an NFRU debug view. |
 
 The API returns `ffx::ReturnCode`. You need to treat any result other than `ffx::ReturnCode::Ok` as an error and report it through the message callback supplied during context creation. Component-specific creation, dispatch, query, and configuration descriptors can be found in the [NSS guide](NSS/NSS.md), [NFRU guide](NFRU/NFRU.md), and [dataset capture guide](Capture/Capture.md).
@@ -373,16 +415,20 @@ Enable the extensions required by the component during `VkDevice` creation:
 
 You can enable the Arm ML extensions in either of the following ways:
 
-1. **Use `VK_LAYER_ARM_NG`:** a source build with `FFX_BUILD_NGLAYER=ON` (the
-   default) places its binary and manifest in `bin/`. If the layer was disabled,
+1. **Use `VK_LAYER_ARM_NG`:** a shared-SDK source build with `FFX_BUILD_NGLAYER=ON`
+   (the default when `FFX_BUILD_AS_DLL=ON`) places its binary and manifest in `bin/`. If the layer was disabled,
    rebuild with this option enabled or use a prebuilt bundle. A prebuilt bundle
-   provides a self-contained directory under
+   places the layer library and manifest under
    `prebuilt_binaries/layers/`: `windows_x64/`, `linux_x64/`, or
    `android_arm64/`. Keep the selected manifest beside its matching library.
    On desktop, set `VK_ADD_LAYER_PATH` to that platform directory (or `bin/`
-   for a source build) and add `VK_LAYER_ARM_NG` to `VK_INSTANCE_LAYERS`.
+   for a source build), ensure the matching shared SDK library
+   (`ngsdk_windows_x64.dll` on Windows or `libngsdk_linux_x64.so` on Linux) is
+   discoverable by the OS dynamic loader (for example beside the executable or
+   on `PATH` on Windows, or via `LD_LIBRARY_PATH` or RPATH on Linux), and add
+   `VK_LAYER_ARM_NG` to `VK_INSTANCE_LAYERS`.
    On Android, package `libVkLayer_arm_NG_android.so` from the Android layer
-   directory in your application module's `src/main/jniLibs/arm64-v8a/`
+   directory alongside `libngsdk_android_arm.so` in your application module's `src/main/jniLibs/arm64-v8a/`
    directory. Confirm that `vkEnumerateInstanceLayerProperties` lists
    `VK_LAYER_ARM_NG`, then include it in
    `VkInstanceCreateInfo::ppEnabledLayerNames` and update `enabledLayerCount`
@@ -473,7 +519,7 @@ Follow this lifecycle for the component you selected:
 5. Set the dispatch `reset` field after camera cuts, teleports, level loads, or another temporal discontinuity.
 6. Wait for GPU work that uses the context to finish, then call `ffx::DestroyContext`.
 
-NFRU requires a prepare dispatch followed by a frame-generation dispatch using the same strictly increasing frame ID, with presentation pacing owned by the application. The [NFRU guide](NFRU/NFRU.md) provides the complete sequence. The [NSS guide](NSS/NSS.md) provides the required jitter, history, motion-vector, and resource configuration.
+NFRU requires a prepare dispatch followed by a frame-generation dispatch using the same strictly increasing frame ID. The [NFRU guide](NFRU/NFRU.md) provides the complete sequence and presentation pacing guidance. The [single-module frame pacing integration guide](NFRU/NFRU_Vulkan_Layer_Integration.md) provides a reference integration. The [NSS guide](NSS/NSS.md) provides the required jitter, history, motion-vector, and resource configuration.
 
 ### Synchronization and context lifecycle
 
@@ -483,13 +529,23 @@ You need to recreate a context when its maximum render or display resolution, or
 
 **Context thread affinity:** Each `ffxContext` instance, including NSS and frame-generation contexts, must be used serially by its owning thread. Calls that operate on the same context, including dispatch, query, configure, and destroy, must not overlap across threads. Different contexts may be used concurrently from different threads, including when they share the same Vulkan device.
 
+## Choosing SDK configuration
+
+Use the following guidance when selecting runtime flags and shader build options for NSS and NFRU:
+
+| Option | Default | When to choose / change | Notes |
+|---|---|---|---|
+| **NSS Quality Presets** (`qualityMode` in `ffxApiCreateContextDescNss`) | `Quality` (`0` in zero-initialized descriptor) | **Quality:** Use for highest visual fidelity or as a quality baseline (full-resolution preprocess, 36-channel 6x6 dense KPN, Catmull-Rom history).<br>**Balanced:** Recommended starting point for most mobile production targets (half-resolution preprocess, 16-channel 2x2 sparse KPN, retains Catmull-Rom history).<br>**Performance:** Use on tightly frame-time- or bandwidth-limited targets where softer temporal detail is acceptable (same half-res sparse KPN as Balanced, but uses bilinear history). | Recreate the NSS context when changing `qualityMode`. See [NSS Quality Presets](NSS/NSS.md#quality-presets). |
+| **FP16 vs. FP32 (`DISABLE_16BIT`)** (`FFX_API_NSS_CONTEXT_FLAG_DISABLE_16BIT` / `FFX_API_FG_CONTEXT_FLAG_DISABLE_16BIT`) | Unset (FP16 preferred when physically supported) | Keep unset (FP16) for normal operation (requires `shaderFloat16`, `storageBuffer16BitAccess`, and `uniformAndStorageBuffer16BitAccess` enabled on `VkDevice`). Set `DISABLE_16BIT` if those Vulkan 16-bit features are not enabled on `VkDevice`, or for A/B precision triage when investigating banding, shimmering, or rounding artifacts. | Setting `DISABLE_16BIT` does not remove `shaderInt16` (or 8-bit storage) requirements and does not change quantized INT8 data-graph execution. |
+| **Compile-time `SIMULATE_R11G11B10_BEFORE_WRITE`** (`sdk/include/FidelityFX/gpu/nss/ffx_nss_postprocess.h`) | Disabled (`#ifdef` not defined) | Keep disabled for best performance. Enable at shader compile time only if dark speckles appear in NSS `R11G11B10` HDR output on specific hardware. | Applies only to NSS `R11G11B10` HDR postprocess writes. |
+
 ## Diagnostics and memory
 
 By default, the SDK's built-in spdlog sink writes to stderr or to Android Logcat with tag `FFX`. Its `FFX_SDK_LOG_LEVEL` setting defaults to `warn`; set it to `info` before the first SDK call to show informational records. On Android, the `debug.arm.logging.level` system property takes precedence over `FFX_SDK_LOG_LEVEL`.
 
 Build with `-DFFX_ENABLE_SPDLOG=OFF` to omit the local sink and its bundled spdlog and fmt. Both runtime settings then have no effect. Set the host's `fpMessage` callback to receive diagnostics delivered through that channel; messages without a callback are not redirected. Callback delivery is unchanged and is independent of the local sink's level. See [NSS runtime logging](NSS/NSS.md#runtime-logging) and [NFRU runtime logging](NFRU/NFRU.md#runtime-logging) for per-frame logs and CPU timings.
 
-The component-specific GPU-memory and CPU-heap query descriptors are available after context creation or a successful dispatch. You could use the GPU-memory descriptors after a successful dispatch to query current-frame allocations. The reported GPU-memory values include resources tracked by the effect and backend, but exclude application-owned resources, swapchain allocations, and driver residency. The CPU-heap query reports current and peak CPU heap allocations owned by the effect context. More details can be found in the [NSS queries](NSS/NSS.md#ffxquery) and [NFRU queries](NFRU/NFRU.md#ffxquery).
+Context-independent prerequisite queries can check `VkPhysicalDevice` support before creating a `VkDevice` or SDK context; component-specific GPU-memory and CPU-heap query descriptors are available after context creation or a successful dispatch. You could use the GPU-memory descriptors after a successful dispatch to query current-frame allocations. The reported GPU-memory values include resources tracked by the effect and backend, but exclude application-owned resources, swapchain allocations, and driver residency. The CPU-heap query reports current and peak CPU heap allocations owned by the effect context. More details can be found in the [NSS queries](NSS/NSS.md#ffxquery) and [NFRU queries](NFRU/NFRU.md#ffxquery).
 
 # ML Emulation Layer for Vulkan
 
@@ -560,12 +616,24 @@ export VK_INSTANCE_LAYERS="VK_LAYER_ARM_NG:VK_LAYER_ML_Graph_Emulation:VK_LAYER_
 4. Start with the component guide's recommended resource formats and integration checklist.
 5. Follow the [integration troubleshooting guide](integration_troubleshooting.md). For its tile-specific checks, use a build with the [component debug view enabled](#optional-shader-stages).
 
+# Terminology
+
+| Term | Expansion | Meaning in this SDK |
+|------|-----------|---------------------|
+| **VGF** | Vulkan Graph Format | Binary container format storing serialized neural network data graphs and weights (`sdk/src/backends/vk/data_graphs/*.vgf`) executed via `VK_ARM_data_graph`. |
+| **KPN** | Kernel Predicting Network | Neural network architecture used by NSS that predicts per-pixel spatial/temporal reconstruction filter kernels rather than directly regressing RGB values. |
+| **TOSA** | Tensor Operator Set Architecture | Standardized tensor operator set (`VK_ARM_data_graph_instruction_set_tosa`) used to express quantized data graphs portably across native hardware and the ML Emulation Layer. |
+| **LUT** | Lookup Table | Precomputed table of sampling offsets/weights. NSS uses a static LUT for exact 2x upscaling and a per-dispatch dynamic offset LUT (`GenerateOffsetLut`) for non-2x ratios. |
+| **AFBC** | Arm Frame Buffer Compression | Lossless framebuffer compression on Arm Mali and Immortalis GPUs that reduces memory bandwidth when resources avoid unnecessary storage-image (`UNORDERED_ACCESS`) usage. |
+
 # Detailed technical documentation
 
 - [SDK README](../README.md) - component overview, documentation index, related links, and limitations.
 - [NSS technical documentation](NSS/NSS.md) - NSS context flags, input resources, jitter, motion vectors, dispatch, and known issues.
 - [NFRU technical documentation](NFRU/NFRU.md) - NFRU context flags, prepare/dispatch, resource coordinate systems, and pacing.
+- [Single-module frame pacing integration guide](NFRU/NFRU_Vulkan_Layer_Integration.md) - SDK reference implementation for NFRU presentation and frame pacing.
 - [NSS and NFRU integration troubleshooting](integration_troubleshooting.md) - symptom index, input validation workflow, debug-view interpretation, and visual examples.
+- [VGF custom model replacement guide](vgf_model_replacement.md) - end-to-end workflow for fine-tuning, exporting `.vgf` models, replacing SDK data graphs, syncing quantization constants, and validating runtime behavior.
 - [Sample documentation](../samples/README.md) - sample dependencies, build, run, command-line options, and UI controls.
 
 # Useful resources

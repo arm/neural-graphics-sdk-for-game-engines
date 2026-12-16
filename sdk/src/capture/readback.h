@@ -12,10 +12,12 @@
 #include <vulkan/vulkan.h>
 
 // Defined in sdk/src/backends/vk/ffx_vk.cpp. This is the backend's authoritative
-// mapping from FfxResourceStates to Vulkan synchronization state and image layout.
+// mapping from FfxResourceStates/FfxResourceUsage to Vulkan synchronization state, layout, and aspects.
 VkAccessFlags2        getVKAccessFlagsFromResourceState(FfxResourceStates state);
 VkPipelineStageFlags2 getVKPipelineStageFlagsFromResourceState(FfxResourceStates state);
 VkImageLayout         getVKImageLayoutFromResourceState(FfxResourceStates state);
+VkImageAspectFlags    getImageViewAspect(FfxResourceUsage usage);
+VkImageAspectFlags    getImageBarrierAspect(FfxResourceUsage usage);
 #endif
 
 namespace arm::capture::vk
@@ -32,6 +34,7 @@ namespace arm::capture::vk
         VkImage            image         = VK_NULL_HANDLE;
         VkImageLayout      currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageAspectFlags aspect        = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageAspectFlags barrierAspect = VK_IMAGE_ASPECT_COLOR_BIT;
         VkExtent2D         extent{};
         VkDeviceSize       byteSize = 0;
         uint32_t           format   = 0;
